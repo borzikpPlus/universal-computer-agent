@@ -301,10 +301,12 @@ public sealed class WindowService
             input.KeyDownUp(0x12, down: true);
             try
             {
-                input.KeyDownUp(MenuMaskKey, down: true);
-                input.KeyDownUp(MenuMaskKey, down: false);
+                Mask(input); // the window losing the foreground sees Alt+mask, not a lone Alt
                 SetForegroundWindow(h);
                 BringWindowToTop(h);
+                // The release goes to the new foreground thread, which never saw the press: mask it there too, or
+                // that window takes the release as an Alt tap (live: Save As then ignored the next Enter).
+                if (WaitForeground(h, 60)) Mask(input);
             }
             finally { input.KeyDownUp(0x12, down: false); }
             if (WaitForeground(h, 250)) { StopFlash(h); return; }
@@ -323,6 +325,12 @@ public sealed class WindowService
 
     /// <summary>Unassigned virtual key (0xE8): pressing it means nothing to any app, but it breaks a lone Alt tap.</summary>
     const ushort MenuMaskKey = 0xE8;
+
+    static void Mask(InputService input)
+    {
+        input.KeyDownUp(MenuMaskKey, down: true);
+        input.KeyDownUp(MenuMaskKey, down: false);
+    }
 
     /// <summary>
     /// Keeps the user's window above everything while another window takes keyboard focus behind it. Only ordinary
