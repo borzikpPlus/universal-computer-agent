@@ -102,7 +102,11 @@ public static partial class RiskClassifier
     [GeneratedRegex(W1 + @"delete|erase|wipe|reset|remove|discard|move to trash|clear history|empty recycle bin|удалить|стереть|сбросить|очистить корзину|очистить историю|(?:format|форматировать)\s+(?:the\s+)?(?:disk|drive|volume|partition|диск|том|раздел)" + W2, Ci)]
     private static partial Regex DeleteWords();
 
-    [GeneratedRegex(W1 + @"pay|buy|purchase|checkout|place (?:your )?order|order now|transfer|confirm purchase|оплатить|купить|заказать|оформить заказ|перевести|подтвердить оплату" + W2, Ci)]
+    // Checked before SendWords: "Send Gift" / "Отправить звёзды" spend money, so a "send" policy rule must not cover them.
+    [GeneratedRegex(W1 + @"pay|buy|purchase|checkout|place (?:your )?order|order now|transfer|confirm purchase|donate|"
+                    + @"send (?:money|cash|payment|(?:a )?gifts?|stars|(?:a )?tip|crypto|ton|usdt)|gift (?:premium|stars)|"
+                    + @"оплатить|купить|заказать|оформить заказ|перевести|подтвердить оплату|задонатить|пожертвовать|подарить|"
+                    + @"отправить (?:деньги|подарок|подарки|звёзды|звезды|чаевые)" + W2, Ci)]
     private static partial Regex PayWords();
 
     [GeneratedRegex(W1 + @"install|uninstall|установить" + W2, Ci)]

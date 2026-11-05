@@ -263,6 +263,22 @@ public class GateBypassTests
     [InlineData("C:\\Program Files\\App\\app.exe", null)]
     public void EverydayLaunchStaysAutomatic(string what, string? args) => Assert.Equal(Risk.R2, V("launch", app: null, text: args, launch: what).Risk);
 
+    [Theory]
+    [InlineData("Send Gift")]
+    [InlineData("Send money")]
+    [InlineData("Send Stars")]
+    [InlineData("Отправить подарок")]
+    [InlineData("Отправить звёзды")]
+    [InlineData("Подарить Premium")]
+    public void SpendingMoneyIsPayNotSend(string name)
+    {
+        Assert.Equal(Kinds.Pay, V("click", "telegram", name: name).Kind);
+        // A "send" rule for Telegram must not let it through.
+        var rules = PolicyRules.Parse("""{ "allow": [ { "app": "telegram", "kind": "send" } ] }""");
+        Assert.Null(rules.Match(new ActionContext { Action = "click", App = "telegram", Name = name }, V("click", "telegram", name: name).Kind));
+        Assert.Equal(Kinds.Send, V("click", "telegram", name: "Send").Kind);
+    }
+
     [Fact]
     public void KeysOnlyPressPressableElements()
     {
