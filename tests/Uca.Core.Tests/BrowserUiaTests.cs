@@ -1,0 +1,383 @@
+using Uca.Core;
+
+namespace Uca.Core.Tests;
+
+/// <summary>
+/// XB1: browsers through UI Automation alone. Synthetic Chrome/Edge/Firefox trees shaped like their providers
+/// (Chromium's OmniboxViewViews, Firefox's urlbar-input, Firefox stacking every tab's document); generated text only.
+/// </summary>
+public class BrowserUiaTests
+{
+    const ElementFlags Click = ElementFlags.CanInvoke | ElementFlags.Focusable;
+    const ElementFlags Field = ElementFlags.CanValue | ElementFlags.Focusable;
+
+    static ElementNode N(string role, string name = "", Rect r = default, ElementFlags f = ElementFlags.None,
+        string? value = null, string? aid = null, string? cls = null, params IEnumerable<ElementNode> kids)
+    {
+        var n = new ElementNode { Role = role, Name = name, Bounds = r, Flags = f, Value = value, AutomationId = aid, ClassName = cls };
+        n.Children.AddRange(kids);
+        return n;
+    }
+
+    static ElementNode B(string name, Rect r) => N("button", name, r, Click);
+
+    /// <summary>Preorder ids and parent links, as a snapshot assigns them; round-tripped through NodeJson like the corpus.</summary>
+    static ElementNode Ids(ElementNode root)
+    {
+        int id = 0;
+        void Walk(ElementNode n) { n.Id = ++id; foreach (var c in n.Children) Walk(c); }
+        Walk(root);
+        return NodeJson.Read(NodeJson.Write(root));
+    }
+
+    static WindowInfo Win(string app, string title, string cls, Rect b) => new("w1", 0x10001, 4001, app, title, cls, "app", b, null, WindowFlags.Foreground);
+
+    static readonly Rect Screen = new(0, 0, 1400, 1000);
+
+    static IEnumerable<ElementNode> Page(string title, int y0) =>
+    [
+        N("header", $"{title} heading", new(40, y0 + 20, 800, 30)),
+        N("text", $"{title}: synthetic paragraph for the page body", new(40, y0 + 60, 900, 24)),
+        N("link", $"{title} more information", new(40, y0 + 100, 300, 24), ElementFlags.CanInvoke),
+        N("edit", "Search the site", new(40, y0 + 140, 300, 28), Field),
+        N("button", "Subscribe", new(360, y0 + 140, 100, 28), Click),
+    ];
+
+    /// <summary>Chrome or Edge: tab strip, toolbar with the omnibox, bookmarks, extension buttons, then the page.</summary>
+    static ElementNode Chromium(string barName, string? barClass, string? address, string[] tabs, int selected, string pageTitle, string? docUrl)
+    {
+        return Ids(N("window", pageTitle, Screen, kids:
+        [
+            N("pane", "", new(0, 0, 1400, 120), kids:
+            [
+                N("tab", "Tab strip", new(0, 0, 1200, 40), kids: tabs.Select((t, i) => N("tabitem", t, new(i * 200, 0, 200, 40),
+                    ElementFlags.CanSelect | (i == selected ? ElementFlags.Selected : 0), kids: [B("Close", new(i * 200 + 170, 8, 24, 24))]))),
+                N("toolbar", "", new(0, 40, 1400, 44), kids:
+                [
+                    B("Back", new(8, 46, 32, 32)), B("Forward", new(44, 46, 32, 32)), B("Reload", new(80, 46, 32, 32)),
+                    N("group", "", new(130, 44, 900, 36), kids: [N("edit", barName, new(160, 46, 860, 32), Field, value: address, cls: barClass)]),
+                    B("Extensions", new(1300, 46, 32, 32)), B("Settings and more", new(1350, 46, 32, 32)),
+                ]),
+                N("toolbar", "Bookmarks", new(0, 84, 1400, 36), kids: Enumerable.Range(0, 6).Select(i => B($"Bookmark {i}", new(i * 120, 86, 110, 30)))),
+            ]),
+            N("pane", "", new(0, 120, 1400, 880), cls: "Chrome_RenderWidgetHostHWND", kids:
+            [
+                N("doc", pageTitle, new(0, 120, 1400, 880), ElementFlags.ReadOnly, value: docUrl, kids:
+                [
+                    .. Page(pageTitle, 120),
+                    N("doc", "Embedded frame", new(40, 400, 600, 200), ElementFlags.ReadOnly, value: "https://frames.example/embed",
+                        kids: [N("button", "Play", new(60, 420, 80, 30), Click)]),
+                ]),
+            ]),
+        ]));
+    }
+
+    static ElementNode ChromeEn(string? address = "example.com/path", bool focused = false)
+    {
+        var root = Chromium("Address and search bar", "OmniboxViewViews", address, ["Example Domain", "Other tab", "Third tab"], 0,
+            "Example Domain", "https://example.com/path");
+        if (focused) BrowserUia.AddressBar(root)!.Flags |= ElementFlags.Focused;
+        return root;
+    }
+
+    /// <summary>Edge in Russian, without the view class: found by its localized name.</summary>
+    static ElementNode EdgeRu() => Chromium("Адресная строка и строка поиска", null, "ya.ru/search?text=погода", ["Поиск", "Почта"], 0,
+        "Поиск", "https://ya.ru/search?text=погода");
+
+    /// <summary>Firefox: the urlbar (localized name), and every tab's document stacked in one cell.</summary>
+    static ElementNode Firefox(string? address, bool covered, string? activeUrl = "https://example.org/", string? backgroundUrl = "https://background.example/")
+    {
+        var off = covered ? ElementFlags.Offscreen : 0;
+        var cell = new Rect(0, 90, 1400, 910);
+        return Ids(N("window", "Example Org — Mozilla Firefox", Screen, kids:
+        [
+            N("tab", "", new(0, 0, 1400, 40), off, kids: new[] { "Background Page", "Example Org" }.Select((t, i) =>
+                N("tabitem", t, new(i * 240, 0, 240, 40), off | ElementFlags.CanSelect | (i == 1 ? ElementFlags.Selected : 0)))),
+            N("toolbar", "Navigation", new(0, 40, 1400, 50), off, kids:
+            [
+                B("Back", new(8, 48, 32, 32)),
+                N("edit", "Поиск или адрес", new(130, 48, 900, 32), Field | off, value: address, aid: "urlbar-input"),
+            ]),
+            N("pane", "", cell, off, kids:
+            [
+                N("doc", "Background Page", covered ? cell : default, off | ElementFlags.ReadOnly, value: backgroundUrl, kids: Page("Background Page", 90)),
+                N("doc", "Example Org", cell, off | ElementFlags.ReadOnly, value: activeUrl, kids: Page("Example Org", 90)),
+            ]),
+        ]));
+    }
+
+    static TreeOptions Opts => new(Viewport: Screen);
+
+    // ---- detection ---------------------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("chrome", "Chrome_WidgetWin_1", BrowserKind.Chromium)]
+    [InlineData("msedge", "Chrome_WidgetWin_1", BrowserKind.Chromium)]
+    [InlineData("brave", "Chrome_WidgetWin_1", BrowserKind.Chromium)]
+    [InlineData("vivaldi", "Chrome_WidgetWin_1", BrowserKind.Chromium)]
+    [InlineData("opera", "Chrome_WidgetWin_1", BrowserKind.Chromium)]
+    [InlineData("firefox", "MozillaWindowClass", BrowserKind.Firefox)]
+    [InlineData("code", "Chrome_WidgetWin_1", BrowserKind.None)]          // Electron app
+    [InlineData("chrome", "Chrome_WidgetWin_2", BrowserKind.None)]        // browser helper window
+    [InlineData("thunderbird", "MozillaWindowClass", BrowserKind.None)]
+    [InlineData("firefox", "MozillaDialogClass", BrowserKind.None)]
+    [InlineData("notepad", "Notepad", BrowserKind.None)]
+    public void KindOfBrowserWindows(string app, string cls, BrowserKind kind) =>
+        Assert.Equal(kind, BrowserUia.KindOf(Win(app, "Title", cls, Screen)));
+
+    [Fact]
+    public void CorpusHasOnlyFirefoxAsBrowser()
+    {
+        // Every other corpus window keeps the generic observe text byte for byte (Agent.WindowTree falls through).
+        var browsers = Corpus.All().Where(f => BrowserUia.KindOf(f.Window) != BrowserKind.None).Select(f => f.Name);
+        Assert.Equal(["firefox-covered"], browsers);
+    }
+
+    [Fact]
+    public void CoverageNeedsSameBrowserActiveTabAndTitlePrefix()
+    {
+        var w = Win("chrome", "Example Domain - Google Chrome", "Chrome_WidgetWin_1", Screen);
+        Assert.True(BrowserUia.Covers("chrome", "Example Domain", true, w));
+        Assert.False(BrowserUia.Covers("chrome", "Example Domain", false, w));   // background tab
+        Assert.False(BrowserUia.Covers("msedge", "Example Domain", true, w));    // other browser
+        Assert.False(BrowserUia.Covers("chrome", "Other tab", true, w));         // other window of the same browser
+        Assert.False(BrowserUia.Covers("chrome", "", true, w));                  // untitled tab matches every window
+        Assert.False(BrowserUia.Covers("chrome", "example domain", true, w));    // ordinal, like the extension path
+    }
+
+    // ---- address field -----------------------------------------------------------------------------------------
+
+    [Fact]
+    public void AddressBarChromeByClass() => Assert.Equal("example.com/path", BrowserUia.AddressBar(ChromeEn())!.Value);
+
+    [Fact]
+    public void AddressBarEdgeRussianByName() =>
+        Assert.Equal("Адресная строка и строка поиска", BrowserUia.AddressBar(EdgeRu())!.Name);
+
+    [Fact]
+    public void AddressBarFirefoxById() => Assert.Equal("urlbar-input", BrowserUia.AddressBar(Firefox("https://example.org/", false))!.AutomationId);
+
+    [Fact]
+    public void AddressBarNeverAPageField()
+    {
+        // A page field named like the address bar (a phishing page can name its inputs anything) is not the browser's.
+        var root = Ids(N("window", "w", Screen, kids:
+        [
+            N("doc", "Page", new(0, 120, 1400, 880), kids: [N("edit", "Address and search bar", new(0, 200, 400, 30), Field, value: "web.whatsapp.com", cls: "OmniboxViewViews")]),
+            N("toolbar", "", new(0, 40, 1400, 44), kids: [N("edit", "Address and search bar", new(0, 40, 400, 30), Field, value: "example.com")]),
+        ]));
+        Assert.Equal("example.com", BrowserUia.AddressBar(root)!.Value);
+        root.Children.RemoveAt(1);
+        Assert.Null(BrowserUia.AddressBar(root));
+    }
+
+    [Fact]
+    public void AddressBarMissingInNonBrowserTrees()
+    {
+        foreach (var f in Corpus.All().Where(f => f.Name != "firefox-covered")) Assert.Null(BrowserUia.AddressBar(f.Root));
+    }
+
+    [Fact]
+    public void IsAddressBarOnFindResults()
+    {
+        // UiaService.Find returns parentless nodes: the predicate must work on the node alone.
+        Assert.True(BrowserUia.IsAddressBar(N("edit", "x", cls: "OmniboxViewViews")));
+        Assert.True(BrowserUia.IsAddressBar(N("edit", "x", aid: "urlbar-input")));
+        Assert.True(BrowserUia.IsAddressBar(N("edit", "ADDRESS AND SEARCH BAR")));
+        Assert.False(BrowserUia.IsAddressBar(N("button", "Address and search bar")));
+        Assert.False(BrowserUia.IsAddressBar(N("edit", "Search")));
+    }
+
+    // ---- host ----------------------------------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("example.com/path", "example.com")]
+    [InlineData("web.whatsapp.com", "web.whatsapp.com")]
+    [InlineData("https://Mail.Google.com/mail/u/0/#inbox", "mail.google.com")]
+    [InlineData("  https://example.org/  ", "example.org")]
+    [InlineData("http://192.168.1.1/admin", "192.168.1.1")]
+    [InlineData("localhost:3000/app", "localhost")]
+    [InlineData("example.com:8080", "example.com")]
+    [InlineData("ya.ru/search?text=погода сегодня", "ya.ru")]   // Chromium shows the query unescaped
+    [InlineData("пример.рф/путь", "пример.рф")]
+    [InlineData("chrome://settings", "settings")]              // same as HostOf on an extension tab URL
+    [InlineData("weather today", null)]                         // search text being typed
+    [InlineData("about:blank", null)]
+    [InlineData("data:text/html,<b>x</b>", null)]
+    [InlineData("javascript:alert(1)", null)]
+    [InlineData("mailto:someone@example.com", null)]
+    [InlineData("file:///C:/temp/a.html", null)]
+    [InlineData("view-source:https://example.com/", null)]
+    [InlineData("https://", null)]
+    [InlineData("", null)]
+    [InlineData("   ", null)]
+    [InlineData(null, null)]
+    public void HostFromAddressValues(string? value, string? host) => Assert.Equal(host, BrowserUia.HostFromAddress(value));
+
+    [Fact]
+    public void HostOfAddressBars()
+    {
+        Assert.Equal("example.com", BrowserUia.HostOf(BrowserUia.AddressBar(ChromeEn())));
+        Assert.Equal("ya.ru", BrowserUia.HostOf(BrowserUia.AddressBar(EdgeRu())));
+        Assert.Equal("example.org", BrowserUia.HostOf(BrowserUia.AddressBar(Firefox("https://example.org/", covered: true))));
+        Assert.Null(BrowserUia.HostOf(null));
+        Assert.Null(BrowserUia.HostOf(BrowserUia.AddressBar(ChromeEn(address: null))));
+        // While the field has the focus its text may be someone's typing, not the page shown.
+        Assert.Null(BrowserUia.HostOf(BrowserUia.AddressBar(ChromeEn(focused: true))));
+    }
+
+    [Fact]
+    public void WebMessengerRulesApplyWithoutTheExtension()
+    {
+        // The host from the address field reaches the risk gate: Enter in web.whatsapp.com is a send.
+        var bar = BrowserUia.AddressBar(Chromium("Address and search bar", "OmniboxViewViews", "web.whatsapp.com", ["WhatsApp"], 0, "WhatsApp", null))!;
+        var ctx = new ActionContext { Action = "type", App = "chrome", WindowTitle = "(2) Chats - Google Chrome", Host = BrowserUia.HostOf(bar), Text = "hi\n" };
+        Assert.Equal(Risk.R3, RiskClassifier.Classify(ctx).Risk);
+        Assert.NotEqual(Risk.R3, RiskClassifier.Classify(ctx with { Host = null }).Risk); // the title alone would not tell
+    }
+
+    [Theory]
+    [InlineData("example.com", "https://example.com")]
+    [InlineData("https://example.com/a?b=c", "https://example.com/a?b=c")]
+    [InlineData("http://localhost:3000", "http://localhost:3000")]
+    [InlineData("about:blank", "about:blank")]
+    [InlineData("file:///C:/temp/a.html", "file:///C:/temp/a.html")]
+    [InlineData("javascript://%0aalert(1)", null)]   // eval through the address bar
+    [InlineData("javascript:alert(1)", null)]
+    [InlineData("data:text/html,<script>x</script>", null)]
+    [InlineData("chrome://settings", null)]
+    [InlineData("example.com\nmore", null)]          // Enter typed early
+    [InlineData("example.com\tx", null)]             // Tab moves the focus
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void NavigableUrls(string? url, string? expected) => Assert.Equal(expected, BrowserUia.NavigableUrl(url));
+
+    // ---- active document -----------------------------------------------------------------------------------------
+
+    [Fact]
+    public void ActiveDocumentByUrlEvenWhenAllOffscreen()
+    {
+        var root = Firefox("https://example.org/", covered: true);
+        Assert.Equal("Example Org", BrowserUia.ActiveDocument(root, Screen, "https://example.org/", "Example Org")!.Name);
+        // Chromium hides scheme and www: still the same page.
+        Assert.Equal("Example Domain", BrowserUia.ActiveDocument(ChromeEn(), Screen, "example.com/path/", null)!.Name);
+    }
+
+    [Fact]
+    public void ActiveDocumentWithoutUrlValues()
+    {
+        // Covered, no values: the selected tab's title decides (the corpus's covered Firefox too).
+        var root = Firefox(null, covered: true, activeUrl: null, backgroundUrl: null);
+        Assert.Equal("Example Org", BrowserUia.ActiveDocument(root, Screen, null, "Example Org")!.Name);
+        var corpus = Corpus.All().Single(f => f.Name == "firefox-covered");
+        Assert.Equal("Example Domain", BrowserUia.ActiveDocument(corpus.Root, corpus.Window.Bounds, "not-a-match.example", "Example Domain")!.Name);
+        // Visible: the background document has no rect, the shown one covers the viewport.
+        var shown = Firefox("garbage value with spaces", covered: false, activeUrl: null, backgroundUrl: null);
+        Assert.Equal("Example Org", BrowserUia.ActiveDocument(shown, Screen, "garbage value with spaces", null)!.Name);
+    }
+
+    [Fact]
+    public void ActiveDocumentIgnoresFramesAndMissingDocs()
+    {
+        var root = ChromeEn();
+        // The frame's URL matches, but a frame is part of its page, never the page itself.
+        Assert.Equal("Example Domain", BrowserUia.ActiveDocument(root, Screen, "https://frames.example/embed", null)!.Name);
+        root.Children.RemoveAt(1);
+        Assert.Null(BrowserUia.ActiveDocument(root, Screen, "example.com/path", null));
+    }
+
+    // ---- rendering -----------------------------------------------------------------------------------------------
+
+    [Fact]
+    public void RenderChromeHeaderThenPage()
+    {
+        var root = ChromeEn();
+        var (text, emitted, _) = BrowserUia.Render(root, Opts)!.Value;
+        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Matches("^tabs: e\\d+ \"Example Domain\"\\* e\\d+ \"Other tab\" e\\d+ \"Third tab\"$", lines[0]);
+        Assert.Matches("^e\\d+ url \"example.com/path\"$", lines[1]);
+        Assert.Matches("^e\\d+ doc \"Example Domain\" =\"https://example.com/path\" ro$", lines[2]);
+        Assert.All(lines.Skip(3), l => Assert.StartsWith(" ", l));
+        Assert.Contains(lines, l => l.Contains("link \"Example Domain more information\""));
+        Assert.Contains(lines, l => l.Contains("button \"Play\""));   // frames stay inside their page
+        // Toolbar noise is folded away: no Back/Reload/bookmark/extension lines, no page field taken for the address.
+        Assert.DoesNotContain("Back", text);
+        Assert.DoesNotContain("Bookmark", text);
+        Assert.DoesNotContain("Extensions", text);
+        Assert.DoesNotContain("Close", text);
+        Assert.Equal(lines.Length + 2, emitted); // the tabs line holds three elements
+        Assert.True(Tokens.Estimate(text) < Tokens.Estimate(Format.Tree(root, Opts).Text));
+    }
+
+    [Fact]
+    public void RenderEdgeRussian()
+    {
+        var text = BrowserUia.Render(EdgeRu(), Opts)!.Value.Text;
+        Assert.Matches("^tabs: e\\d+ \"Поиск\"\\* e\\d+ \"Почта\"\ne\\d+ url \"ya.ru/search\\?text=погода\"\ne\\d+ doc \"Поиск\"", text);
+    }
+
+    [Fact]
+    public void RenderFirefoxShowsOnlyTheShownTab()
+    {
+        var text = BrowserUia.Render(Firefox("https://example.org/", covered: false), Opts)!.Value.Text;
+        Assert.Contains("\"Example Org\"*", text);
+        Assert.Contains("url \"https://example.org/\"", text);
+        Assert.Contains("Example Org more information", text);
+        Assert.DoesNotContain("Background Page more information", text);
+    }
+
+    [Fact]
+    public void RenderCoveredByExtensionPointsToTab()
+    {
+        var (text, emitted, _) = BrowserUia.Render(ChromeEn(), Opts, bridgeTab: "t5")!.Value;
+        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(3, lines.Length);
+        Assert.Equal("(page content: observe t5)", lines[2]);
+        Assert.DoesNotContain("more information", text);
+        Assert.Equal(5, emitted); // three tabs, the address and the pointer: no covered-window handling
+    }
+
+    [Fact]
+    public void RenderMalformedOrMissingAddress()
+    {
+        var text = BrowserUia.Render(ChromeEn(address: null), Opts)!.Value.Text;
+        Assert.Matches("\ne\\d+ url \"\"\n", text);
+        Assert.Contains("doc \"Example Domain\"", text);   // the visible document still found
+        var focused = BrowserUia.Render(ChromeEn(address: "half typed \"query\"", focused: true), Opts)!.Value.Text;
+        Assert.Matches("\ne\\d+ url \"half typed 'query'\" focus\n", focused);
+        var noDoc = ChromeEn();
+        noDoc.Children.RemoveAt(1);
+        Assert.EndsWith("(no page in UI Automation yet: observe again, or capture with ocr)\n", BrowserUia.Render(noDoc, Opts)!.Value.Text);
+    }
+
+    [Fact]
+    public void RenderFallsBackForOtherTrees()
+    {
+        // No address field (popups, DevTools, PWAs) or full:true: the generic rendering applies.
+        foreach (var f in Corpus.All().Where(f => f.Name != "firefox-covered")) Assert.Null(BrowserUia.Render(f.Root, Opts));
+        Assert.Null(BrowserUia.Render(ChromeEn(), Opts with { Full = true }));
+    }
+
+    [Fact]
+    public void RenderPagesThroughTheDocument()
+    {
+        var root = ChromeEn();
+        var first = BrowserUia.Render(root, Opts with { MaxItems = 2 })!.Value.Text;
+        Assert.Contains("… +", first);
+        var next = BrowserUia.Render(root, Opts with { MaxItems = 2, Offset = 2 })!.Value.Text;
+        Assert.DoesNotContain("tabs:", next);   // the header is shown once, on the first page
+        Assert.DoesNotContain(" url ", next);
+        Assert.StartsWith(" e", next);
+    }
+
+    [Fact]
+    public void ManyTabsAreCapped()
+    {
+        var titles = Enumerable.Range(0, 30).Select(i => $"Tab {i}").ToArray();
+        var root = Chromium("Address and search bar", "OmniboxViewViews", "example.com", titles, 25, "Tab 25", "https://example.com/");
+        var header = BrowserUia.Render(root, Opts)!.Value.Text.Split('\n')[0];
+        // The selected tab is always listed, even beyond the cap.
+        Assert.EndsWith($"\"Tab 18\" e{root.Descendants().First(n => n.Name == "Tab 25").Id} \"Tab 25\"* +10 more", header);
+        Assert.DoesNotContain("\"Tab 19\"", header);
+    }
+}

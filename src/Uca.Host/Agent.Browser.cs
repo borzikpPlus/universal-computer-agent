@@ -17,13 +17,70 @@ public sealed partial class Agent
 
     /// <summary>
     /// Site shown in a browser window that is driven through UI Automation (w-refs), so Enter in web.whatsapp.com is
-    /// judged like Enter in WhatsApp. Known only with the extension: the active tab whose title starts the window title.
+    /// judged like Enter in WhatsApp: the extension tab that covers the window, else the window's own address field.
     /// </summary>
     string? HostOfWindow(WindowInfo? w)
     {
-        if (w is null || !Browser.Connected) return null;
-        var tab = Browser.Tabs().FirstOrDefault(t => t.Active && t.Browser == w.App && t.Title.Length > 0 && w.Title.StartsWith(t.Title, StringComparison.Ordinal));
-        return tab is null ? null : HostOf(tab.Url);
+        if (w is null) return null;
+        if (CoveringTab(w) is { } tab) return HostOf(tab.Url);
+        return BrowserUia.KindOf(w) == BrowserKind.None ? null : BrowserUia.HostOf(AddressBarOf(w));
+    }
+
+    /// <summary>The extension tab shown in this browser window, if the extension covers it.</summary>
+    TabInfo? CoveringTab(WindowInfo w) =>
+        Browser.Connected ? Browser.Tabs().FirstOrDefault(t => BrowserUia.Covers(t.Browser, t.Title, t.Active, w)) : null;
+
+    /// <summary>
+    /// The browser's address field, found through UI Automation. The browser chrome precedes the page in tree order,
+    /// so the first few edits are enough. A hung browser is not asked: every UIA call would wait seconds.
+    /// </summary>
+    ElementNode? AddressBarOf(WindowInfo w)
+    {
+        if (Windows.IsHung((nint)w.Handle)) return null;
+        try { return Uia.Find((nint)w.Handle, new Selector { Role = "edit" }, limit: 12).FirstOrDefault(BrowserUia.IsAddressBar); }
+        catch (UcaException) { return null; }
+    }
+
+    /// <summary>
+    /// Default observe of a browser window: browser chrome folded into a header, then the shown page (or a pointer to
+    /// its tN when the extension covers it). Every other window renders exactly as before.
+    /// </summary>
+    (string Text, int Emitted, int Total) WindowTree(ElementNode root, WindowInfo info, TreeOptions opts) =>
+        BrowserUia.KindOf(info) != BrowserKind.None && BrowserUia.Render(root, opts, CoveringTab(info)?.Ref) is { } view
+            ? view
+            : Format.Tree(root, opts);
+
+    /// <summary>
+    /// navigate for a browser window no extension tab covers: the URL goes into its address field, then Enter in a
+    /// keyboard burst. Enter is pressed only while that field has the focus, never into a page form.
+    /// </summary>
+    async Task<(string Via, string Extra)> NavigateWindow(Target t, JsonElement a, CancellationToken ct)
+    {
+        var raw = A.Str(a, "url") ?? A.Str(a, "text") ?? throw new UcaException(ErrorCodes.BadArgs, "navigate needs url");
+        var url = BrowserUia.NavigableUrl(raw)
+                  ?? throw new UcaException(ErrorCodes.BadArgs, $"navigate opens http(s), file and about: pages only, not '{Format.Clip(raw, 60)}'");
+        if (t.Window is not { } w || BrowserUia.KindOf(w) == BrowserKind.None)
+            throw new UcaException(ErrorCodes.BadArgs, $"navigate needs a tab ref (tN) or a browser window, not {t.Label}");
+        var found = AddressBarOf(w);
+        if (found is null)
+            throw new UcaException(ErrorCodes.TargetNotFound, $"no address field found in {t.Window?.Id} via UI Automation; navigate needs a browser window with one");
+        var bar = t with { Element = Uia.Resolve(t.Hwnd, found.Id) };
+        return await Foreground(() =>
+        {
+            FocusForTyping(bar);
+            if (WindowService.Foreground() != t.Hwnd || Uia.FocusedElement(out _) is not { } f || !BrowserUia.IsAddressBar(f))
+                throw new UcaException(ErrorCodes.FocusLost, $"the address field of {t.Window?.Id} did not take the focus; nothing was typed", retryable: true);
+            Quietly(() => Uia.SetValue(bar.Element!, url));
+            if (Uia.CurrentValue(bar.Element!) != url)
+            {
+                // Provider ignored the value: type it. Delete drops an inline autocompletion, so Enter opens this URL.
+                Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
+                Input.Text(url);
+                Input.Keys(KeySyntax.Parse("Delete"));
+            }
+            Input.Keys(KeySyntax.Parse("Enter"));
+            return ("address+enter", "");
+        }, ct, shieldMs: 4000, keyboard: true);
     }
 
     /// <summary>Element refs of a page the session has not read since it was reloaded or left are refused, not reused.</summary>

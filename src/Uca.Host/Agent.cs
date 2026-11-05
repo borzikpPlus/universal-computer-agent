@@ -168,7 +168,7 @@ public sealed partial class Agent : IDisposable
         {
             var root = elemId is null ? Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds) : Uia.Snapshot(hwnd, elemId);
             var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds);
-            var (text, emitted, _) = Format.Tree(root, opts);
+            var (text, emitted, _) = elemId is null ? WindowTree(root, info, opts) : Format.Tree(root, opts);
             if (elemId is null && !opts.Full) RememberWindow(s, hwnd, root, info);
             string? note = null; // UCA's own hints stay outside the untrusted block
             if (emitted < 3 && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground))
