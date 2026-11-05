@@ -153,7 +153,8 @@ public sealed class UiThread : IDisposable
     readonly ShieldState _shield = new() { HoldForeign = ShieldState.ForeignFromEnv(Environment.GetEnvironmentVariable("UCA_SHIELD_FOREIGN")) };
 
     /// <param name="leaseMs">Held this long without a heartbeat (see <see cref="ShieldState.Heartbeat"/>).</param>
-    public void ShieldBegin(int leaseMs, ShieldMode mode) => _shield.Begin(leaseMs, mode);
+    /// <param name="kind">Where the user's Esc goes (<see cref="ShieldKind"/>).</param>
+    public void ShieldBegin(int leaseMs, ShieldMode mode, ShieldKind kind) => _shield.Begin(leaseMs, mode, kind);
 
     /// <summary>The burst made progress: extends the shield (capped); the ms left, long.MaxValue without one.</summary>
     public long ShieldHeartbeat() => _shield.Heartbeat();
@@ -285,6 +286,9 @@ public sealed class UiThread : IDisposable
                 case ShieldDecision.Abort:
                     _monitor.MarkInput();
                     return CallNextHookEx(0, code, wParam, lParam);
+                case ShieldDecision.AbortSwallowed: // a burst's Esc stops UCA only: neither the target nor the user's window sees it
+                    _monitor.MarkInput();
+                    return 1;
                 case ShieldDecision.KillSwitch:
                     _monitor.MarkInput();
                     Post(() => { if (!ControlDisabled) SetDisabled(true); });

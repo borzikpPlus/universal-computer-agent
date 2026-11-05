@@ -192,6 +192,114 @@ public class ShieldStateTests
         Assert.True(r.S.End().Aborted);
     }
 
+    [Fact]
+    public void GuardEscGoesThroughToTheUsersWindow()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.Keys, ShieldKind.Guard);
+        Assert.Equal(Hold, r.Key(A, true));
+        Assert.Equal(ShieldDecision.Abort, r.Key(Esc, true)); // closes their popup
+        r.Now += 600;
+        Assert.Equal(Pass, r.Key(Esc, true)); // autorepeat
+        Assert.Equal(Pass, r.Key(Esc, false));
+        var end = r.S.End();
+        Assert.True(end.Aborted);
+        Assert.Equal([(KeyDown, A)], Keys(end.Held));
+    }
+
+    [Theory]
+    [InlineData(ShieldMode.KeysAndButtons)]
+    [InlineData(ShieldMode.Full)]
+    public void BurstEscStopsUcaOnlyWithItsRepeatsAndRelease(ShieldMode mode)
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, mode, ShieldKind.Burst);
+        Assert.Equal(Hold, r.Key(A, true));
+        Assert.Equal(ShieldDecision.AbortSwallowed, r.Key(Esc, true));
+        Assert.Equal(Pass, r.Key(A, false)); // the shield is over
+        r.Now += 900; // keyboard delay, then autorepeat: still the same press, after the shield too
+        Assert.Equal(Swallow, r.Key(Esc, true));
+        r.Now += 30;
+        Assert.Equal(Swallow, r.Key(Esc, true));
+        var end = r.S.End();
+        Assert.True(end.Aborted);
+        Assert.Equal([(KeyDown, A), (KeyUp, A)], Keys(end.Held)); // Esc is never replayed
+        r.Now += 30;
+        Assert.Equal(Swallow, r.Key(Esc, false));
+        Assert.Equal(Pass, r.Key(Esc, true)); // the next press is the user's again
+        Assert.Equal(Pass, r.Key(Esc, false));
+    }
+
+    [Fact]
+    public void BurstEscReleaseOfAPressMadeBeforeGoesThrough()
+    {
+        var r = new ShieldRig();
+        Assert.Equal(Pass, r.Key(Esc, true)); // the system saw the press: an up leaves nothing down
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        Assert.Equal(ShieldDecision.Abort, r.Key(Esc, false));
+        Assert.True(r.S.End().Aborted);
+    }
+
+    [Fact]
+    public void BurstSwallowsARepeatOfAnEarlierPressOnceAndLetsItsReleaseThrough()
+    {
+        var r = new ShieldRig();
+        Assert.Equal(Pass, r.Key(Esc, true));
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        Assert.Equal(ShieldDecision.AbortSwallowed, r.Key(Esc, true)); // the repeat would reach the target
+        Assert.Equal(Pass, r.Key(Esc, true));
+        Assert.Equal(Pass, r.Key(Esc, false)); // the system saw the press: it gets its release
+        Assert.True(r.S.End().Aborted);
+    }
+
+    [Fact]
+    public void BurstEscWhoseReleaseWasMissedIsNotSwallowedForever()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        Assert.Equal(ShieldDecision.AbortSwallowed, r.Key(Esc, true));
+        r.S.End();
+        r.Now += ShieldState.EscHeldGapMs + 1; // its release never reached the hook (a desktop switch)
+        Assert.Equal(Pass, r.Key(Esc, true));
+        Assert.Equal(Pass, r.Key(Esc, false));
+    }
+
+    [Fact]
+    public void BurstKillSwitchAndInjectedEscAreAsInAGuard()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        Assert.Equal(Pass, r.Key(Esc, true, InputOrigin.UcaMarked));
+        Assert.Equal(Pass, r.Key(Esc, true, InputOrigin.ForeignInjected));
+        Assert.Equal(Hold, r.Key(LCtrl, true));
+        Assert.Equal(Hold, r.Key(LAlt, true, sys: true));
+        Assert.Equal(ShieldDecision.KillSwitch, r.Key(Esc, true, sys: true));
+        Assert.True(r.S.End().Aborted);
+    }
+
+    [Fact]
+    public void BurstHoldsForeignEscOnlyWithTheSwitch()
+    {
+        var r = new ShieldRig(holdForeign: true);
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        Assert.Equal(ShieldDecision.AbortSwallowed, r.Key(Esc, true, InputOrigin.ForeignInjected)); // an on-screen keyboard's Esc
+        Assert.Equal(Swallow, r.Key(Esc, false, InputOrigin.ForeignInjected));
+        Assert.True(r.S.End().Aborted);
+    }
+
+    [Fact]
+    public void AGuardAfterABurstLetsEscThroughAgain()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        r.Key(Esc, true);
+        r.Key(Esc, false);
+        r.S.End();
+        r.S.Begin(3000, ShieldMode.Keys, ShieldKind.Guard);
+        Assert.Equal(ShieldDecision.Abort, r.Key(Esc, true));
+        Assert.Equal(Pass, r.Key(Esc, false));
+    }
+
     [Theory]
     [InlineData(Ctrl, Alt)]
     [InlineData(LCtrl, LAlt)]

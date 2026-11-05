@@ -42,9 +42,10 @@ public class ShieldFuzzTests
             {
                 case ShieldDecision.Pass or ShieldDecision.Live or ShieldDecision.Abort: See(e); break;
                 case ShieldDecision.Hold: _holds.Add(e); break;
-                case ShieldDecision.Swallow when e.Msg != MouseMove: _dropped++; break;
+                case ShieldDecision.Swallow when e.Msg != MouseMove && !(e.Keyboard && e.Vk == 0x1B): _dropped++; break; // Esc: never held, so never dropped
             }
-            Assert.True(_active || d == ShieldDecision.Pass, $"{d} without a shield");
+            // A swallowed Esc press stays swallowed until its release, after its shield too.
+            Assert.True(_active || d == ShieldDecision.Pass || (d == ShieldDecision.Swallow && e.Keyboard && e.Vk == 0x1B), $"{d} without a shield");
         }
 
         void Key(uint vk, bool down, InputOrigin o = InputOrigin.Physical)
@@ -102,7 +103,7 @@ public class ShieldFuzzTests
 
         public void Begin()
         {
-            R.S.Begin(rnd.Next(50, 3001), (ShieldMode)rnd.Next(3));
+            R.S.Begin(rnd.Next(50, 3001), (ShieldMode)rnd.Next(3), (ShieldKind)rnd.Next(2));
             _active = true;
         }
 

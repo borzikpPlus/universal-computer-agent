@@ -42,6 +42,21 @@ public enum ShieldMode : byte
     Full,
 }
 
+/// <summary>Whose shield it is, which decides where the user's Esc goes (it ends the shield either way).</summary>
+public enum ShieldKind : byte
+{
+    /// <summary>
+    /// A background action's guard (invisible to the user): their Esc reaches their own window (closes their popup) and
+    /// does not stop UCA.
+    /// </summary>
+    Guard,
+    /// <summary>
+    /// A foreground burst: the user's Esc stops UCA only. It is swallowed, with its autorepeats and release, so it never
+    /// lands in the agent's target (focused mid-burst) nor in the user's window.
+    /// </summary>
+    Burst,
+}
+
 /// <summary>What the hook does with one event.</summary>
 public enum ShieldDecision : byte
 {
@@ -56,8 +71,10 @@ public enum ShieldDecision : byte
     /// it shows the user is there, but does not abort the agent's action.
     /// </summary>
     Live,
-    /// <summary>Esc: let it through; the shield is over and the agent's action is aborted.</summary>
+    /// <summary>Esc in a guard: let it through; the shield is over and the agent's action is aborted.</summary>
     Abort,
+    /// <summary>Esc in a burst: block it (it stops UCA only); the shield is over and the agent's action is aborted.</summary>
+    AbortSwallowed,
     /// <summary>Ctrl+Alt+Esc while Ctrl and Alt were held back: block it; the caller switches control off.</summary>
     KillSwitch,
 }
@@ -72,7 +89,7 @@ public readonly record struct ShieldResult(List<RawInput> Held, int Synthesized,
 /// user's physical input is held back instead of colliding with ours, then replayed where they were working. The
 /// deadline is checked on every event, so the shield expires on its own even if the agent hangs; the agent's progress
 /// extends it (<see cref="Heartbeat"/>), never beyond <see cref="HardCapMs"/>. Esc ends it at once and aborts the
-/// agent's action. Physical input is held; unmarked injected input (on-screen keyboard, remote tools) only with
+/// agent's action (swallowed in a <see cref="ShieldKind.Burst"/>, see there). Physical input is held; unmarked injected input (on-screen keyboard, remote tools) only with
 /// <see cref="HoldForeign"/>; UCA's marked input always passes. OnKey/OnMouse run inside the low-level hooks: they
 /// never allocate and never block for long.
 /// </summary>
@@ -87,6 +104,11 @@ public sealed class ShieldState(Func<long>? clock = null)
     public const int WrapUpMs = 2000;
     /// <summary>Mouse buttons tracked: L, R, M, X1, X2 (the back/forward side buttons).</summary>
     public const int Buttons = 5;
+    /// <summary>
+    /// Longer than any keyboard delay (at most 1 s) or repeat interval: an Esc event this long after the last one of a
+    /// swallowed press is a new press (the release was missed, e.g. on a desktop switch), not that press going on.
+    /// </summary>
+    public const int EscHeldGapMs = 1500;
     const uint VkEsc = 0x1B;
 
     readonly Func<long> _clock = clock ?? (static () => Environment.TickCount64);
@@ -102,6 +124,11 @@ public sealed class ShieldState(Func<long>? clock = null)
     long _until, _capAt;
     int _leaseMs;
     volatile ShieldMode _mode;
+    volatile ShieldKind _kind;
+    // A swallowed Esc press (hook thread only): its autorepeats and release are swallowed too, shield or not, so the
+    // system never sees any of it (no repeat reaches the target, no key stays down).
+    bool _escSwallowed;
+    long _escAt;
     bool _aborted, _open, _clicked, _movedMouse;
     int _dropped;
 
@@ -125,7 +152,8 @@ public sealed class ShieldState(Func<long>? clock = null)
         keyboard && !activeWindowTracking ? ShieldMode.KeysAndButtons : ShieldMode.Full;
 
     /// <param name="leaseMs">How long the shield holds without a <see cref="Heartbeat"/> (at most <see cref="HardCapMs"/>).</param>
-    public void Begin(int leaseMs, ShieldMode mode = ShieldMode.Full)
+    /// <param name="kind">Where the user's Esc goes: to their window (a background guard) or nowhere (a burst).</param>
+    public void Begin(int leaseMs, ShieldMode mode = ShieldMode.Full, ShieldKind kind = ShieldKind.Guard)
     {
         long now = _clock();
         lock (_lock)
@@ -133,6 +161,7 @@ public sealed class ShieldState(Func<long>? clock = null)
             _buf.Clear();
             _aborted = false;
             _mode = mode;
+            _kind = kind;
             _open = true;
             _clicked = _movedMouse = false;
             _dropped = 0;
@@ -260,16 +289,39 @@ public sealed class ShieldState(Func<long>? clock = null)
     public ShieldDecision OnKey(InputOrigin origin, uint msg, uint vk, uint scan, uint flags)
     {
         if (!IsUsers(origin)) return ShieldDecision.Pass;
-        bool down = msg is InputMsg.KeyDown or InputMsg.SysKeyDown;
+        bool down = msg is InputMsg.KeyDown or InputMsg.SysKeyDown, wasDown = _keyDown[vk & 0xFF];
         _keyDown[vk & 0xFF] = down;
+        if (vk == VkEsc && _escSwallowed)
+        {
+            long now = _clock();
+            if (now - _escAt <= EscHeldGapMs)
+            {
+                // The swallowed press goes on (autorepeat) or ends: after the shield too, or a repeat would reach the target.
+                _escAt = now;
+                _escSwallowed = down;
+                return ShieldDecision.Swallow;
+            }
+            _escSwallowed = false; // its release was missed: this is a new press
+        }
         if (!Shielding) return ShieldDecision.Pass;
         if (vk == VkEsc) // the user wants their machine back now
         {
             Volatile.Write(ref _until, 0);
             lock (_lock) _aborted = true;
             // Ctrl and Alt were held back, so the system never sees the kill-switch hotkey: the caller honours it.
-            return down && (_keyDown[0x11] || _keyDown[0xA2] || _keyDown[0xA3]) && (_keyDown[0x12] || _keyDown[0xA4] || _keyDown[0xA5])
-                ? ShieldDecision.KillSwitch : ShieldDecision.Abort;
+            if (down && (_keyDown[0x11] || _keyDown[0xA2] || _keyDown[0xA3]) && (_keyDown[0x12] || _keyDown[0xA4] || _keyDown[0xA5]))
+                return ShieldDecision.KillSwitch;
+            if (_kind == ShieldKind.Guard) return ShieldDecision.Abort;
+            // A burst. The release of a press made before it goes through: the system saw that press, an up does
+            // nothing. A fresh press is swallowed whole; a repeat of an earlier (live) press only this once, so its
+            // release still reaches the system and nothing stays down.
+            if (!down) return ShieldDecision.Abort;
+            if (!wasDown)
+            {
+                _escSwallowed = true;
+                _escAt = _clock();
+            }
+            return ShieldDecision.AbortSwallowed;
         }
         return Hold(new RawInput(true, msg, vk, scan, flags, 0, 0, 0), !down, (int)(vk & 0xFF), keyboard: true);
     }

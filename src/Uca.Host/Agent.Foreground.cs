@@ -71,7 +71,7 @@ public sealed partial class Agent
     {
         var user = UserWindow();
         bool pinned = user != 0 && Pin(user);
-        Ui.ShieldBegin(3000, ShieldMode.Keys);
+        Ui.ShieldBegin(3000, ShieldMode.Keys, ShieldKind.Guard);
         Ui.PatternCallBegin();
         try { return body(); }
         finally
@@ -115,7 +115,8 @@ public sealed partial class Agent
         var trackedBefore = Ui.Focus.UserWindow;
         _cursorBack = InputService.Cursor();
         // A keyboard burst leaves the cursor live (nothing of ours moves it), unless focus follows the mouse.
-        Ui.ShieldBegin(shieldMs, ShieldState.ForBurst(keyboard, WindowService.ActiveWindowTracking()));
+        // Esc in a burst stops UCA only: swallowed, so it reaches neither the target nor the user's window.
+        Ui.ShieldBegin(shieldMs, ShieldState.ForBurst(keyboard, WindowService.ActiveWindowTracking()), ShieldKind.Burst);
         try
         {
             Input.BeginAction();
