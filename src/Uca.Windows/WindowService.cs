@@ -130,20 +130,28 @@ public sealed class WindowService
         var result = new List<WindowInfo>(32);
         foreach (var h in handles)
         {
-            if (!IsCandidate(h, all)) continue;
-            var info = Describe(h, fgRoot, monitors);
+            if (!IsCandidate(h, all, out var place)) continue;
+            var info = Describe(h, fgRoot, monitors, place);
             if (info is not null) result.Add(info);
         }
         return result;
     }
 
-    bool IsCandidate(nint h, bool all)
+    bool IsCandidate(nint h, bool all, out (DesktopPlace Place, int Desk) place)
     {
+        place = default;
         if (!IsWindowVisible(h)) return false;
-        if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0) return false;
         GetWindowThreadProcessId(h, out uint pid);
         if (pid == _ownPid) return false;
-        if (all) return true;
+        if (!all && !Listable(h)) return false;
+        // Cloaked windows stay dropped, except those on another virtual desktop: listed (and read), never acted on.
+        // Asked last and once: for a shell-cloaked window it calls into Explorer.
+        place = VirtualDesktopProbe.Place(h);
+        return place.Place != DesktopPlace.Hidden;
+    }
+
+    bool Listable(nint h)
+    {
         long ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         var cls = ClassName(h);
         if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return false;
@@ -155,7 +163,7 @@ public sealed class WindowService
         return true;
     }
 
-    public WindowInfo? Describe(nint h, nint fgRoot = 0, IReadOnlyList<MonitorInfo>? monitors = null)
+    public WindowInfo? Describe(nint h, nint fgRoot = 0, IReadOnlyList<MonitorInfo>? monitors = null, (DesktopPlace Place, int Desk)? known = null)
     {
         if (!IsWindow(h)) return null;
         GetWindowThreadProcessId(h, out uint pid);
@@ -181,12 +189,14 @@ public sealed class WindowService
         if (IsHungAppWindow(h)) flags |= WindowFlags.Hung;
         if (elevated) flags |= WindowFlags.Elevated;
         if ((ex & WS_EX_TOPMOST) != 0) flags |= WindowFlags.Topmost;
+        var (place, desk) = known ?? VirtualDesktopProbe.Place(h);
+        if (place == DesktopPlace.Other) flags |= WindowFlags.OtherDesktop;
         var bounds = Bounds(h);
         // Labelled only with 2+ monitors: a single-monitor desktop reads exactly as before.
         monitors ??= Displays.Current().Monitors;
         int monitor = monitors.Count >= 2 && (flags & WindowFlags.Minimized) == 0 ? Displays.MonitorOf(monitors, bounds)?.Number ?? 0 : 0;
         return new WindowInfo(IdOf(h), h, (int)pid, app, WindowText(h), cls, kind, bounds,
-            owner != 0 && IsWindowVisible(owner) ? IdOf(owner) : null, flags, monitor);
+            owner != 0 && IsWindowVisible(owner) ? IdOf(owner) : null, flags, monitor) { Desktop = desk };
     }
 
     public static Rect Bounds(nint h)

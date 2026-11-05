@@ -141,6 +141,7 @@ public sealed partial class Agent : IDisposable
         sb.Append(Format.Window(info)).Append('\n');
         if (info.Has(WindowFlags.Elevated))
             throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} runs as administrator; UCA cannot read or control it");
+        if (info.Has(WindowFlags.OtherDesktop)) sb.Append(VirtualDesktops.ReadNote(info.ClassName));
 
         if (query is not null)
         {
@@ -167,6 +168,7 @@ public sealed partial class Agent : IDisposable
                 // with the extension is read through its tabs in the background; otherwise peek in front for a moment.
                 if (Browser.Tabs().Any(t => t.Browser == info.App))
                     note = "(the covered browser hides its content from UI Automation; read pages via tab refs: observe {tabs:true})\n";
+                else if (info.Has(WindowFlags.OtherDesktop)) { } // bringing it in front would switch the user's desktop
                 else if (InFront(hwnd, () => Uia.Snapshot(hwnd)) is { } front)
                 {
                     text = Format.Tree(front, opts).Text;
@@ -213,7 +215,8 @@ public sealed partial class Agent : IDisposable
     WindowInfo FindWindow(WindowSelector sel)
     {
         var all = Windows.List();
-        return all.FirstOrDefault(sel.Matches) // z-order: most recently active first
+        // z-order: most recently active first; the user's desktop before the others (those are only readable)
+        return all.FirstOrDefault(w => sel.Matches(w) && !w.Has(WindowFlags.OtherDesktop)) ?? all.FirstOrDefault(sel.Matches)
                ?? throw new UcaException(ErrorCodes.TargetNotFound, $"no window matches {sel}", retryable: true)
                {
                    Context = string.Join("; ", all.Take(10).Select(w => $"{w.Id} {w.App} \"{Format.Clip(w.Title, 40)}\"")),
@@ -296,20 +299,24 @@ public sealed partial class Agent : IDisposable
         var route = CaptureService.Route(hwnd, src);
         if (route.Kind == CaptureRoute.Kind.Blocked)
             throw new UcaException(ErrorCodes.CaptureBlocked, $"{w.Id} is excluded from capture by its app (display affinity)");
-        if (route.Kind == CaptureRoute.Kind.Screen)
+        // A window on another virtual desktop is never on the user's screen: those pixels belong to their own windows.
+        bool otherDesktop = w.Has(WindowFlags.OtherDesktop);
+        if (route.Kind == CaptureRoute.Kind.Screen && !otherDesktop)
         {
             what += " (screen grab)";
             return CaptureService.GrabScreen(src);
         }
         if (CaptureService.GrabWindow(hwnd, src) is not { } bmp)
         {
+            if (otherDesktop)
+                throw new UcaException(ErrorCodes.CaptureFailed, $"{w.Id} on another virtual desktop did not render itself; observe reads it");
             if (route.Cover != 0 && Windows.Describe(route.Cover) is { } c)
                 throw new UcaException(ErrorCodes.Occluded,
                     $"{w.Id} renders nothing while covered by {c.Id} {c.App} \"{Format.Fence(Format.Clip(c.Title, 40))}\"; observe reads its text", retryable: true);
             throw new UcaException(ErrorCodes.CaptureFailed, $"{w.Id} renders nothing while covered or off screen; observe reads its text");
         }
-        // Chromium/Electron and Firefox stop repainting while fully covered: their picture may be old.
-        if (w.ClassName == "MozillaWindowClass" || w.ClassName.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal))
+        // Chromium/Electron and Firefox stop repainting while fully covered (or on another desktop): the picture may be old.
+        if (w.ClassName == "MozillaWindowClass" || w.ClassName.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal) || otherDesktop)
             what += " (covered: may be an old frame; observe reads it live)";
         return bmp;
     }

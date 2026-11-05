@@ -81,6 +81,7 @@ public enum WindowFlags
     Disabled = 1 << 4,
     Elevated = 1 << 5,
     Topmost = 1 << 6,
+    OtherDesktop = 1 << 7,
 }
 
 /// <param name="Monitor">Its display's number (m2); 0 with a single monitor, so that output stays unchanged.</param>
@@ -89,4 +90,6 @@ public sealed record WindowInfo(
     string Kind, Rect Bounds, string? OwnerId, WindowFlags Flags, int Monitor = 0)
 {
     public bool Has(WindowFlags f) => (Flags & f) != 0;
+    /// <summary>With OtherDesktop: the 1-based virtual desktop number, 0 when unknown.</summary>
+    public int Desktop { get; init; }
 }

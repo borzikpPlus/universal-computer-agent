@@ -332,7 +332,12 @@ public sealed partial class Agent
     /// </summary>
     WindowInfo? BrowserWindow(TabInfo tab)
     {
-        var wins = Windows.List().Where(w => w.App == tab.Browser).ToList();
+        // A browser window on another virtual desktop is never brought in front: that would switch the user's desktop.
+        // When the tab's own window is there, none: the user's one window here is not a stand-in for it.
+        var all = Windows.List().Where(w => w.App == tab.Browser).ToList();
+        if (all.Any(w => w.Has(WindowFlags.OtherDesktop) && tab.Title.Length > 0 && w.Title.StartsWith(tab.Title, StringComparison.Ordinal)))
+            return null;
+        var wins = all.Where(w => !w.Has(WindowFlags.OtherDesktop)).ToList();
         return wins.FirstOrDefault(w => tab.Title.Length > 0 && w.Title.StartsWith(tab.Title, StringComparison.Ordinal))
                ?? (wins.Count == 1 ? wins[0] : null);
     }

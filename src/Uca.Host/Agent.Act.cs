@@ -163,6 +163,7 @@ public sealed partial class Agent
             var hw = cap.Hwnd != 0 ? cap.Hwnd : WindowService.WindowAt(p.X, p.Y);
             var hwInfo = Windows.Describe(hw);
             NotOwnWindow(hwInfo);
+            if (action != "read") VirtualDesktops.RefuseAct(hwInfo);
             return PointTarget(action, a, hw, hwInfo, p, $"{target}@({p.X},{p.Y})") with { PointText = ocrText, Display = cap.Display, Anchor = anchor };
         }
 
@@ -184,6 +185,7 @@ public sealed partial class Agent
         if (info.Has(WindowFlags.Elevated))
             throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} {info.App} runs as administrator; UCA cannot control it (by design)");
         NotOwnWindow(info);
+        if (action != "read") VirtualDesktops.RefuseAct(info); // plan read steps resolve through here too
 
         if (query is not null)
         {
@@ -696,6 +698,8 @@ public sealed partial class Agent
         if (Ref.TryParse(to, out var r) && r.Scope == 'w' && r.Item == 'e')
         {
             var h = Windows.HandleOf(r.ScopeRef);
+            // On another desktop its screen spot shows one of the user's own windows: the drop would land there.
+            VirtualDesktops.RefuseAct(Windows.Describe(h));
             var e = Uia.Resolve(h, r.ItemId);
             return e.Node.Bounds.Center;
         }

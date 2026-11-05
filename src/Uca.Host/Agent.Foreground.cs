@@ -155,7 +155,7 @@ public sealed partial class Agent
     /// </summary>
     T? InFront<T>(nint hwnd, Func<T> read) where T : class
     {
-        if (Ui.ControlDisabled || !_lease.Wait(2000)) return null;
+        if (Ui.ControlDisabled || Windows.Describe(hwnd)?.Has(WindowFlags.OtherDesktop) == true || !_lease.Wait(2000)) return null;
         try
         {
             return Foreground(() =>
