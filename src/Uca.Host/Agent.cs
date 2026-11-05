@@ -167,11 +167,14 @@ public sealed partial class Agent : IDisposable
         else
         {
             var root = elemId is null ? Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds) : Uia.Snapshot(hwnd, elemId);
-            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds);
-            var (text, emitted, _) = Format.Tree(root, opts);
+            // An explicit max asks for that many lines: then only it bounds the view, not the default token budget.
+            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds,
+                TokenBudget: A.Int(a, "max") is null ? TreeOptions.DefaultTokenBudget : 0);
+            var (text, _, viewLines) = Format.Tree(root, opts);
             if (elemId is null && !opts.Full) RememberWindow(s, hwnd, root, info);
             string? note = null; // UCA's own hints stay outside the untrusted block
-            if (emitted < 3 && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground))
+            // The view's own line count: a skeleton that folded a big list to one header is not a covered window.
+            if (viewLines < 3 && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground))
             {
                 // Some apps (Firefox) flag all content offscreen while their window is covered or minimized. A browser
                 // with the extension is read through its tabs in the background; otherwise peek in front for a moment.

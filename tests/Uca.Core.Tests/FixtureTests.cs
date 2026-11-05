@@ -70,8 +70,9 @@ public class TokenGateTests
     {
         // Rects on every line by default: the kind of "small" change that silently doubles every observe.
         var f = Corpus.All().Single(x => x.Name == "ide-3k");
-        int plain = Tokens.Estimate(f.Render());
-        int withBounds = Tokens.Estimate(f.Render(new TreeOptions(Bounds: true, Viewport: f.Window.Bounds)));
+        // Token budget off: the skeleton would fold both views under the same cap and hide the per-line cost.
+        int plain = Tokens.Estimate(f.Render(new TreeOptions(Viewport: f.Window.Bounds, TokenBudget: 0)));
+        int withBounds = Tokens.Estimate(f.Render(new TreeOptions(Bounds: true, Viewport: f.Window.Bounds, TokenBudget: 0)));
         Assert.True(Exceeds(plain, withBounds), $"{plain} -> {withBounds}");
     }
 
@@ -90,7 +91,7 @@ public class CorpusTests
     public void HasEveryFrameworkShape()
     {
         string[] expected = ["qt-chat", "electron-partial", "firefox-covered", "minimized-win32", "minimized-qt", "minimized-chromium",
-            "uwp-minimized", "qt-hidden", "ide-3k", "canvas-sparse", "terminal", "owner-drawn"];
+            "uwp-minimized", "qt-hidden", "ide-3k", "canvas-sparse", "terminal", "owner-drawn", "electron-chat"];
         var all = Corpus.All();
         Assert.Equal(expected, all.Select(f => f.Name));
         foreach (var big in all.Where(f => f.Name is "qt-chat" or "ide-3k"))

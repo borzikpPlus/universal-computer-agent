@@ -30,7 +30,7 @@ public static class Corpus
     public static IReadOnlyList<Fixture> All() =>
     [
         QtChat(), ElectronPartial(), FirefoxCovered(), MinimizedWin32(), MinimizedQt(), MinimizedChromium(),
-        UwpMinimized(), QtHidden(), Ide3k(), CanvasSparse(), Terminal(), OwnerDrawn(),
+        UwpMinimized(), QtHidden(), Ide3k(), CanvasSparse(), Terminal(), OwnerDrawn(), ElectronChat(),
     ];
 
     static ElementNode N(string role, string name = "", Rect r = default, ElementFlags f = ElementFlags.None,
@@ -288,6 +288,59 @@ public static class Corpus
             B("New tab", new(910, 200, 40, 40)), B("Open a new tab dropdown", new(950, 200, 40, 40)),
             N("pane", "", new(300, 240, 1200, 660), kids:
                 [N("doc", "Shell", new(300, 240, 1200, 660), ElementFlags.ReadOnly | ElementFlags.Focused | ElementFlags.Focusable, value: buffer, cls: "TermControl")]),
+        ]));
+    }
+
+    /// <summary>
+    /// Electron chat (Discord-shaped), maximized and in front: server rail, channel list whose rows each carry the same
+    /// hover-revealed buttons (still in the accessibility tree, only transparent), bottom-anchored messages with an
+    /// author button, a timestamp link and the same per-message action buttons, member list. The repeated per-item
+    /// buttons are what P3.T8's template collapse targets.
+    /// </summary>
+    static Fixture ElectronChat()
+    {
+        var w = Win(13, "electronchat", "#general | Sample Server - Chat", "Chrome_WidgetWin_1", new(0, 0, 1600, 1000),
+            WindowFlags.Foreground | WindowFlags.Maximized);
+        IEnumerable<ElementNode> Servers() => Enumerable.Range(0, 30).Select(i =>
+            N("treeitem", i == 0 ? "Direct Messages" : $"Server {i}", new(0, 30 + i * 56, 72, 56), ElementFlags.CanSelect | (i == 1 ? ElementFlags.Selected : 0)));
+        IEnumerable<ElementNode> Channels() => Enumerable.Range(0, 40).Select(i =>
+        {
+            int y = 110 + i * 34;
+            return N("item", $"channel-{i} (text channel)", new(72, y, 240, 34), ElementFlags.CanSelect | (i == 0 ? ElementFlags.Selected : 0),
+                kids: [N("link", $"channel-{i}", new(80, y, 150, 34), Click), B("Create Invite", new(260, y + 8, 20, 20)), B("Edit Channel", new(285, y + 8, 20, 20))]);
+        });
+        IEnumerable<ElementNode> Posts() => Enumerable.Range(0, 200).Select(i =>
+        {
+            int y = 880 - (200 - i) * 88;
+            var author = $"User {i % 6}";
+            return N("item", $"{author}, {Msg(i)}, {Clock(i)}", new(312, y, 1000, 86), kids:
+            [
+                B(author, new(380, y + 4, 120, 20)), N("link", $"Today at {Clock(i)}", new(510, y + 4, 100, 20), Click),
+                T(Msg(i), new(380, y + 28, 900, 40)),
+                N("group", "Message Actions", new(1180, y - 16, 120, 32), kids:
+                    [B("Add Reaction", new(1184, y - 12, 24, 24)), B("Reply", new(1212, y - 12, 24, 24)), B("Forward", new(1240, y - 12, 24, 24)), B("More", new(1268, y - 12, 24, 24))]),
+            ]);
+        });
+        IEnumerable<ElementNode> Members() => Enumerable.Range(0, 40).Select(i =>
+            N("item", $"Member {i}", new(1360, 60 + i * 44, 240, 44), ElementFlags.CanSelect, kids: [T($"Member {i}", new(1410, 70 + i * 44, 150, 24))]));
+        string[] tools = ["Threads", "Notification Settings", "Pinned Messages", "Show Member List"];
+        return Make("electron-chat", w, N("window", w.Title, w.Bounds, kids:
+        [
+            N("pane", "", w.Bounds, cls: "Chrome_RenderWidgetHostHWND", kids:
+            [
+                N("doc", "Chat", new(0, 30, 1600, 970), ElementFlags.ReadOnly, kids:
+                [
+                    N("tree", "Servers sidebar", new(0, 30, 72, 970), kids: Servers()),
+                    N("list", "Channels", new(72, 110, 240, 830), kids: Channels()),
+                    N("group", "User area", new(72, 940, 240, 60), kids: [B("Mute", new(220, 950, 28, 28)), B("Deafen", new(250, 950, 28, 28)), B("User Settings", new(280, 950, 28, 28))]),
+                    N("toolbar", "", new(312, 30, 1288, 30), kids:
+                        [.. tools.Select((t, i) => B(t, new(1000 + i * 32, 34, 28, 24))), N("edit", "Search", new(1140, 34, 200, 24), Field), B("Inbox", new(1350, 34, 28, 24))]),
+                    N("list", "Messages in general", new(312, 60, 1048, 820), kids: Posts()),
+                    N("edit", "Message #general", new(330, 900, 1000, 44), Field | ElementFlags.Focused),
+                    B("Upload a File", new(335, 908, 28, 28)), B("Select emoji", new(1290, 908, 28, 28)),
+                    N("list", "Members", new(1360, 60, 240, 940), kids: Members()),
+                ]),
+            ]),
         ]));
     }
 
