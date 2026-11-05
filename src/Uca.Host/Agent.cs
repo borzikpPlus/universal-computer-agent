@@ -96,6 +96,7 @@ public sealed partial class Agent : IDisposable
         Ui.WinEvent += State.OnWinEvent;
         // Monitor plugged, resolution changed (WM_DISPLAYCHANGE): points from earlier captures no longer map to the screen.
         Ui.DisplayChanged += Windows.Displays.Invalidate;
+        Ui.WindowDestroyed += Uia.Forget; // per-window caches must not outlive the handle value
         Browser.Changed += State.Bump;
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);

@@ -33,6 +33,8 @@ public sealed class UiThread : IDisposable
     int _lastX = int.MinValue, _lastY;
 
     public event Action<uint, nint>? WinEvent;
+    /// <summary>A window was destroyed (any window: once gone, its handle no longer tells whether it was top-level).</summary>
+    public event Action<nint>? WindowDestroyed;
     public event Action? ExitRequested;
     /// <summary>WM_DISPLAYCHANGE: a monitor was added or removed, or a resolution changed. Raised on the UI thread.</summary>
     public event Action? DisplayChanged;
@@ -207,6 +209,7 @@ public sealed class UiThread : IDisposable
         if (ev >= EVENT_OBJECT_CREATE)
         {
             if (idObject != 0 || idChild != 0 || hwnd == 0) return; // window objects only
+            if (ev == EVENT_OBJECT_DESTROY) WindowDestroyed?.Invoke(hwnd);
             if (GetAncestor(hwnd, GA_ROOT) != hwnd) return; // top-level only
         }
         WinEvent?.Invoke(ev, hwnd);

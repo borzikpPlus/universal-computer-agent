@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -14,7 +13,8 @@ public sealed class WindowService
     readonly Dictionary<nint, (int Id, uint Pid)> _ids = [];
     readonly Dictionary<int, nint> _handles = [];
     int _nextId = 1;
-    readonly ConcurrentDictionary<uint, (string Name, bool Elevated)> _procs = new();
+    // Keyed by (PID, start time): a PID reused by a new process must not inherit the old one's name or elevation.
+    readonly ReuseSafeCache<uint, (string Name, bool Elevated)> _procs = new(512);
     readonly uint _ownPid = (uint)Environment.ProcessId;
 
     public string IdOf(nint hwnd)
@@ -227,14 +227,15 @@ public sealed class WindowService
 
     public (string Name, bool Elevated) ProcessInfo(uint pid)
     {
-        if (_procs.TryGetValue(pid, out var cached)) return cached;
         string name = "?";
         bool elevated = false;
+        long started = 0;
         var h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (h != 0)
         {
             try
             {
+                if (GetProcessTimes(h, out started, out _, out _, out _) && _procs.TryGet(pid, started, out var cached)) return cached;
                 var sb = new StringBuilder(1024);
                 uint size = (uint)sb.Capacity;
                 if (QueryFullProcessImageNameW(h, 0, sb, ref size))
@@ -249,7 +250,7 @@ public sealed class WindowService
             finally { CloseHandle(h); }
         }
         var v = (name, elevated);
-        if (name != "?") _procs[pid] = v;
+        if (name != "?" && started != 0) _procs.Set(pid, started, v); // without a start time a reused PID could not be told apart
         return v;
     }
 

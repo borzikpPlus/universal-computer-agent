@@ -84,55 +84,86 @@ public sealed class UiaService
         }
     }
 
-    readonly Dictionary<nint, bool> _visibleWalk = [];
+    // Keyed by (HWND, owner PID): a handle value reused by another app starts over instead of inheriting the plan.
+    readonly ReuseSafeCache<nint, (WalkPlan Plan, long FullMs)> _walks = new(64);
+    readonly ReuseSafeCache<nint, SettleRead> _settled = new(64); // Chromium/Electron: the last settled read
+
+    static long Owner(nint hwnd)
+    {
+        Native.GetWindowThreadProcessId(hwnd, out uint pid);
+        return pid;
+    }
+
+    /// <summary>After a read: the window still exists with the same owner, so a Forget did not run meanwhile.</summary>
+    static bool StillOwned(nint hwnd, long pid) => pid != 0 && Owner(hwnd) == pid;
+
+    static bool Alive(nint hwnd) => Native.IsWindow(hwnd);
+
+    /// <summary>The window was destroyed: drop what was learned about it.</summary>
+    public void Forget(nint hwnd)
+    {
+        _walks.Forget(hwnd);
+        _settled.Forget(hwnd);
+    }
 
     /// <summary>
-    /// Picks the faster strategy per window, measured on first sight: one cached round trip for the whole tree is
-    /// best for most apps; huge trees that are mostly invisible (Telegram's 35 000 px chat list) are faster walked
-    /// level by level, descending only into what intersects the window.
+    /// Picks the faster strategy per window: one cached round trip for the whole tree is best for most apps; huge
+    /// trees that are mostly invisible (Telegram's 35 000 px chat list) are faster walked level by level,
+    /// descending only into what intersects the window. First sight returns its full read; a big slow tree is
+    /// measured against the visible walk on the next read, so first contact never pays for three reads.
     /// </summary>
-    public ElementNode SnapshotAuto(nint hwnd, Rect viewport)
-    {
-        bool known, visibleWalk;
-        lock (_lock) known = _visibleWalk.TryGetValue(hwnd, out visibleWalk);
-        if (!known && Native.ClassName(hwnd).StartsWith("Qt", StringComparison.Ordinal))
-        {
-            // Qt answers UI Automation on its UI thread: a full read of a huge tree visibly freezes the app
-            // (Telegram). Walk only what is on screen, and never probe with a full read.
-            lock (_lock) _visibleWalk[hwnd] = true;
-            return SnapshotBounded(hwnd, 3000, viewport);
-        }
-        if (known) return visibleWalk ? SnapshotBounded(hwnd, 6000, viewport) : Snapshot(hwnd);
+    public ElementNode SnapshotAuto(nint hwnd, Rect viewport) => SnapshotAuto(hwnd, viewport, out _);
 
-        var sw = Stopwatch.StartNew();
-        var full = Snapshot(hwnd);
-        long fullMs = sw.ElapsedMilliseconds;
-        if (fullMs < 200 || Count(full) < 1500)
+    ElementNode SnapshotAuto(nint hwnd, Rect viewport, out bool visible)
+    {
+        long pid = Owner(hwnd);
+        visible = true;
+        if (!_walks.TryGet(hwnd, pid, out var walk))
         {
-            lock (_lock) _visibleWalk[hwnd] = false;
+            if (Native.ClassName(hwnd).StartsWith("Qt", StringComparison.Ordinal))
+            {
+                // Qt answers UI Automation on its UI thread: a full read of a huge tree visibly freezes the app
+                // (Telegram). Walk only what is on screen, and never probe with a full read.
+                _walks.Set(hwnd, pid, (WalkPlan.Visible, 0), Alive);
+                return SnapshotBounded(hwnd, 3000, viewport);
+            }
+            var sw = Stopwatch.StartNew();
+            var full = Snapshot(hwnd);
+            if (StillOwned(hwnd, pid))
+                _walks.Set(hwnd, pid, (SnapshotPolicy.AfterFirstRead(sw.ElapsedMilliseconds, Count(full)), sw.ElapsedMilliseconds), Alive);
+            visible = false;
             return full;
         }
-        sw.Restart();
+        if (walk.Plan == WalkPlan.Visible) return SnapshotBounded(hwnd, 6000, viewport);
+        visible = false;
+        if (walk.Plan == WalkPlan.Full) return Snapshot(hwnd);
+
+        var probe = Stopwatch.StartNew();
         var vis = SnapshotBounded(hwnd, 6000, viewport);
-        bool faster = sw.ElapsedMilliseconds < fullMs * 0.7;
-        lock (_lock) _visibleWalk[hwnd] = faster;
-        return faster ? vis : Snapshot(hwnd); // re-read so the element registry matches the tree we return
+        var plan = SnapshotPolicy.AfterProbe(walk.FullMs, probe.ElapsedMilliseconds);
+        if (StillOwned(hwnd, pid)) _walks.Set(hwnd, pid, (plan, walk.FullMs), Alive);
+        visible = plan == WalkPlan.Visible;
+        return visible ? vis : Snapshot(hwnd); // re-read so the element registry matches the tree we return
     }
 
     /// <summary>
     /// Snapshot that copes with Chromium/Electron lazily building their accessibility tree on first UIA contact:
-    /// a suspiciously small tree is re-read a few times.
+    /// a suspiciously small tree is re-read a few times. A settled window is remembered with its node count, so
+    /// re-observing it does not sleep, unless its tree fell below a quarter of that count: Chromium's
+    /// AutoDisableAccessibility tore it down, and it is rebuilt like on first contact. Full reads and visible
+    /// walks are compared only with their own kind (see <see cref="SnapshotPolicy.Settle"/>).
     /// </summary>
     public ElementNode SnapshotSettled(nint hwnd, string windowClass, Rect? viewport = null)
     {
-        var root = viewport is { } v ? SnapshotAuto(hwnd, v) : Snapshot(hwnd);
+        long pid = Owner(hwnd);
+        bool visible = false;
+        var root = viewport is { } v ? SnapshotAuto(hwnd, v, out visible) : Snapshot(hwnd);
         if (!windowClass.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal)) return root;
-        for (int i = 0; i < 4 && Count(root) < 60; i++)
-        {
-            Thread.Sleep(250);
-            root = Snapshot(hwnd);
-        }
-        return root;
+        SettleRead? settled = _settled.TryGet(hwnd, pid, out var s) ? s : null;
+        var (tree, remember) = SnapshotPolicy.Settle<(ElementNode Root, bool Visible)>(settled, (root, visible),
+            t => new SettleRead(Count(t.Root), t.Visible), () => (Snapshot(hwnd), false), () => Thread.Sleep(250));
+        if (remember is { } r && StillOwned(hwnd, pid)) _settled.Set(hwnd, pid, r, Alive);
+        return tree.Root;
     }
 
     /// <summary>Alternative for huge trees: breadth-first, one round trip per container, stops at a node budget.</summary>
