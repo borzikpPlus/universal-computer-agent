@@ -38,6 +38,8 @@ public sealed class UiaService
     // Covers only the window map. Reads run unlocked; each window's registry serializes its own writes (P2.T1).
     readonly Lock _lock = new();
     readonly Dictionary<long, WindowElements> _windows = [];
+    // Reads keyed by window run on UiaExecutor's threads under a deadline (P2.T2a); nested reads run inline.
+    readonly UiaExecutor _exec = new();
 
     public UiaService()
     {
@@ -66,7 +68,7 @@ public sealed class UiaService
     // ---- Snapshots ---------------------------------------------------------------------------------------------
 
     /// <summary>Whole control-view subtree of a window (or of an element) in one cached round trip.</summary>
-    public ElementNode Snapshot(nint hwnd, int? rootElementId = null, int maxNodes = 6000)
+    public ElementNode Snapshot(nint hwnd, int? rootElementId = null, int maxNodes = 6000) => _exec.Run(hwnd, "snapshot", () =>
     {
         var reg = Registry(hwnd);
         IUIAutomationElement root;
@@ -83,7 +85,7 @@ public sealed class UiaService
         var node = Convert(root, null, read, ref budget, withChildren: true);
         reg.Commit(read, trim: true);
         return node;
-    }
+    });
 
     // Keyed by (HWND, owner PID): a handle value reused by another app starts over instead of inheriting the plan.
     readonly ReuseSafeCache<nint, (WalkPlan Plan, long FullMs)> _walks = new(64);
@@ -113,7 +115,7 @@ public sealed class UiaService
     /// descending only into what intersects the window. First sight returns its full read; a big slow tree is
     /// measured against the visible walk on the next read, so first contact never pays for three reads.
     /// </summary>
-    public ElementNode SnapshotAuto(nint hwnd, Rect viewport) => SnapshotAuto(hwnd, viewport, out _);
+    public ElementNode SnapshotAuto(nint hwnd, Rect viewport) => _exec.Run(hwnd, "snapshot", () => SnapshotAuto(hwnd, viewport, out _));
 
     ElementNode SnapshotAuto(nint hwnd, Rect viewport, out bool visible)
     {
@@ -154,7 +156,7 @@ public sealed class UiaService
     /// AutoDisableAccessibility tore it down, and it is rebuilt like on first contact. Full reads and visible
     /// walks are compared only with their own kind (see <see cref="SnapshotPolicy.Settle"/>).
     /// </summary>
-    public ElementNode SnapshotSettled(nint hwnd, string windowClass, Rect? viewport = null)
+    public ElementNode SnapshotSettled(nint hwnd, string windowClass, Rect? viewport = null) => _exec.Run(hwnd, "snapshot", () =>
     {
         long pid = Owner(hwnd);
         bool visible = false;
@@ -165,10 +167,10 @@ public sealed class UiaService
             t => new SettleRead(Count(t.Root), t.Visible), () => (Snapshot(hwnd), false), () => Thread.Sleep(250));
         if (remember is { } r && StillOwned(hwnd, pid)) _settled.Set(hwnd, pid, r, Alive);
         return tree.Root;
-    }
+    });
 
     /// <summary>Alternative for huge trees: breadth-first, one round trip per container, stops at a node budget.</summary>
-    public ElementNode SnapshotBounded(nint hwnd, int maxNodes, Rect? viewport = null)
+    public ElementNode SnapshotBounded(nint hwnd, int maxNodes, Rect? viewport = null) => _exec.Run(hwnd, "snapshot", () =>
     {
         var reg = Registry(hwnd);
         IUIAutomationElement root;
@@ -177,6 +179,7 @@ public sealed class UiaService
         var read = new List<Seen>();
         var rootNode = BoundedWalk.Run(root, maxNodes, viewport, (el, isRoot) =>
         {
+            if (KeyedExecutor.CurrentExpired) return null; // the caller got APP_HUNG: stop round trips, free the thread
             try { return Items(isRoot ? el.GetCachedChildren() : el.BuildUpdatedCache(_childrenReq).GetCachedChildren()); }
             catch (Exception uiaEx) when (IsUia(uiaEx)) { return null; }
         }, (el, parent) =>
@@ -186,7 +189,7 @@ public sealed class UiaService
         });
         reg.Commit(read, trim: true);
         return rootNode;
-    }
+    });
 
     static List<IUIAutomationElement>? Items(IUIAutomationElementArray? a)
     {
@@ -299,7 +302,7 @@ public sealed class UiaService
     // ---- Search & resolution -----------------------------------------------------------------------------------
 
     /// <summary>Provider-side search (exact/substring/case-insensitive), then client-side filter for ^ and regex.</summary>
-    public List<ElementNode> Find(nint hwnd, Selector sel, int? withinId = null, int limit = 50)
+    public List<ElementNode> Find(nint hwnd, Selector sel, int? withinId = null, int limit = 50) => _exec.Run(hwnd, "find", () =>
     {
         var reg = Registry(hwnd);
         IUIAutomationElement scope;
@@ -329,10 +332,10 @@ public sealed class UiaService
         }
         reg.Commit(read, trim: false);
         return result;
-    }
+    });
 
     /// <summary>Returns a live element for eN, rebinding transparently if the element was re-created.</summary>
-    public Entry Resolve(nint hwnd, int id)
+    public Entry Resolve(nint hwnd, int id) => _exec.Run(hwnd, "resolve", () =>
     {
         var reg = Registry(hwnd);
         var e = reg.Get(id);
@@ -348,7 +351,7 @@ public sealed class UiaService
             return Rebind(hwnd, reg, id, e);
         }
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"e{id}"); }
-    }
+    });
 
     Entry Rebind(nint hwnd, WindowElements reg, int id, Entry old)
     {
@@ -392,7 +395,7 @@ public sealed class UiaService
     /// sibling that leads nowhere useful (Slack lays an empty pane over its page) yields to the next one.
     /// Returns the innermost element on that path that <paramref name="prefer"/> accepts, else the innermost named one.
     /// </summary>
-    public Entry? ElementAtIn(nint hwnd, int x, int y, Func<ElementNode, bool> prefer)
+    public Entry? ElementAtIn(nint hwnd, int x, int y, Func<ElementNode, bool> prefer) => _exec.Run<Entry?>(hwnd, "point lookup", () =>
     {
         var reg = Registry(hwnd);
         var path = new List<IUIAutomationElement>();
@@ -443,7 +446,7 @@ public sealed class UiaService
         foreach (var el in path) Convert(el, null, read, ref b, withChildren: false);
         var entries = reg.Commit(read, trim: false);
         return entries.LastOrDefault(e => prefer(e.Node)) ?? entries.LastOrDefault(e => e.Node.Name.Length > 0) ?? entries[^1];
-    }
+    });
 
     public ElementNode? FocusedElement(out nint hwnd)
     {
