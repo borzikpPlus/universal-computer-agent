@@ -1,0 +1,1481 @@
+{
+ "summary": "Backbone unchanged: the Pragmatic-incremental plan (judge sum 25.0), which measures first, then ships small verified wins, then hardens, with every platform bet run as a numeric go/no-go spike. All 12 claims checked by verifiers were refuted, so each dependent task was rebuilt:\n- Covered Firefox is not recoverable from geometry alone (C1).\n- Minimized windows depend on the provider (C2), and Telegram hidden to the tray has an empty tree (C3).\n- Hooks miss elevated and secure-desktop input, and Replay's keys are unmarked (C4).\n- A managed hook is coupled to GC pauses, and the planned metric could not measure it (C5).\n- Qt raises no WinEvents (C6).\n- Plain SetForegroundWindow fails after user input (C7).\n- Launches can take focus through explorer.exe, an expired lock or topmost splash windows (C8).\n- Hit tests are only conservative (C9).\n- Parallel OCR is unproven (C10, now spike S19).\n- Other-desktop pattern calls can switch the user's desktop (C11).\n- UIA timeouts are process-wide (C12).\n\nLocal probes this session found:\n- AutoSetFocus defaults to TRUE and is per-instance, so it gets its own spike, S22.\n- PropertyConditionFlags_MatchSubstring is available.\n- VS 18 Community with VC tools is installed, so a native hook shim needs no new download.\n- InFront activates the target window (Agent.Foreground.cs:157-171).\n- Replay's keyboard events carry no marker, and XBUTTON events are dropped (InputService.cs:187-198).\n\nAll 25 critic gaps are handled: 13 new tasks, 7 new spikes, and splits of P0.T3, P1.T1, P1.T15, P2.T2, P2.T9, P3.T10 and S15. The safety model is unchanged or tighter. The MCP surface stays at 6 tools and grows by at most 40 tokens net.",
+ "targetArchitecture": "THREADS:\n- uca-ui (STA): tray, hotkey, ConfirmForm. It holds the LL hooks until P2.T3, at HighQoS and Highest priority (P1.T23).\n- uca-events (new in P1.T19): a bare message loop that owns every SetWinEventHook. Callbacks only record and signal, so a WinEvent burst no longer delays the LL hooks.\n- uca-input (P2.T3, switch, default off): owns WH_KEYBOARD_LL and WH_MOUSE_LL with allocation-free procs over the pure Uca.Core.ShieldState. If P0.T3d shows hook stalls coupled to GC pauses beyond budget, S17 moves the hold/pass decision into a native or NativeAOT shim with its own runtime and a ring buffer.\n- uia-workers: 2-4 MTA threads behind Uca.Core.KeyedExecutor. FIFO per HWND, or per PID for Qt. Single-flight, deadlines, and an explicit call id for attribution. At most 4 abandoned workers, plus quarantine of a process after one abandonment.\n- UIA timeouts: one process-wide setting (2000/3000 ms), because C12 showed these are process-wide.\n- AutoSetFocus is per-instance (verified). S22 decides whether background pattern calls get a dedicated instance with AutoSetFocus=false.\n- Hung vs busy: IsHungAppWindow means APP_HUNG; a 50 ms WM_NULL timeout means busy, so back off.\n- uia-events-hub (P3, only after S5): handler removals with deadlines; a blocking provider is quarantined and the hub thread replaced.\n- Pixel/OCR work runs at BelowNormal/EcoQoS.\n\nSTATE:\n- ChangeTracker keeps versions per root/tab and trust per (app, signal source). Element signals exist only for Chromium/Electron/Firefox (WinEvents, C6). Qt and XAML need UIA events or budgeted polls.\n- SnapshotCache: TTL 2 s by default, up to 30-60 s only for S5-high-trust windows with no events since the snapshot plus a cheap revalidation. Never used for acting.\n- Element COM references are released after an idle TTL and rebound by RuntimeId.\n- One UIA budget per target process, shared by all sessions, waits, watches and effects.\n- A burst-in-progress record makes crashes recoverable.\n\nPERCEPTION:\n- Read paths never activate, restore, move, raise or set the cursor. InFront is removed.\n- Chromium/Electron/Qt/Win32 keep TrustOffscreen (Chromium's IsOffscreen is not caused by occlusion).\n- Covered Firefox is read through the bridge DOM, or through the S2 active-document filter if it passes, or answered as '(hidden while covered)' with the baseline age.\n- Minimized windows: the viewport is inferred from the observed rects (restored or -32000-offset). Minimized Chromium is labelled. Minimized UWP is skipped without UIA calls.\n- Tray-hidden windows keep their ref and are answered honestly; S16 decides Electron reads.\n- Capture never returns another window's pixels: covered windows use PrintWindow, visible windows a verified-visible region grab; otherwise CAPTURE_BLOCKED, OCCLUDED or CAPTURE_FAILED.\n- Text is fenced; elements carry provenance; OCR fusion runs only for sparse regions, with password areas masked.\n\nACTING:\n- Gate, physical-click confirmation and in-burst re-judging are unchanged.\n- Presence: held keys expire and are reconciled through GetAsyncKeyState only for same-IL foregrounds; reset on lock, desktop switch or an elevated foreground; an elevated foreground means the user is active; OSK/voice/IME windows mean busy; foreign injected input counts as the user.\n- Foreground attribution is decided synchronously in the hook (click target or an Alt+Tab/Win sequence), never by timing alone.\n- All UCA replay and cursor restores are marked.\n- Activation: the path is chosen by foreground right; Alt is masked; refused flashes are stopped.\n- Real clicks: conservative hit test right before button-down (root/owner, windows above, enabled, capture or menu mode); risk is judged by the riskiest element on the point's path.\n- Launch keeps today's hold until S9 passes.\n- FocusGuard (P2.T5) after S18. Bursts on other desktops are refused.\n\nSURFACE: 6 tools; text-only results; tools/list frozen per session; condition grammar written once; results clamped at 45k chars; tokens calibrated per script. New error codes: USER_BUSY, LOCKED, SECURE_DESKTOP, OTHER_DESKTOP, CAPTURE_BLOCKED, OCCLUDED, APP_BUSY.",
+ "phases": [
+  {
+   "id": "P0",
+   "name": "P0 Baseline, test seams, telemetry (week 1)",
+   "goal": "Make every target measurable from the journal and testable in Uca.Core. No behaviour change.",
+   "tasks": [
+    {
+     "id": "P0.T1",
+     "title": "Version-control baseline",
+     "rationale": "The repo has no commits. The P1-P2 refactors of UiThread and UiaService need an undo point.",
+     "changes": "git init in C:/UCA; .gitignore for bin/obj/artifacts; one local commit; no remote.",
+     "acceptance": "git status is clean; out-of-tree build and tests are green.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Approve git init and a local baseline commit (no remote, no push)."
+    },
+    {
+     "id": "P0.T2",
+     "title": "Extract ElementRegistry<TEl> and ShieldState into Uca.Core, with tests",
+     "rationale": "Ref stability and the input shield must be pinned by tests before anything touches them. C4 showed the shield also needs an explicit input-origin model.",
+     "changes": "- src/Uca.Core/ElementRegistry.cs: RuntimeKey->id, Rebind, Trim at 20k, its own lock.\n- src/Uca.Core/ShieldState.cs: Begin(maxMs, mode); OnKey/OnMouse(origin: Physical|UcaMarked|ForeignInjected) -> Pass|Swallow|Hold; End -> held, releases to synthesize, aborted, overflowDropped.\n- The UiThread procs delegate to it; behaviour is identical today (ForeignInjected passes, as now).",
+     "approach": "Move the logic verbatim. Events beyond 2000 are counted as dropped (today they vanish silently).",
+     "acceptance": "- >=8 registry tests.\n- >=15 ShieldState sequence tests: Nov-2026 stuck key and stuck button, Esc, kill switch with modifiers held, a key-up lost across a desktop switch.\n- 10,000-sequence randomized fuzz test: no key or button left down, order kept, nothing replayed outside the user's window.\n- The decision function allocates 0 bytes.\n- All 98 existing tests green.",
+     "benchmark": "dotnet test with --artifacts-path in the scratchpad.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P0.T3a",
+     "title": "Disturbance and latency ledger",
+     "rationale": "'Never disturb' must become a number. Today a burst step mixes idle wait, work and hold, and the activation path and held counts are discarded.",
+     "changes": "- Agent.Foreground.cs fills a DisturbanceRecord per step: tier, idle_wait_ms, hold_ms, shield mode, held, replayed, dropped (by origin), activation path (plain|alt|attach|fail, returned by WindowService.Activate), flash_seen, giveback_ms/ok, peek, cursor_restored, clipboard_swap.\n- Observe logs snapshot_ms, nodes, strategy. WaitFor logs checks, check_ms, wake source.\n- CallEntry gets out_tok (per-script ratio from P0.T5), img_tok (w*h/750), gap_ms, win (src/Uca.Core/TokenMeter.cs).\n- Launch entries get fg_lock_timeout (live SPI value) and the samples needed by S9.",
+     "approach": "Numbers and enums only; never text.",
+     "acceptance": "Unit tests: TokenMeter; stable keys; no text fields. Build green.",
+     "benchmark": "One day of normal use fills every field, after the user installs a build.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T2"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P0.T3b",
+     "title": "Disturbance probes that also see what the OS and the providers did",
+     "rationale": "Counting only UCA's own SetForegroundWindow/ShowWindow/SetCursorPos calls misses provider self-activation, topmost popups and screen-reader modes. AsyncLocal attribution also breaks once work moves to executor threads (critic gap 7).",
+     "changes": "- Per-call probe counters with an explicit call id (no AsyncLocal).\n- Also journal, during each UCA call with no physical input just before it: EVENT_SYSTEM_FOREGROUND changes, newly shown topmost windows, and the cursor position before and after.\n- 'focus fight' metric: a physical Alt+Tab or click to another window within 2 s after a give-back.",
+     "acceptance": "Probe-scope tests under parallel fake calls; counters attributed to the right call id.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T3a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P0.T3c",
+     "title": "Resource sampler, including 'user active, UCA idle'",
+     "rationale": "Idle cost measured while the user is idle misses costs that grow with the user's activity: the mouse hook on every move, and global WinEvents from every process (critic gap 8).",
+     "changes": "Every 5 min:\n- cpu_ms, private MB, gen2 count;\n- GC suspension histogram from an in-process EventListener (GCSuspendEEBegin..GCRestartEEEnd);\n- WinEvent callbacks per type;\n- hook callbacks per second;\n- CPU split into user-active and user-idle minutes.\nOn first contact with an app, sample that app's CPU and private bytes before, then +60 s after (PROCESS_QUERY_LIMITED_INFORMATION, same user only).",
+     "acceptance": "Serialization tests; the sampler costs <0.05% CPU (self-timed).",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T3a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P0.T3d",
+     "title": "Hook latency measured correctly",
+     "rationale": "KBDLLHOOKSTRUCT.time is a tick-count stamp with 15.6 ms steps on this machine, so it cannot verify p99 <=1 ms (C5, critic gap 6).",
+     "changes": "- QPC at hook entry and exit (callback duration).\n- A QPC-stamped PostThreadMessage ping to the hook thread every 2 s (pump latency).\n- Correlation with GC suspension events.\n- A fixture-only end-to-end mode: SendInput with a QPC value in dwExtraInfo under a separate test-marker range.",
+     "acceptance": "Histogram tests; the test-marker range is never treated as UCA's or the user's input outside fixture mode.",
+     "benchmark": "Consented fixture run (scripted 50 observes + 10 OCR): this decides P2.T3 and S17.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T3c"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P0.T4",
+     "title": "uca report --turns --interference",
+     "rationale": "Baselines for the turn and disturbance targets.",
+     "changes": "src/Uca.Core/JournalStats.cs (pure). Report.cs prints:\n- tokens per tool/app at p50/p95; images per session;\n- wait->observe, act->observe, capture-after-observe and error->observe rates;\n- think-gap p50/p90; bursts per hour; hold p50/p95;\n- peeks per day; focus fights; activation-path mix; flashes; dropped non-release keys by origin;\n- launch samples; hook p99; GC suspension max.",
+     "acceptance": ">=10 tests on synthetic JSONL; no argument text in the output.",
+     "benchmark": "The user runs 'uca report 7' (read-only); the baseline goes into docs/BENCHMARKS.md.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T3b",
+      "P0.T3c",
+      "P0.T3d"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P0.T5",
+     "title": "Tool text in Core: budget, determinism, per-script token calibration",
+     "rationale": "A changed tools/list invalidates the prompt cache. chars/3.5 undercounts Russian text and the multi-byte fence characters. The +40-token cap needs an explicit ledger (critic gap 20).",
+     "changes": "- Move Instructions, Defs, Cond, Sel and Win into src/Uca.Core/ToolText.cs.\n- tools/list is frozen per session; the condition grammar is written once.\n- TokenRatio per script (Latin, Cyrillic, symbols), calibrated once on synthetic fixtures.\n- A per-change token ledger in the test: every addition lists the saving that pays for it.",
+     "acceptance": "- Definitions + instructions <= today + 40 calibrated tokens.\n- Two renders are byte-identical.\n- A mid-session workflow save leaves the session's bytes unchanged.\n- A golden test shows the move changed nothing else.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": "Calibration: use the count_tokens endpoint with your API key (documented as free and rate-limited; confirmed before the first call), or one measured pilot."
+    },
+    {
+     "id": "P0.T6",
+     "title": "Fixture corpus and token regression gate",
+     "rationale": "Token regressions happen silently. The C1-C3 cases need synthetic trees too.",
+     "changes": "- src/Uca.Core/NodeJson.cs.\n- Synthetic fixtures: qt-chat 3k nodes; electron-partial; firefox-covered with a background-tab document stacked in the same cell, a closed popup and empty rects; minimized-win32 at -32000; minimized-qt at restored coordinates; minimized-chromium at 0,0; uwp-minimized frame; qt-hidden root without children; ide-3k; canvas-sparse; terminal; owner-drawn panel.\n- baselines.json.",
+     "acceptance": "The gate fails at +20% calibrated tokens per fixture; no real user content.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    }
+   ]
+  },
+  {
+   "id": "P1",
+   "name": "P1 Quick wins: no peeks, honest reads, fewer turns, gentler bursts (weeks 1-3)",
+   "goal": "Ship the biggest verified wins as small diffs, each checked by build plus unit tests; anything that depends on refuted assumptions waits for its spike.",
+   "tasks": [
+    {
+     "id": "P1.T1a",
+     "title": "Honest capture: never another window's pixels",
+     "rationale": "When PrintWindow returns black and the peek is refused, capture silently grabs the screen area of whatever covers the window (Agent.cs:250-257, verified). Elevated or GPU windows that are fully visible should stay capturable (critic gap 14).",
+     "changes": "CaptureTool, for a target window:\n1. If it is covered: PrintWindow; if that is black -> CAPTURE_FAILED 'renders nothing while covered'.\n2. If it is visible: a verified-visible region grab. WindowFromPoint is sampled on a grid; windows above the target (GW_HWNDPREV walk, which also catches disabled ones) must not contain the region; the root must be the target or an owned popup. Then BitBlt, labelled 'screen grab'. Otherwise OCCLUDED, naming the covering window.\n3. GetWindowDisplayAffinity != NONE -> CAPTURE_BLOCKED; never OCR it.\nThe line-257 fallback is removed for window targets.",
+     "acceptance": "Decision-table tests over synthetic z-orders. Grep: no GrabScreen path for a window target without verification. Build green.",
+     "benchmark": "Journal: captures returning another window's pixels = 0.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T1b",
+     "title": "Observe never peeks; covered and minimized windows answered honestly",
+     "rationale": "InFront activates the target (Agent.Foreground.cs:164), which breaches non-negotiable #1.\n- C1: Chromium/Electron IsOffscreen is not caused by occlusion, so their reads are already correct. Firefox covered trees cannot be fixed by geometry: background-tab documents sit in the same grid cell, closed popups become OFFSCREEN, and rects can be empty.\n- C2: minimized rects depend on the provider. UWP is suspended.",
+     "changes": "- Delete InFront.\n- Firefox all-offscreen trees: bridge DOM if connected; else the S2 filter once it passes; else '(Firefox hides content while covered; last seen Ns ago)' plus baseline lines.\n- Minimized windows: viewport inferred from the observed rects of the content root (restored rect from GetWindowPlacement, converted from workspace coordinates, or the -32000-offset rect), labelled '(minimized: positions approximate)'.\n- Minimized Chromium (origin 0,0): labelled 'may be stale or incomplete'.\n- Minimized UWP (ApplicationFrameWindow without its CoreWindow child): '(suspended by Windows while minimized)', with no UIA call to the CoreWindow.\n- The capture minimized error stays.",
+     "acceptance": "- Fixture tests: firefox-covered renders the honest note and no background-tab lines; minimized-qt, minimized-win32 and minimized-chromium choose the right viewport; uwp-minimized makes no UIA call (executor fake).\n- Grep: no Activate/ShowWindow is reachable from observe, capture or wait.",
+     "benchmark": "Journal: peek=0 and read-path probe counts=0 for a week.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T6"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T2",
+     "title": "wait returns its evidence",
+     "rationale": "In the real chat loop (wait, observe, reply), the observe costs one turn (~8 s) and 380-1,400 tokens per message.",
+     "changes": "- FindIn returns nodes.\n- wait appends: <=5 matched lines; a <=15-line diff against the baseline; <=20 lines of a newly appeared window. All fenced.\n- Format.Evidence lives in Core. wait runs through Task.Run. Matched windows join s.RefWindows.",
+     "acceptance": "Evidence tests: caps, fences, any/all/not, empty case. p95 <=250 calibrated tokens on fixtures.",
+     "benchmark": "wait->observe(same window) <=5%.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T5"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T3",
+     "title": "Typed conditions: tab scopes, 'changed', 'new', gone fix",
+     "rationale": "Bugs and gaps today:\n- gone:'tN' is true immediately.\n- exists{window:'t3'} throws.\n- Nothing expresses 'something changed'.\n- wait{exists item name/regex} is already satisfied by an older matching message (critic gap 11).",
+     "changes": "- src/Uca.Core/ConditionSpec.cs: w/t scopes, nested any/all/not.\n- ChangeFilter.Significant: ignores removals, focus/selection flips, status/progress, typing indicators, relative timestamps.\n- {changed:'w9'|'w9.e4'|'t3', role?}.\n- exists{..., new:true}: a match counts only if its RuntimeId and its text+position key were both absent from the baseline taken at wait start. That match is the evidence.\n- Tab conditions go through Browser.Page find.",
+     "acceptance": "Parser and fake-source tests:\n- gone:'t3' is false while the tab exists;\n- new:true ignores old matches, including when the provider's RuntimeIds are unstable (text+position fallback);\n- changed fires only on significant lines.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T5"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T4",
+     "title": "observe changes:true, window text:true, 45k clamp",
+     "rationale": "Re-reading a chat should cost tens of tokens. Results over 50k chars are spilled to a file by Claude Code.",
+     "changes": "- 'changes' boolean: Format.Diff against the session baseline.\n- Format.VisibleText plus ReadVisibleText (TextPattern.GetVisibleRanges).\n- All text results clamped at 45,000 chars with an offset footer.\n- IsPassword elements are never included.",
+     "acceptance": "Tests:\n- unchanged <=10 tokens; one new item <=40;\n- no surrogate split; fenced;\n- password nodes never appear in VisibleText or diffs.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T5"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T5",
+     "title": "Fence all UI-derived text",
+     "rationale": "Telegram and Discord messages read through UIA reach the model unfenced (Agent.cs:165, Agent.Effects.cs).",
+     "changes": "- ElementLine fences name, value and AutomationId.\n- Tree, effect and evidence blocks are each wrapped once.\n- Titles in Δ are fenced.",
+     "acceptance": "A name containing the closing fence cannot close a block; <=+10 tokens per observe.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T6",
+     "title": "One UIA budget per target process; lean regex waits",
+     "rationale": "A 5-minute Telegram wait makes ~200 FindAll calls (~60 s on Qt's UI thread). Budgets per wait call add up across sessions, watches and effects (critic gap 9). Qt raises no element signals (C6), so it stays poll-based.",
+     "changes": "src/Uca.Core/AppClass.cs and PollPlan.cs:\n- a per-process token bucket shared by every session, wait, watch and effect;\n- at least one check every 10 s;\n- non-urgent reads deferred while the user typed in that app within 2 s.\nUiaService:\n- FindFirst with a lean <=6-property request when the selector allows it;\n- regex waits: a lean FindAll (Name, ControlType, RuntimeId, rect) scoped to the list container, with CreatePropertyConditionEx(Name, longest regex literal, IgnoreCase|MatchSubstring). Both flags are available in the interop (verified), and the full regex is re-checked client-side.\nDuty caps live in a settings file; the default stays 20%.",
+     "acceptance": ">=20 classifier fingerprint tests; schedule tests with a fake clock and two concurrent waiters; literal-extraction tests.",
+     "benchmark": "check_ms per 5-min Telegram wait: <=30 s at 20%, <=15 s at 5%.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T3a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T7",
+     "title": "Effects settle on real signals; menus and neighbourhood in results",
+     "rationale": "The fixed 150/250 ms sleeps waste time or miss late changes. Real element signals exist only for Chromium/Electron/Firefox (C6).",
+     "changes": "src/Uca.Core/SettleClock.cs:\n- For processes with P1.T19 element events: first signal within 150 ms, then 100 ms of quiet, capped at 600 ms.\n- For all others (Qt, XAML, Win32): today's 150 ms.\nAlso:\n- New menu/popup windows are expanded (<=20 lines).\n- Without a baseline, a 'w9 now:' neighbourhood (<=20 lines) is printed.\n- TabEffects waits for push or complete (<=250 ms).",
+     "acceptance": "SettleClock fake-time tests per signal class; neighbourhood fixture test.",
+     "benchmark": "act p50 <=600 ms (today 747) for Chromium/Firefox targets; others unchanged.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T19"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T8",
+     "title": "Errors carry the fix; plans validate, then halt",
+     "rationale": "error -> observe -> retry and failed plan -> observe -> replan each cost a turn.",
+     "changes": "- src/Uca.Core/NearMatch.cs: TARGET_NOT_FOUND carries candidates.\n- STALE_REF/NOT_INTERACTABLE get a fresh view of <=40 lines.\n- Agent.Run re-resolves each act step before running it.\n- On failure: 'not executed: 4-7' (PlanReport.cs) plus a diff or neighbourhood (<=20 lines).",
+     "acceptance": "NearMatch tests; an executor fake shows nothing runs after a failed precondition; errors <=300 tokens at p95.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T7"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T9",
+     "title": "First-contact cost, reuse-safe caches, accessibility-collapse detection",
+     "rationale": "First sight of Firefox costs ~2.1 s. The Electron settle loop repeats on every observe. Caches are keyed by ids the OS reuses. Chromium's AutoDisableAccessibility can collapse a tree that was remembered as settled (critic gap 17).",
+     "changes": "- SnapshotAuto returns the first full read.\n- 'Electron window settled' is stored with its node count. A drop below 25% of that count re-runs the settle loop (or the S1 warm-up).\n- Strategy map keyed by (HWND, PID), pruned on destroy.\n- PID cache keyed by (PID, start time).",
+     "acceptance": "Reuse tests with simulated PID/HWND reuse; collapse-detection tests.",
+     "benchmark": "First-sight Firefox <=0.8 s; no 250 ms sleeps on re-observe of Discord.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T10",
+     "title": "Pooled capture buffers, background GC, OcrMerge in Core",
+     "rationale": "Each capture puts ~9.2 MB on the LOH. Non-concurrent GC makes every gen2 a full blocking pause in the hook path; C5's evidence favours background GC. Parallel OCR is unproven (C10) and waits for S19.",
+     "changes": "- One pooled, pinned BGRA buffer per size (freed after 30 s idle), written straight into SoftwareBitmap.LockBuffer; pooled JPEG stream.\n- Remove ConcurrentGarbageCollection=false.\n- OcrMerge moves to Core, with word-gap column splitting.\n- IsBlank also runs on screen grabs.\n- The ru/en engines run concurrently only after S19 says GO.",
+     "acceptance": "OcrMerge tests (Cyrillic rule unchanged, columns split). Offline 'uca bench gc' on synthetic bitmaps: LOH <=1 MB per capture+OCR.",
+     "benchmark": "Max GC suspension from P0.T3c must not get worse (go/no-go for background GC).",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T3c"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T11",
+     "title": "Workflows saved as locators, with context preconditions",
+     "rationale": "fromLastRun stores raw eN refs, which are refused in new sessions. Replay without context could send into the wrong chat.",
+     "changes": "- RunCtx records each act step's resolved target.\n- Locator.cs and PlanRewrite.cs: refs become {window:{process,class,title~?}, query:{id | role+name | role+name^, nth}}.\n- A unique match is required.\n- Expect: end state checked within 5 s. Streak: 2 failures demote the workflow.\n- Steps recorded as R3 require the recorded window title or conversation header to match.",
+     "acceptance": "PlanRewrite tests: refs replaced, params kept, password steps dropped, idempotent. Demotion and precondition fakes.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T8"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T12",
+     "title": "Screen-reader-mode guard and paste read-back fix",
+     "rationale": "Qt's accessibility-active state may show Telegram's screen-reader bar; VS Code may enter Screen Reader Optimized mode. A Telegram paste holds input ~2 s because the read-back never matches.",
+     "changes": "- First contact per app per daemon run: look in the already-read tree for VS Code's status item or Telegram's bar, and add one note for the user. Never change their settings or SPI_SETSCREENREADER.\n- EnterText normalizes the read-back (CRLF, NBSP, whitespace, variation selectors), falls back to TextPattern, and journals the mismatch class.\n- The poll is not shortened without S14.",
+     "acceptance": "Tests on synthetic trees and strings.",
+     "benchmark": "Telegram paste p50 <=0.9 s if normalization finds the cause.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T3a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T13",
+     "title": "Burst admission that does not trust the hooks blindly",
+     "rationale": "C4: the hooks miss input to elevated windows and the secure desktop, and can be silently removed. Replay's keys and SetCursorPos are unmarked (InputService.cs:174, 187, verified). In-process UIA/MSAA proxies inject unmarked input. Critic gaps 2-3: OSK, voice typing and IME input; timing-only attribution of foreground changes.",
+     "changes": "- Replay stamps UcaInputMarker on keyboard events. XBUTTON and HWHEEL replay are added.\n- The cursor is restored with a marked absolute SendInput move, not SetCursorPos.\n- src/Uca.Core/Presence.cs: Admit, Wait or Refuse.\n- Held keys and buttons expire after 5 s without events. They are reconciled with GetAsyncKeyState only when the foreground is same-IL on the input desktop, and reset on lock, desktop switch or a return from an elevated foreground.\n- An elevated foreground counts as an active user.\n- Visible OSK, touch keyboard, voice typing or IME candidate windows -> USER_BUSY.\n- Unmarked injected input counts as user activity outside UCA's own pattern calls. During Quietly it is journaled as 'unattributed', because UCA's own proxies may have caused it.\n- src/Uca.Core/UserFocusTracker.cs: decided synchronously in the hook. A new foreground is the user's choice only if their last physical click landed in it (WindowFromPoint root) or an Alt+Tab/Win/taskbar sequence was seen. It is never adopted by timing alone for a process UCA acted on in the last 3 s.",
+     "acceptance": "Decision-table and fuzz cases:\n- a held button blocks;\n- a stuck key from Ctrl+Alt+Del expires;\n- an elevated foreground blocks;\n- Alt+Tab updates the user window;\n- a self-activating target after the user's click elsewhere is not adopted;\n- UCA's replay is never counted as the user.",
+     "benchmark": "Journal: bursts started with input held = 0; focus restored to a stale window = 0; focus fights = 0.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T2"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T14",
+     "title": "Shield modes, heartbeat, and other software's input under the shield",
+     "rationale": "The full shield freezes the cursor in keyboard bursts. Launch and paste can outlive a 3-6 s shield. Injected input from OSK or remote tools passes straight to the hidden target (UiThread.cs:215, 245-247).",
+     "changes": "- ShieldState modes: Keys | KeysAndButtons | Full. Keyboard bursts use KeysAndButtons.\n- Heartbeat with a hard cap of 8 s; CheckUser aborts when <50 ms remain.\n- Focus and cursor are restored only if the user has not acted since the burst began.\n- Switch UCA_SHIELD_FOREIGN (default off): hold and replay, in order, every event that lacks UcaInputMarker, as for physical input.\n- Live-mouse mode is off when SPI_GETACTIVEWINDOWTRACKING is on.",
+     "acceptance": "ShieldState tests per mode, heartbeat, cap and foreign origin; fuzz green with both switch values.",
+     "benchmark": "mouseFrozenMs = 0 in keyboard bursts; shield expired before the end = 0. The foreign switch flips only after a consented OSK fixture check.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T2",
+      "P1.T13"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T15a",
+     "title": "Conservative hit test right before a real click",
+     "rationale": "C9: WindowFromPoint is a conservative, inexact predictor. It misses capture or menu modes, disabled windows, HTTRANSPARENT windows and layout races. ElementAtIn is not a hit test.",
+     "changes": "Inside InputService.Click, after the Move and before button-down:\n- the WindowFromPoint root must be the target, or a window owned by the target's thread;\n- no window above the target (GW_HWNDPREV) contains p;\n- IsWindowEnabled(root);\n- GetGUIThreadInfo of the target thread shows no capture, menu or move-size mode belonging to another window.\nOtherwise OCCLUDED or BUSY_UI. Risk is judged by the riskiest named element on the point's ancestor path. The effect diff verifies the click.",
+     "acceptance": "Decision tests: disabled cover, owned popup, capture mode, menu mode, disabled target.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T13"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T15b",
+     "title": "Bare window-ref clicks refused",
+     "rationale": "'click w9' presses the window centre unjudged (Agent.Act.cs:187).",
+     "changes": "BAD_ARGS: 'use an element ref or at:[x,y]'.",
+     "acceptance": "Risk test.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T15c",
+     "title": "Wheel through the UIA Scroll pattern first",
+     "rationale": "A real wheel needs the window in front.",
+     "changes": "ScrollPattern / ScrollItem first; a real wheel only as a fallback, through P1.T15a.",
+     "acceptance": "Routing tests over synthetic nodes.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T15a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T15d",
+     "title": "Launch: gate judges what will run; Start-menu prewarm",
+     "rationale": "Gate and Launch resolve the app differently. C8: taking launch out of the shield would let new windows take focus (via explorer.exe, an expired lock or topmost splash windows), so the hold stays until S9 passes.",
+     "changes": "- Start-menu resolution is prewarmed outside bursts.\n- The gate judges the resolved entry.\n- Today's launch hold is kept.\n- Journal launch samples and the live SPI_GETFOREGROUNDLOCKTIMEOUT.",
+     "acceptance": "A partial Start-menu match is judged as the resolved target.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T15e",
+     "title": "More command runners; tab close judged",
+     "rationale": "CommandRunners lacks wt, conhost and others.",
+     "changes": "CommandRunners += wt, conhost, pcalua, dotnet, git, and explorer given a script path. Tab close -> R2 (journaled).",
+     "acceptance": "New runners with args -> R3.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T16",
+     "title": "Esc during a burst stops UCA only",
+     "rationale": "A physical Esc is also delivered to the agent's target (UiThread.cs:260).",
+     "changes": "ShieldState swallows Esc in burst shields (it still aborts). Quietly guards still pass Esc to the user's window.",
+     "acceptance": "ShieldState tests for both shield kinds.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T14"
+     ],
+     "needsUserDecision": "Esc during a burst: swallow it (proposed), or also deliver it to your own window afterwards."
+    },
+    {
+     "id": "P1.T17",
+     "title": "Browser path fixes, daemon side; the user's visible tab never switches",
+     "rationale": "Browser key bursts do not pin the user's window. Tab refs renumber on every reconnect. The hub dies on one pipe error. Key bursts switch the active tab of the browser window the user may be using (background.js:85-88, critic gap 13).",
+     "changes": "- InTabBurst uses keyboard:true.\n- TabRefMap keyed by (browser instance, tabId).\n- The accept loop tolerates IOException; relay frames are capped at 64 MiB.\n- A key burst into a tab of the user's foreground browser window waits for idle, then fails with USER_BUSY instead of switching their tab.",
+     "acceptance": "TabRefMap reconnect tests; tab-switch admission tests.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T13"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T18",
+     "title": "Instruction text for the new behaviour",
+     "rationale": "The model must know that results already contain evidence.",
+     "changes": "ToolText.Instructions:\n- wait returns what matched, and new:true;\n- observe changes:true;\n- covered and minimized windows are answered in place;\n- shell first for files and CLI, then observe.\nPaid for by the grammar dedupe in the P0.T5 ledger.",
+     "acceptance": "P0.T5 budget tests green (net <= +40 tokens).",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T2",
+      "P1.T3",
+      "P1.T4"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T19",
+     "title": "Dedicated uca-events thread; element WinEvents for watched Chromium/Firefox processes",
+     "rationale": "Today 7 global WinEvent ranges share the STA with the LL hooks and are filtered after delivery (UiThread.cs:94-101, 271-277). C6: Chromium/Electron/Firefox raise element WinEvents; Qt and XAML do not. Critic gap 5: wake-ups should not wait for the risky hook-thread move.",
+     "changes": "- New thread with a bare message loop owns every SetWinEventHook. Callbacks record and signal only. DesktopState subscribers are made thread-safe.\n- For at most 6 watched processes of class chromium/firefox: SetWinEventHook(idProcess) for NAMECHANGE, VALUECHANGE, REORDER, STATECHANGE and LIVEREGIONCHANGED, accepting OBJID_CLIENT element events.\n- 2-minute idle TTL.\n- Storm breaker: >500 events/s for 2 s pauses that process for 60 s.",
+     "acceptance": "Filter and breaker tests with synthetic event streams; build green.",
+     "benchmark": "P0.T3c: hook-thread pump latency improves; WinEvent CPU during user activity is reported.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T3c"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T20",
+     "title": "Activation without side effects",
+     "rationale": "C7: a plain SetForegroundWindow from a background UCA is refused after user input and flashes the taskbar (ForegroundFlashCount=7). The injected lone Alt can toggle menu mode, and Alt plus a held Shift switches the layout (critic gap 23).",
+     "changes": "WindowService.Activate chooses the path:\n- plain SFW only when UCA's last marked SendInput is newer than the last physical input;\n- otherwise the lock-lifting path directly.\nAlso:\n- Alt is wrapped with an unassigned mask virtual key (the AutoHotkey menu-mask technique), only while no physical modifier is down;\n- FlashWindowEx(FLASHW_STOP) after any refusal;\n- the path and any flash are returned to P0.T3a.",
+     "acceptance": "Decision-table tests for path choice and modifier state.",
+     "benchmark": "Journal: flashes caused by UCA = 0; menu-mode side effects = 0 in fixture checks.",
+     "effort": "S",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T13"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T21",
+     "title": "Hidden-to-tray windows stay addressable and answered honestly",
+     "rationale": "Telegram, Discord and Slack hide to the tray (SW_HIDE). IsCandidate drops them (WindowService.cs:121-122), so they vanish from observe, selectors and wait, and Δ reports them as -wN. C3: Telegram's tree is empty while hidden (Qt hide() marks every child invisible) and its open chat is closed.",
+     "changes": "- A known wN that becomes hidden keeps its ref (HWND+PID+start-time checks).\n- Δ says 'w5 hidden' and 'w5 shown', not -w5.\n- observe all:true lists ' hidden' windows.\n- observe on a hidden Qt window -> '(hidden to tray: not readable; Telegram setting \"close to taskbar\" keeps it readable)'.\n- Electron reads only after S16 GO.\n- Never ShowWindow.",
+     "acceptance": "WindowService/Δ tests with synthetic visibility transitions; selectors still match hidden windows only when the condition asks for them.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T22",
+     "title": "Crash-safe bursts and binary rollback",
+     "rationale": "A crash mid-burst can leave the user's window TOPMOST, injected modifiers down, the agent's text on the clipboard, and held keys lost. The live daemon has no binary rollback (critic gap 15).",
+     "changes": "- Write a 'burst in progress' record (pinned HWND, UCA-injected keys still down, clipboard swapped).\n- On restart and in the unhandled-exception handler: unpin; send key-ups only for keys in the record; show one tray note if the clipboard was swapped.\n- The installer keeps bin.prev, and 'uca install --rollback' restores it.\n- Effects and evidence code can never turn a completed action into an error: it appends 'effects unavailable' instead.",
+     "acceptance": "Recovery logic tests in Core; a regression test with throwing effects; installer path tests.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P1.T23",
+     "title": "Thread QoS and ReadyToRun",
+     "rationale": "The thread that owns the LL hooks should not be demoted. Background-only threads should cost less on battery. Every dev install re-JITs.",
+     "changes": "- HighQoS and Highest priority for uca-ui (the hook owner today) and later uca-input.\n- EcoQoS for dedicated background threads (journal, timers, keep-alive), never for pool threads.\n- PublishReadyToRun win-x64 in the install publish.",
+     "acceptance": "Build green; a startup self-check logs the QoS state.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    }
+   ]
+  },
+  {
+   "id": "P2",
+   "name": "P2 Robust core: isolation, input path, change tracking (weeks 3-6)",
+   "goal": "A slow app stalls nothing else. Hook failures are detected. Holds shrink only once the foreground path is proven. Desktops, monitors and power are handled.",
+   "tasks": [
+    {
+     "id": "P2.T1",
+     "title": "Narrow UiaService locking",
+     "rationale": "SnapshotBounded holds the global lock across every per-container round trip (UiaService.cs:167-196).",
+     "changes": "A per-window registry lock. The BFS fetches outside any lock. The global lock covers only the maps.",
+     "acceptance": "Registry concurrency tests.",
+     "benchmark": "Notepad observe p95 <=60 ms during a parallel Telegram BFS.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T2"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T2a",
+     "title": "KeyedExecutor and UIA worker threads",
+     "rationale": "A hung provider piles up pool threads. wait's first check runs on the MCP handler.",
+     "changes": "- src/Uca.Core/KeyedExecutor.cs: FIFO per key, single-flight, deadlines, an explicit call id.\n- At most 4 abandoned threads overall. A process is quarantined after one abandonment (APP_HUNG until it is healthy).\n- src/Uca.Windows/UiaExecutor.cs: MTA threads keyed by HWND, or by PID for Qt.",
+     "acceptance": ">=12 executor tests with fake blocking work, including a fixture that never unblocks (the cap holds).",
+     "effort": "L",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P2.T1"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T2b",
+     "title": "Hung vs busy, under one process-wide UIA timeout",
+     "rationale": "C12: UIA timeouts and ConnectionRecoveryBehavior are process-wide, so a second '1 s probe instance' would cap every read in the daemon. A 50 ms SMTO_ABORTIFHUNG timeout means 'busy', not 'hung' (critic gap 16).",
+     "changes": "- Keep 2000/3000 ms process-wide.\n- IsHungAppWindow -> APP_HUNG fast.\n- A WM_NULL SendMessageTimeout of 50 ms that times out -> APP_BUSY with back-off inside the caller's deadline.\n- Per-call managed deadlines come from P2.T2a.",
+     "acceptance": "Classifier tests over fake hung, busy and healthy responses.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P2.T2a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T2c",
+     "title": "ConnectionRecoveryBehavior measured, not assumed",
+     "rationale": "Its effect on long legitimate reads (Firefox 524-954 ms) is undocumented (C12).",
+     "changes": "A consented fixture bench: a hung WinForms fixture and a slow-provider fixture, with recovery on and off. Enable it only if Firefox cold reads are unchanged and hung reads return sooner. A helper process for short-timeout probes is considered only if this fails.",
+     "acceptance": "GO: no read regression; hung fixture returns >=30% sooner.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P2.T2a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T3",
+     "title": "Dedicated hook thread (switch, default off)",
+     "rationale": "Every keystroke waits for UCA's hook proc, which shares the STA with the tray and the dialog. C5: a managed hook still waits out every GC suspension, so the result is a measured gate, not a promise.",
+     "changes": "- src/Uca.Windows/InputHookThread.cs: 'uca-input', HighQoS, bare GetMessage loop.\n- [UnmanagedCallersOnly] allocation-free procs over preallocated state, calling ShieldState.\n- The kill switch is posted to uca-ui. LastPhysicalClick is read through Interlocked.\n- Switch UCA_HOOKTHREAD.",
+     "acceptance": "Fuzz and zero-allocation tests green; build green with both switch values.",
+     "benchmark": "P0.T3d consented run under snapshot+OCR load: callback p99 <=1 ms, pump max <=50 ms, GC suspension max <=20 ms. Otherwise S17.",
+     "effort": "L",
+     "risk": "high",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T2",
+      "P0.T3d",
+      "P1.T14"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T4",
+     "title": "Hook-health watchdog without a keyboard sink",
+     "rationale": "A silently removed hook means no idle gate and no shield, and confirmations can never be approved. A Raw Input keyboard sink looks like a keylogger to AV heuristics, and 1000 Hz mouse reports would add load (critic gaps 8 and 15).",
+     "changes": "- Compare GetLastInputInfo, net of UCA's own injection times (1 Hz idle, 20 Hz while a burst is pending), with the hook counters.\n- Suspect when activity is seen but the hooks saw nothing for >1.5 s, excluding elevated foregrounds and the secure desktop.\n- Stage 1: journal only. Stage 2, after a consented check: reinstall the hooks and refuse bursts until healthy.\n- Raw Input only as a spike, after a Defender check.",
+     "acceptance": "State-machine tests: normal traffic, removed hook, UCA-only injection, elevated foreground, locked session.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T13"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T5",
+     "title": "FocusGuard: hold late steals, give back by event",
+     "rationale": "The fixed 350 ms floor is 84-90% of every burst. C7: giving focus back after the user typed needs a lock-lifting path, so its speed comes from S18. Critic gap 3: the guard must never override the user's own click.",
+     "changes": "- FocusGuardMachine.cs (Core) and FocusGuard.cs. Armed 1.5 s after background calls and 2 s after bursts.\n- On a physical keydown or click while the foreground is not the user's window: hold only if the latest physical click or keyboard switch did not target the current foreground.\n- Give back on EVENT_SYSTEM_FOREGROUND through the P1.T20 path chosen by S18, then replay.\n- Min 120 ms + 150 ms stable, cap 1.5 s.",
+     "acceptance": "Event-stream tests, including the user's click on another app followed by fast typing (not held), and Electron re-activating at 600 ms (held).",
+     "benchmark": "hold p50 <=150 ms only if S18 GO; otherwise the floor shrinks only to the measured safe value.",
+     "effort": "L",
+     "risk": "high",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T13",
+      "P1.T20",
+      "S18"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T6",
+     "title": "ChangeTracker and transient Δ",
+     "rationale": "The WinEvent signal is anonymous and window-level. Dialogs that open and close between calls are never reported.",
+     "changes": "- src/Uca.Core/ChangeTracker.cs: versions per root/tab; a typed 4k ring; coalescing; trust per (app, source) that demotes itself.\n- Fed by P1.T19.\n- Δ gains 'dialog opened+closed', 'hung->recovered' and 'desk=2'.\n- Qt sources are marked 'no element signals'.\n- No dependency on P2.T3.",
+     "acceptance": "Versions, coalescing, demotion, exactly-once Δ, cap of 10 parts.",
+     "benchmark": "Wake p95 <=150 ms for Chromium/Firefox targets; >=4x fewer checks per wait there.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T19"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T7",
+     "title": "Snapshot cache with trust-scaled freshness",
+     "rationale": "A 2 s TTL never hits the model's own re-observes (session gap p50 4.3 s, p90 14.7 s; critic gap 10).",
+     "changes": "- SnapshotCache. Default TTL 2 s.\n- Up to 30-60 s only for windows that S5 rated high-trust, with no events since the snapshot and a cheap revalidation (one cached property or the child count of the root or focused container).\n- Labels: live / revalidated / cached Ns. Never used for acting.\n- Journal hits, misses and caught stale reads.",
+     "acceptance": "Predicate tests; an event always invalidates.",
+     "benchmark": "Unchanged re-observe p50 <=15 ms; caught stale answers = 0 in bench --verify.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P2.T6"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T8",
+     "title": "Presence v2: fullscreen, presentation, lock, secure desktop",
+     "rationale": "Bursts interrupt games and slideshows, and UIA calls hang on a locked session.",
+     "changes": "- SHQueryUserNotificationState with a 1 s cache -> USER_BUSY for bursts.\n- WTSRegisterSessionNotification plus OpenInputDesktop/UOI_NAME -> LOCKED / SECURE_DESKTOP; waits freeze and resume.\n- Idle thresholds become settings.",
+     "acceptance": "Decision and pause/resume tests; answer <5 ms.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T13"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T9a",
+     "title": "Other virtual desktops: listed and read, never acted on",
+     "rationale": "Windows on the second desktop are dropped as cloaked. C11:\n- the manager API is unreliable (0x8002802B);\n- numbering is undocumented;\n- Chromium windows there count as occluded and UWP may be suspended;\n- any focus change switches the user's desktop (AutoSetFocus defaults to TRUE).",
+     "changes": "- DWMWA_CLOAKED == DWM_CLOAKED_SHELL is the main signal; IVirtualDesktopManager refines it, with 'unknown' on error.\n- Label ' desk2' from VirtualDesktopIDs/CurrentVirtualDesktop, else ' other desktop'.\n- UIA reads are labelled (Chromium 'may be stale').\n- Every act, including focus and typing -> OTHER_DESKTOP.",
+     "acceptance": "Single desktop: byte-identical output; cloak classification tests.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T9b",
+     "title": "Monitors and DPI",
+     "rationale": "No monitor model. A full virtual-screen capture becomes unreadable at 2+ monitors. Refs are not invalidated on display changes (critic gap 19).",
+     "changes": "- ' m2' and monitor headers only when there are >=2 monitors.\n- Default capture = the target window's monitor.\n- A display-configuration version is stamped into cN refs; stale ones are refused after WM_DISPLAYCHANGE or a DPI or dock change.\n- The rect is re-resolved before every real click (WM_DPICHANGED).",
+     "acceptance": "Single monitor: byte-identical output; stale-ref tests.",
+     "benchmark": "Validation in a 2-monitor VirtualBox guest with mixed scaling (consented).",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T9c",
+     "title": "Proven-quiet pattern calls on other desktops",
+     "rationale": "Reading alone limits the use of a second desktop.",
+     "changes": "Allow only (process, FrameworkId, pattern) combinations proven quiet by P2.T14, through the S22 AutoSetFocus=false instance. Detect a desktop switch during the call (the CurrentVirtualDesktop value, or a wave of UNCLOAKED events) and report it.",
+     "acceptance": "Policy tests.",
+     "effort": "S",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P2.T9a",
+      "P2.T14",
+      "S22"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T10",
+     "title": "MSAA default action; honest Invoke timeouts",
+     "rationale": "MSAA-only controls fall back to mouse bursts. An Invoke that opens a modal dialog looks like a failure.",
+     "changes": "- LegacyIAccessible.DoDefaultAction when no other pattern exists, run Quietly, judged like a click. Unmarked injection by oleacc proxies is journaled.\n- On an Invoke timeout: look for a new owned or modal window -> 'clicked; dialog open'; never retry.",
+     "acceptance": "Routing tests.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T13"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T11",
+     "title": "Confirmation dialog that does not take focus",
+     "rationale": "dlg.Activate() swallows what the user was typing.",
+     "changes": "ShowWithoutActivation plus WS_EX_NOACTIVATE|WS_EX_APPWINDOW; remove Activate. The physical-click check is unchanged. No dependency on P2.T3.",
+     "acceptance": "Consented fixture: focus stays put; a physical click approves; injected clicks do not.",
+     "effort": "S",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Approve the non-activating confirmation dialog."
+    },
+    {
+     "id": "P2.T12",
+     "title": "Context fingerprint in confirmations",
+     "rationale": "The dialog does not show the recipient, and the context can change between approval and Perform.",
+     "changes": "The dialog shows the title, conversation header or URL. It is re-read right before Perform; a mismatch -> CONFIRMATION_STALE.",
+     "acceptance": "Fake-context and policy-equivalence tests.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Approve the extra context line and the re-check."
+    },
+    {
+     "id": "P2.T13",
+     "title": "Journal privacy by default, plus a scrub of existing files",
+     "rationale": "For 30 days the journal keeps the first 120 chars of typed text (McpTools.cs:191), including files already on disk (critic gap 21).",
+     "changes": "- text, value and query become {len, sha8}; an opt-in setting keeps clipped text.\n- A one-time consented scrub rewrites existing journal files the same way.",
+     "acceptance": "Redaction and scrub tests on synthetic files.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Journal: lengths only (proposed) or 120 chars; and approve scrubbing the existing files."
+    },
+    {
+     "id": "P2.T14",
+     "title": "Quietness cache (pin only where needed)",
+     "rationale": "Every background call pins the user's window TOPMOST.",
+     "changes": "QuietnessStats per (process, FrameworkId, pattern, AutoSetFocus mode). After >=20 clean calls, skip PinOnTop. A steal reverts it. The FocusGuard hold is never skipped.",
+     "acceptance": "State-transition tests.",
+     "benchmark": "Pins on <=10% of background calls; focus-not-restored = 0.",
+     "effort": "S",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P2.T5",
+      "S22"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T15",
+     "title": "Release idle element references",
+     "rationale": "Up to 20k live element COM references per window keep provider objects alive and may keep Chromium accessibility on (critic gap 8).",
+     "changes": "After a 2-minute idle TTL per window, release the element RCWs and keep RuntimeIds. Resolve rebinds by RuntimeId (or re-finds by locator) and fails STALE_REF if neither works.",
+     "acceptance": "Registry tests: ids survive release and rebind; unresolvable -> STALE_REF.",
+     "benchmark": "Target app private bytes after release (P0.T3c).",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P2.T1"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T16",
+     "title": "Power-aware budgets",
+     "rationale": "On battery saver, duty caps, OCR and the sampler behave as on AC.",
+     "changes": "RegisterPowerSettingNotification for GUID_ENERGY_SAVER_STATUS and GUID_ACDC_POWER_SOURCE. Battery saver halves the duty caps, turns off automatic OCR fusion and stretches the sampler.",
+     "acceptance": "Policy tests with a fake power source.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T6"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T17",
+     "title": "Tray state and recent-actions list",
+     "rationale": "More actions become fully background (S11, P2.T10); the user should see what UCA did (critic gap 24).",
+     "changes": "- The tray tooltip names the current action.\n- A tray menu item shows the last 50 actions (time, app, action, window title; no typed text).",
+     "acceptance": "Formatting tests; no text fields.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Approve the tray tooltip and the recent-actions list."
+    },
+    {
+     "id": "P2.T18",
+     "title": "Launch without holding input",
+     "rationale": "Launch holds all input for up to 6 s. C8 makes this safe only with a launch guard and S9's evidence.",
+     "changes": "Process start under a keys-only shield <=2 s. A launch guard holds physical input only at the moment the foreground switches to the launched process, gives focus back, then replays. A new window in front of the user is pushed below their window.",
+     "acceptance": "Guard event-stream tests.",
+     "benchmark": "Launch hold <=2 s, keys only.",
+     "effort": "M",
+     "risk": "high",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "S9",
+      "P2.T5"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P2.T19",
+     "title": "Merge plan steps on one window into one burst",
+     "rationale": "Plans run one burst per input step: N focus flips, holds and give-backs. Context menus and hover UI close before the next step (critic gap 12).",
+     "changes": "Consecutive input and read steps on the same window run in one burst with one give-back, bounded by the heartbeat cap. Reads inside the burst can see menus and hover UI. Flips per plan are journaled.",
+     "acceptance": "Executor-fake tests: merge boundaries, cap, a failed precondition ends the burst.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T8",
+      "P1.T14"
+     ],
+     "needsUserDecision": "Prefer one longer hold (<=2 s) over several short holds with focus flips?"
+    }
+   ]
+  },
+  {
+   "id": "P3",
+   "name": "P3 Live model and coverage without screenshots (weeks 6-10)",
+   "goal": "Events where S5 proved them; text for UIA-blind regions; a working browser bridge.",
+   "tasks": [
+    {
+     "id": "P3.T1",
+     "title": "UiaEventHub (only for frameworks S5 marked trusted)",
+     "rationale": "Typed, coalesced events give near-instant waits and cheap re-reads. Qt raises no structure events (C6).",
+     "changes": "- One MTA thread owns every Add/Remove. IUIAutomation6 event groups per watched window; CoalesceEvents on.\n- Removals get deadlines. A provider whose removal blocks is quarantined, and the hub thread is replaced.\n- A watchdog counts leaked threads.\n- Storm breaker; unsubscribe after 2 min idle; never BoundingRectangle, TextChanged or a desktop-root subtree.",
+     "acceptance": "Core tests for coalescing, the breaker and quarantine.",
+     "benchmark": "Consented storm test: idle CPU <=0.5% with 6 windows; <=2% while the user types in VS Code.",
+     "effort": "L",
+     "risk": "high",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "S5",
+      "P2.T6"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T2",
+     "title": "Dirty-subtree mirror for high-trust windows",
+     "rationale": "Warm observe should take a few ms.",
+     "changes": "src/Uca.Core/MirrorTree.cs. Only dirty subtrees are refreshed; validation reads every 30 s.",
+     "acceptance": "Property test: 1,000 random patch sequences render the same as a fresh tree.",
+     "benchmark": "Warm observe p95 <=50 ms; 0 silent-stale answers.",
+     "effort": "L",
+     "risk": "high",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P3.T1"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T3",
+     "title": "Element-level Δ counts",
+     "rationale": "Information that arrives mid-task is missed.",
+     "changes": "'w5 +3 ~1' for <=3 watched windows; counts only.",
+     "acceptance": "<=15 tokens typical.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P2.T6"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T4",
+     "title": "Provenance and pure OCR-fusion engine",
+     "rationale": "One element model for every source.",
+     "changes": "ElementNode.Src/Conf. Core components:\n- Coverage.cs: sparse regions; password rectangles and display-affinity windows subtracted.\n- Fusion.cs: IoU>0.1 dedupe, cap 60, token guard.\n- Rebind.cs.\n- TileHash.cs: in-box CRC32.",
+     "acceptance": "Fixture tests; password and blocked areas never produce OCR lines.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T6"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T5",
+     "title": "OCR fusion in observe, with pixel-ref safety",
+     "rationale": "Canvas, RDP, VM and game text without a capture turn.",
+     "changes": "- PrintWindow (never a peek) and OCR of changed bands within 300 ms; fenced.\n- An OCR ref is re-OCRed before acting (STALE_REF below 0.8 similarity).\n- OCR labels can only raise risk. OCR text is never journaled.",
+     "acceptance": "Policy tests; consented canvas fixture: >=18/20 strings appear as refs.",
+     "benchmark": "Captures per 100 observes <=10.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P3.T4",
+      "P1.T1a"
+     ],
+     "needsUserDecision": "Approve automatic local OCR inside observe for UIA-blind windows."
+    },
+    {
+     "id": "P3.T6",
+     "title": "Terminal adapter",
+     "rationale": "Terminals should read as text.",
+     "changes": "TextPattern.GetVisibleRanges -> ~term lines; a bounded tail; read-only by default.",
+     "acceptance": "Order and fencing tests.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T4"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T7",
+     "title": "Browser window: chrome through UIA, page through DOM",
+     "rationale": "Firefox window reads take 524-954 ms, mostly web content.",
+     "changes": "When the bridge serves the active tab, skip document subtrees and append the viewport DOM lines.",
+     "acceptance": "Document-filter tests.",
+     "benchmark": "Firefox window read <=150 ms.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T17"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T8",
+     "title": "Template collapse and skeleton over budget",
+     "rationale": "Repeated per-item buttons dominate observe tokens.",
+     "changes": "Items keep their own line plus child refs; shared controls print once; large unfocused containers collapse.",
+     "acceptance": "Property test: differing text is never dropped.",
+     "benchmark": "Discord <=900 tokens; ide-3k <=1,300.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P0.T6"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T9",
+     "title": "Bounded foreach, read all, show:true",
+     "rationale": "Reading N items costs N turns.",
+     "changes": "{foreach:{selector}, max<=20}; {read, all}; show:true <=2,000 chars fenced. The gate runs on every iteration.",
+     "acceptance": "Limit tests; the gate runs per iteration.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T8"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T10a",
+     "title": "Bridge install route and 'uca doctor'",
+     "rationale": "The bridge has been offline since Oct 30 (temporary add-on).",
+     "changes": "A persistent install by the chosen route; 'uca doctor' reports the bridge status.",
+     "acceptance": "The doctor output covers connected, missing and stale states.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T17"
+     ],
+     "needsUserDecision": "Bridge route: AMO unlisted signing, Chrome/Edge unpacked, or UIA only (asked in week 1)."
+    },
+    {
+     "id": "P3.T10b",
+     "title": "Bridge watch/unwatch",
+     "rationale": "DOM waits should wake up from mutations.",
+     "changes": "A MutationObserver only while a wait or watch is active; 150 ms debounce; conditions evaluated in the page.",
+     "acceptance": "content-test.js cases (headless).",
+     "benchmark": "DOM wait wakes <=200 ms.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P3.T10a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T10c",
+     "title": "Bridge act2 and trusted Enter",
+     "rationale": "One trip per web action.",
+     "changes": "describe+rect+act+settle+diff in one trip. '\\n' becomes a trusted Enter judged by the send rule. Toggles are idempotent. elementFromPoint is checked before trusted clicks.",
+     "acceptance": "Headless cases.",
+     "benchmark": "Web click p50 <=150 ms.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P3.T10a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T10d",
+     "title": "Bridge frames, brand, permissions",
+     "rationale": "iframes and the unused permission.",
+     "changes": "allFrames with per-frame ids; '(frame: not readable)'; real brand; drop webNavigation.",
+     "acceptance": "Headless cases.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P3.T10a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T10e",
+     "title": "Agent tabs that never switch the user's tab",
+     "rationale": "Key bursts switch the visible tab of the user's window (critic gap 13).",
+     "changes": "Evaluate an extension-created unfocused agent window (normal state, behind the user's window, so it is not occlusion-throttled) for agent-opened tabs. Compare with S12 (no tab switch at all).",
+     "acceptance": "Fixture: the user's active tab is unchanged in 20 trials; no window appears over the user's work.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P3.T10a"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T11",
+     "title": "System UI",
+     "rationale": "Taskbar, tray and flyouts are invisible today.",
+     "changes": "observe {target:'system'} via an allowlist confirmed by a spike on build 26200; it never opens anything. Toasts moved to S20.",
+     "acceptance": "Filter tests.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P3.T12",
+     "title": "uca-apps skill (knowledge, not tools)",
+     "rationale": "Office, VM and Explorer data are better reached through the shell.",
+     "changes": "A template-generated SKILL.md:\n- Office via PowerShell COM (read-only);\n- VBoxManage;\n- Shell verbs;\n- measured quirks, including 'Telegram: close to taskbar keeps it readable'.",
+     "acceptance": "Template tests; no user content.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Allow uca install to write ~/.claude/skills/uca-apps."
+    }
+   ]
+  },
+  {
+   "id": "P4",
+   "name": "P4 Spikes with numeric go/no-go (in parallel from week 1)",
+   "goal": "Settle every refuted or uncertain assumption with numbers before the dependent work ships; a 'no-go' keeps the honest P1 behaviour.",
+   "tasks": [
+    {
+     "id": "S5",
+     "title": "Signal coverage matrix (standalone logger)",
+     "rationale": "It gates P3.T1, the P2.T7 TTL and the Qt duty caps. C6 settled the provider source code but not covered, minimized or hidden behaviour.",
+     "changes": "'uca dev signals wN 60s' (Dev.cs) runs standalone on uca-events, with no dependency on P2.T6. It logs process-scoped WinEvents and UIA events for scripted changes in fixtures, covered/uncovered/minimized/hidden, and, with consent, in Telegram Saved Messages or a Discord test channel.",
+     "acceptance": "Trust is high only if >=95% of changes are signalled within 200 ms in that state.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T19"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S16",
+     "title": "Minimized and tray-hidden chat windows",
+     "rationale": "C2 and C3 refuted the plan's assumptions: Telegram (Qt at 125%) reports restored coordinates; Chromium 0,0; UWP is suspended. Telegram hidden in the tray has an empty tree. Discord ships backgroundThrottling:false and may keep updating.",
+     "changes": "Read-only, consented dumps, never ShowWindow, of: Telegram minimized and hidden, Discord minimized and hidden, VS Code minimized, Calculator minimized, Notepad minimized. Each before and after a scripted change.",
+     "acceptance": "GO for Electron hidden reads if the tree exists and updates within 2 s in 10 of 10 changes. Telegram-hidden stays 'not readable' unless a non-empty tree appears.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T21"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S2",
+     "title": "Firefox covered-window active-document filter",
+     "rationale": "C1: covering a Firefox window sets the same OFFSCREEN state used for background tabs, closed popups and clipped content.",
+     "changes": "A filter that keeps only the selected tab's document (selected TabItem, or title == document name, or accNavigate EMBEDS), clips by ancestor rects, re-reads empty-rect trees, and spends the node budget on the active document first. Tested on a separate Firefox window with 2 local test tabs, covered by a UCA fixture.",
+     "acceptance": "GO: >=95% of the uncovered lines; 0 background-tab lines; 0 closed-popup lines; cold read <=700 ms. Otherwise covered Firefox = bridge only.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T1b"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S1",
+     "title": "Chromium/Electron renderer warm-up",
+     "rationale": "Replace the 4x250 ms settle loop.",
+     "changes": "ElementFromHandle on each visible Chrome_RenderWidgetHostHWND, read one page-root property, re-acquire and merge, cap 1.5 s; re-warm when P1.T9 sees a collapse.",
+     "acceptance": "GO: complete first contact <=150 ms p95; no hang >1.5 s; app CPU +<=5%; no VS Code screen-reader mode.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S6",
+     "title": "uca watch for Claude Code's Monitor",
+     "rationale": "One model turn per incoming message.",
+     "changes": "A read-only CLI loop on {exists new:true} / {changed}. New-item lines only, fenced, <=200 chars, <=1 line per 2 s, no refs, no heartbeat. It shares the P1.T6 per-process budget.",
+     "acceptance": "GO: a 1 h session with 0 missed messages, unchanged idle CPU, <=1.5 turns per message.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T3",
+      "P1.T6"
+     ],
+     "needsUserDecision": "Bash allow rule 'uca watch *' for Monitor."
+    },
+    {
+     "id": "S11",
+     "title": "Telegram background send: SetValue + Invoke Send",
+     "rationale": "Paste plus the Enter burst is the most frequent real-input step.",
+     "changes": "Multi-line ValuePattern write, then Invoke a strictly whitelisted Send button inside the composer. Pay/gift/file/money words -> R3.",
+     "acceptance": "GO: identical text, 0 bursts, 0 clipboard swaps in 20 consented trials in Saved Messages.",
+     "effort": "S",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Approve trials in your Telegram Saved Messages."
+    },
+    {
+     "id": "S14",
+     "title": "Delayed-render paste confirmation",
+     "rationale": "A positive 'clipboard read' signal would end the 1.2 s poll safely.",
+     "changes": "Clipboard owner window; SetClipboardData(CF_UNICODETEXT, NULL); WM_RENDERFORMAT after Ctrl+V means pasted; keep the cap.",
+     "acceptance": "GO: Telegram paste <=400 ms; 0 wrong-content pastes in 200 fixture trials, also with a clipboard manager running.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T12"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S9",
+     "title": "Launch focus and z-order matrix; Win32 text fast path",
+     "rationale": "C8 named the cases where launched apps take focus or cover the user's window.",
+     "changes": "Launch Notepad, Calculator (AUMID), an Electron fixture, a topmost-splash fixture, and an explorer.exe launch. Cases: the user active <200 s ago; idle >200 s (record the live lock value, now 2147483647); the user in File Explorer or on the desktop; right after a confirmation click; the foreground in a separate process with real input last. Measure focus (EVENT_SYSTEM_FOREGROUND) and z-order separately. Also EM_REPLACESEL / WM_SETTEXT for Edit/RichEdit only.",
+     "acceptance": "GO for P2.T18 if, with the guard, user keys never reach a launched window and new windows end up behind in >=90% of trials. Text path GO: inserted at the caret with undo, no activation.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T15d"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S17",
+     "title": "Native hook shim (only if the managed hook misses its budget)",
+     "rationale": "C5: an [UnmanagedCallersOnly] hook still waits out GC suspensions. VS 18 Community with VC tools is installed (probe), so a native or NativeAOT DLL needs no new download.",
+     "changes": "A hook DLL whose proc never enters the daemon's CoreCLR: C, or a NativeAOT library with its own runtime that never allocates after init. It reads shield state from shared memory, writes held events to a ring, and the daemon drains it.",
+     "acceptance": "GO when P2.T3 misses its gate: callback p99 <=0.2 ms and max <=5 ms under the same load; fuzz semantics identical.",
+     "effort": "L",
+     "risk": "high",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P2.T3"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S18",
+     "title": "Foreground-right recovery path",
+     "rationale": "C7: after the user's input, UCA has no foreground right. A zero-effect SendInput before SetForegroundWindow may restore it (unverified on 26200).",
+     "changes": "Fixture: the stealer is a separate process; the user's swallowed keys are real keyboard input. Compare: zero-effect INPUT_MOUSE + SFW; masked Alt (P1.T20); AttachThreadInput. Record latency, success, flashes, menu mode and key-state resets.",
+     "acceptance": "GO for the fast path: >=95% success, p95 <=50 ms, 0 flashes, 0 menu-mode side effects in 100 trials.",
+     "effort": "S",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T20"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S19",
+     "title": "OCR concurrency (offline bench)",
+     "rationale": "C10: no source measures two OcrEngine instances in one process; the engine may already use internal threads.",
+     "changes": "'uca bench ocr' on a synthetic rendered 1920x1200 bitmap (no screen): sequential vs Task.WhenAll, and en-only on non-Cyrillic line crops; 20 runs; wall, CPU and per-engine times.",
+     "acceptance": "GO for concurrency if wall <=0.65x sequential with identical merged output; else ship the crop variant if it is faster with identical output.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": true,
+     "dependsOn": [
+      "P1.T10"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S20",
+     "title": "Toast wake signal (opt-in)",
+     "rationale": "For a chat app hidden in the tray, a toast may be the only local signal (critic gap 1).",
+     "changes": "WinEvent EVENT_OBJECT_SHOW plus UIA on the shell's toast popup on 26200: class names; app name; text only with opt-in.",
+     "acceptance": "GO: >=95% of fixture toasts detected within 1 s; nothing is opened or dismissed.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P1.T19"
+     ],
+     "needsUserDecision": "Allow toast text in Δ (private) or the app name only."
+    },
+    {
+     "id": "S21",
+     "title": "Action highlight overlay (opt-in)",
+     "rationale": "Showing where background actions happen without moving the pointer.",
+     "changes": "A click-through, non-activating, WDA_EXCLUDEFROMCAPTURE layered window, visible ~300 ms.",
+     "acceptance": "GO: never the hit-test result, never changes the foreground or z-order of the user's window, never appears in captures.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P2.T17"
+     ],
+     "needsUserDecision": "Approve trying the highlight."
+    },
+    {
+     "id": "S22",
+     "title": "AutoSetFocus=false for background pattern calls",
+     "rationale": "UIA sets focus before pattern actions by default (AutoSetFocus=1 here). This setting, unlike the timeouts, is per CUIAutomation instance (verified locally). Auto-focus may be why some providers activate their window (C11).",
+     "changes": "A second instance with AutoSetFocus=false, used only for Quietly pattern calls. Verify on fixtures which instance's setting applies to elements, and count foreground changes and functional failures per framework.",
+     "acceptance": "GO: >=50% fewer steals on fixtures and 0 functional regressions in the TestLab suite.",
+     "effort": "S",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P0.T3b"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S3",
+     "title": "UIA Remote Operations for the Qt walk",
+     "rationale": "One round trip instead of one per container.",
+     "changes": "A minimal C# bytecode builder through the CsWinRT projection; BFS chunked by node budget.",
+     "acceptance": "GO: Telegram visible tree <=100 ms, no provider hold >50 ms.",
+     "effort": "XL",
+     "risk": "high",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "S5"
+     ],
+     "needsUserDecision": "The API is labelled prerelease: approve or skip."
+    },
+    {
+     "id": "S4",
+     "title": "Borderless WGC for windows that capture black",
+     "rationale": "Covered GPU windows.",
+     "changes": "RequestAccessAsync(Borderless) once during install; one frame, then close.",
+     "acceptance": "GO: no border, no prompt in normal use, start <=50 ms.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Allow the consent request and a D3D11 interop dependency."
+    },
+    {
+     "id": "S13",
+     "title": "Hooks only when needed",
+     "rationale": "Would take UCA out of the synchronous input path most of the time.",
+     "changes": "Presence from GetLastInputInfo plus hook counters (no keyboard sink). LL hooks are installed 300 ms before a burst or guard and for the dialog's lifetime. Key state is resynced at install.",
+     "acceptance": "GO: 500 scripted bursts, no stuck keys, confirmations unchanged, hooks installed <5% of the time.",
+     "effort": "M",
+     "risk": "high",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P2.T3",
+      "P2.T4"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S15",
+     "title": "Lean cache request",
+     "rationale": "22 properties per node; most of the work is discarded.",
+     "changes": "<=10 properties or a two-phase read; split provider time from Convert time.",
+     "acceptance": "GO at >=30% faster with identical output.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "S7",
+     "title": "PP-OCRv5 on ONNX CPU",
+     "rationale": "One ru+en recognizer with confidences.",
+     "changes": "mobile det + eslav rec, 2-3 threads at BelowNormal; local consented corpus of 50-100 captures.",
+     "acceptance": "GO at CER -30% at <=2x region latency.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Approve the model download and a local corpus of captures of your apps."
+    },
+    {
+     "id": "S8",
+     "title": "Elevated helper on request",
+     "rationale": "Admin windows are unreachable (UIPI).",
+     "changes": "A runas helper per task: every action R3, same pipe protocol, exits afterwards.",
+     "acceptance": "Only if you want it.",
+     "effort": "M",
+     "risk": "high",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Elevated helper via UAC: yes or no."
+    },
+    {
+     "id": "S12",
+     "title": "chrome.debugger companion extension",
+     "rationale": "Trusted input without a tab switch.",
+     "changes": "A separate opt-in extension; attach per action, detach immediately; measure the infobar.",
+     "acceptance": "Only if you want it; infobar impact measured.",
+     "effort": "M",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P3.T10a"
+     ],
+     "needsUserDecision": "Debugger permission: yes or no."
+    }
+   ]
+  }
+ ],
+ "userDecisions": [
+  "Week 1: approve git init plus a local baseline commit (P0.T1).",
+  "Week 1: choose the browser bridge route (AMO unlisted signing, Chrome/Edge unpacked, or UIA only). Until the bridge works, a covered Firefox window answers '(hidden while covered)' instead of being raised briefly (P1.T1b removes the peek).",
+  " Telegram in the tray cannot be read (its tree is empty while hidden). If you want UCA to read and wait on it in the background, switch Telegram to 'close to taskbar' (minimized stays readable), or allow toast signals (S20).",
+  "Approve installing dev builds over %LOCALAPPDATA%/UCA/bin at chosen times. A rollback (bin.prev) comes first (P1.T22). Also approve consented live checks while you are idle: fixture windows, read-only dumps of windows you name, one lock/unlock, and an OSK test.",
+  "Telegram/Qt poll budget: keep 20% duty (detection ~1.5 s) or lower it to 10% or 5% (~6 s). The budget is now shared per process across all waits and watches.",
+  "Esc during a burst: swallow it (proposed), or also deliver it to your window (P1.T16).",
+  "Merge plan steps on one window into one longer hold (<=2 s) instead of several short holds with focus flips (P2.T19).",
+  "Non-activating confirmation dialog (P2.T11), and a context line with the conversation or URL plus a re-check before acting (P2.T12).",
+  "Journal privacy: lengths and hashes only (proposed) or 120 chars. Also approve scrubbing the existing journal files (P2.T13).",
+  "Tray tooltip with the current action and a recent-actions list (P2.T17); highlight overlay trial (S21).",
+  "Automatic local OCR inside observe for UIA-blind windows (P3.T5).",
+  "Toast text in Δ, or app names only (S20).",
+  "Bash allow rule 'uca watch *' (S6); Telegram Saved Messages trials (S11); a Discord test channel for S5/S16.",
+  "Opt-in spikes: WGC consent plus a D3D11 interop dependency (S4); UIA Remote Operations, a prerelease API (S3); the PP-OCRv5 download plus a local capture corpus (S7); an elevated helper (S8); a chrome.debugger companion (S12).",
+  "Writing the uca-apps skill to ~/.claude/skills (P3.T12); a 2-monitor VirtualBox guest for the DPI check (P2.T9b).",
+  "Token calibration: the count_tokens endpoint with your API key (documented as free, rate-limited; confirmed before the first call) or one measured pilot. Any paid batch above $1 waits for your yes."
+ ],
+ "metrics": [
+  "Read-path disturbance: peeks, foreground changes, z-order changes and cursor moves during observe, wait, capture or watch = 0 per 1,000 calls. Counted by UCA probes plus OS-reported events (P0.T3b).",
+  "Focus fights (a physical Alt+Tab or click away within 2 s after a give-back) = 0. UCA-caused taskbar flashes = 0. Menu-mode side effects = 0.",
+  "Input hold per keyboard burst: p50 <=150 ms and p95 <=300 ms only after S18 GO and P2.T5 (today 391 ms). Mouse frozen during keyboard bursts = 0 ms. Launch keeps today's hold until S9 GO, then <=2 s, keys only.",
+  "Bursts started with a key or button held, during fullscreen or presentation, while locked, or with an elevated foreground = 0. Lost non-release keystrokes = 0 (fuzz plus journal, by origin).",
+  "Hook: callback p99 <=1 ms, pump-latency max <=50 ms and GC suspension max <=20 ms under snapshot+OCR load, measured with QPC and GC events (P0.T3d); otherwise S17. Hook losses that go unnoticed = 0.",
+  "Turns: wait->observe(same window) <=5%; act/run->observe <=10%; error->observe <=10%; chat reply 3 turns -> 2 (P1) -> <=1.5 (S6).",
+  "Captures per 100 window observes: ~29 today -> <=10 after P3.T5. Captures returning another window's pixels = 0.",
+  "Tokens (calibrated per script): tool definitions plus instructions <= today + 40; changes:true <=40 for one item; wait evidence <=250; Δ <=60; results <=45,000 chars; Discord <=900 and VS Code <=1,300 (P3.T8).",
+  "Observe latency (UCA work): cold Notepad <=60 ms, Discord <=80 ms, VS Code <=300 ms, Telegram <=250 ms; first-sight Firefox <=0.8 s; unchanged re-observe p50 <=15 ms (P2.T7).",
+  "Honest reads: covered Firefox, minimized UWP and tray-hidden Qt always return an explicit label, never an empty or stale tree presented as live.",
+  "act end-to-end p50 <=600 ms for Chromium/Firefox targets (today 747). Telegram paste p50 <=0.9 s (P1.T12) or <=0.4 s (S14).",
+  "Load on target apps: UIA time per 5-minute Telegram wait <=30 s at 20%, <=15 s at 5% (today ~60 s), summed over all waiters. No UIA request >50 ms while the user is active in that app. Target app private bytes back to baseline after the idle release (P2.T15).",
+  "Wait wake latency p95 <=150 ms for Chromium/Electron/Firefox (WinEvents). Qt stays on polls unless S5 proves UIA events.",
+  "OCR: LOH <=1 MB per capture; GC suspension max not worse after background GC; full screen <=170 ms only if S19 GO (today 241-307 ms).",
+  "Daemon idle CPU <=0.1% over 10 minutes; private memory <=150 MB; CPU while the user is active and UCA idle reported and <=0.3%; <=0.5% during a chat wait.",
+  "Crash safety: after a kill test mid-burst, 0 windows left TOPMOST and 0 keys left down."
+ ],
+ "risks": [
+  "The repo has no version control (P0.T1 first). The live daemon is the user's only one: switches, bin.prev rollback and consented installs are mandatory (P1.T22).",
+  "Covered Firefox becomes unreadable without the bridge or S2, which is a capability loss accepted for non-disturbance. Telegram in the tray is unreadable by any UIA route (C3).",
+  "Hook state is best-effort (C4): input to elevated windows and the secure desktop is invisible, and hooks can be silently removed. Mitigations: expiry and reconciliation, the elevated-foreground veto, the watchdog, and refusal on doubt.",
+  "The managed hook is coupled to GC pauses (C5). Background GC and pooled buffers lower the risk; S17 is the fallback and needs a native toolchain (present here).",
+  "Moving hooks or shortening give-back can bring back stuck keys or focus wars. Mitigations: the ShieldState fuzz test, default-off switches, FocusGuard only after S18, and hook-side attribution of foreground changes.",
+  "Activation paths have side effects: plain SetForegroundWindow refusals flash the taskbar, and Alt can trigger menu mode (C7). P1.T20 masks Alt and stops flashes; S18 decides the fast path.",
+  "Launches can still take focus (explorer.exe launches, an expired lock, topmost splash windows, C8); hence today's hold stays until S9.",
+  "Hit tests are conservative, not exact (C9). For real mouse clicks, 'risk judged by the element pressed' is approximate, so risk is judged along the point's path and effects are verified.",
+  "Background pattern calls can switch the user's virtual desktop (C11). All acting on other desktops is refused until S22/P2.T14 prove specific combinations quiet.",
+  "UIA timeouts are process-wide (C12): one hung provider can still hold a worker for up to 3 s, and a deadlocked app can exhaust the abandoned-thread cap. Per-process quarantine limits this.",
+  "Event subscriptions keep accessibility on in the user's apps; screen-reader modes may appear. Mitigations: LRU of 6, TTL, storm breaker, first-contact check, idle release of references.",
+  "Holding other software's injected input (OSK, remapping tools) could double-apply remaps. The switch stays off until a consented check.",
+  "Qt raises no element signals: chat waits depend on the poll budget, and lower caps mean slower detection.",
+  "OCR misreads and on-screen prompt injection. Mitigations: fences, verify-before-act, labels that can only raise risk.",
+  "Send-button routing could press 'Send money/gift'. Mitigation: a strict whitelist; pay/gift words forced to R3.",
+  "Defender heuristics could flag an unsigned exe with LL hooks, SendInput and capture. No Raw Input keyboard sink without a check.",
+  "Token creep from fences, evidence and labels. Caught by the calibrated gate and the per-change ledger."
+ ],
+ "rejectedIdeas": [
+  "Re-rendering every covered window with TrustOffscreen:false (C1 refuted): in Firefox, background-tab documents, closed popups and clipped content leak; Chromium's IsOffscreen is already correct.",
+  "One minimized viewport at -32000 for all apps (C2 refuted): Qt at 125% reports restored coordinates, Chromium (0,0), and UWP is suspended.",
+  "Reading tray-hidden Telegram via ElementFromHandle, or showing its window (C3): its tree is empty while hidden, and showing it is a disturbance.",
+  "A second in-process CUIAutomation8 'probe' instance with 1 s timeouts (C12 refuted: timeouts are process-wide).",
+  "Treating a 50 ms SMTO_ABORTIFHUNG timeout as APP_HUNG: it means busy. Only IsHungAppWindow means hung.",
+  "Measuring hook latency with KBDLLHOOKSTRUCT.time (15.6 ms tick steps) (C5).",
+  "Assuming plain SetForegroundWindow restores focus in 120-150 ms (C7 refuted), and cutting the 350 ms floor before FocusGuard and S18.",
+  "Launch outside the shield before S9 (C8 refuted, critic gap 4).",
+  "Treating WindowFromPoint+ElementAtIn as a guarantee of the click target (C9).",
+  "Assuming parallel OCR halves latency (C10, unproven): S19 decides.",
+  "EVENT_SYSTEM_DESKTOPSWITCH as the virtual-desktop switch signal (it is for HDESK switches), and acting on other desktops before quiet combinations are proven (C11).",
+  "A Raw Input keyboard sink as the default hook watchdog: keylogger-like to AV heuristics, and extra load. GetLastInputInfo instead.",
+  "Attributing foreground changes by timing alone (critic gap 3).",
+  "Releasing the input lease while a confirmation dialog is open: another session could switch the chat under an approved send.",
+  "Mirror-first hit testing; dropping the post-call guard for 'quiet' providers (only the TOPMOST pin may be skipped).",
+  "Shortening the paste poll without a positive signal (S14 instead).",
+  "Workflow replay without context preconditions; elicitation, hooks or channels as confirmation (a hook could answer without a human).",
+  "SCI_REPLACESEL in the Win32 text path (above WM_USER, not marshalled).",
+  "A uca watch heartbeat (each line wakes the model).",
+  "System.IO.Hashing as a dependency (in-box CRC32 is enough).",
+  "Persistent WGC or DDA streams by default (border or consent, GPU and power).",
+  "Local VLMs, OmniParser, grounding models, DirectML or Windows ML on this laptop (no NPU, shared iGPU, AGPL detector).",
+  "DLL or IA2 injection, PostMessage input to modern frameworks, synthetic touch.",
+  "Hidden desktops, undocumented virtual-desktop internals, RDP child sessions, MXC, Agent Workspace, Sandbox for the user's own apps (admin or a separate identity).",
+  "Faking a screen reader, structuredContent, list_changed mid-session, Tool Search for 6 tools, Native AOT for the WinForms daemon, Java Access Bridge, speculative side-effect actions, broad prefetch, best-of-N on a live desktop.",
+  "New shell, file or registry tools; Office COM inside the daemon (a skill instead)."
+ ],
+ "markdownRu": "## Итог\n\nКаркас плана прежний («прагматично-поэтапный»): сначала измерения, потом малые проверенные выигрыши, потом укрепление ядра. Любая рискованная ставка идёт только через спайк с числовым go/no-go.\n\nСкептики проверили 12 ключевых допущений, и все 12 оказались неверными. Поэтому каждая задача, которая на них опиралась, перестроена.\n\nЛокальные пробы в этой сессии показали:\n- **`AutoSetFocus`.** По умолчанию `TRUE`, и задаётся он отдельно для каждого экземпляра UIA. Таймауты, наоборот, общие на процесс. Под это заведён новый спайк S22.\n- **`MatchSubstring`.** Флаг есть в interop.\n- **Сборка нативного кода.** Установлена VS 18 с VC tools: нативный шим для хуков можно собрать без новых загрузок.\n- **`InFront` реально активирует окно.** Это кража фокуса.\n- **`Replay`.** Клавиши уходят без метки UCA, кнопки XBUTTON теряются.\n\nВсе 25 замечаний критика учтены: 13 новых задач, 7 новых спайков, крупные задачи разбиты на части. Модель безопасности не меняется или становится строже. Инструментов по-прежнему 6, описания растут не больше чем на 40 токенов (нетто).\n\n## Что изменилось после проверки\n- **C1, перекрытый Firefox.** Восстановить его по геометрии нельзя: фоновые вкладки, закрытые попапы и обрезанный контент проходят фильтр. Подглядывание убираем. Для Firefox ответ теперь даёт мост (DOM), а если моста нет, честное «скрыто, пока окно перекрыто». Фильтр по активному документу проверит спайк S2. У Chromium/Electron признак `IsOffscreen` от перекрытия не зависит, их чтение остаётся как есть.\n- **C2, свёрнутые окна.** Поведение зависит от фреймворка. Qt (Telegram на 125%) отдаёт координаты развёрнутого окна, Chromium отдаёт (0,0), UWP усыпляется. Область чтения теперь выводится из того, где элементы реально лежат. Свёрнутый UWP пропускается без вызовов UIA.\n- **C3, окна, убранные в трей.** У Telegram в трее дерево пустое. Окно остаётся адресуемым, Δ пишет `w5 hidden` вместо `-w5`, а observe отвечает честно. Discord, возможно, читается: это проверит S16. Telegram останется читаемым, если в его настройках выбрать «сворачивать в панель задач».\n- **C4, хуки видят не всё.** Ввод в окна администратора, secure desktop и тихое снятие хука проходят мимо них. Что меняется: метка на `Replay` и на возврат курсора; у зажатых клавиш появляется срок жизни, и их состояние сверяется через `GetAsyncKeyState`; когда впереди окно администратора, пользователь считается активным; экранная клавиатура, голосовой ввод и IME дают USER_BUSY; смену переднего окна атрибутирует сам хук.\n- **C5, управляемый хук зависит от пауз GC.** Старая метрика через `.time` не работает, её заменяют QPC плюс события GC. Если бюджет не выдерживается, следует нативный шим (S17).\n- **C6.** Qt и XAML не шлют WinEvents. Пробуждения по событиям получают только Chromium/Electron/Firefox. Отдельный поток событий переезжает в P1.\n- **C7.** Простой `SetForegroundWindow` после ввода пользователя не срабатывает. Путь активации выбирается по праву на передний план, Alt маскируется, мигание кнопки на панели задач гасится. Быстрый путь проверит S18.\n- **C8.** Запуск может украсть фокус: через explorer.exe, истёкший lock или топмост-заставку. Нынешнее удержание сохраняется до спайка S9.\n- **C9.** Hit-test даёт только консервативный отказ, а не гарантию. Проверка идёт перед самым нажатием и смотрит capture/меню, окна сверху и enabled. Риск оценивается по самому опасному элементу на пути точки.\n- **C10.** Ускорение от параллельного OCR не доказано. Офлайн-бенч S19 стоит раньше.\n- **C11.** Действия на другом виртуальном столе могут переключить ваш стол. Поэтому окна на другом столе только читаются, а любое действие на них получает OTHER_DESKTOP.\n- **C12.** Таймауты UIA общие на процесс. Отдельного «быстрого» экземпляра не будет. Зависание определяет `IsHungAppWindow`, а просто занятое приложение даёт back-off.\n\n## Целевая архитектура\n**Потоки:**\n- `uca-ui`: трей, диалог, LL-хуки до P2.T3, с HighQoS.\n- `uca-events`: все WinEvent-хуки, обработчик только записывает и сигналит.\n- `uca-input`: хуки за переключателем; при необходимости нативный шим.\n- 2–4 MTA-воркера UIA: очереди по окну или процессу, дедлайны, карантин зависших приложений.\n\n**Состояние:**\n- `ChangeTracker`: версии окон и доверие к источникам сигналов.\n- Кэш снимков: TTL 2 с, до 30–60 с для окон с проверенными сигналами; для действий не используется.\n- Единый бюджет UIA на целевой процесс.\n- COM-ссылки на элементы освобождаются после простоя.\n- Запись «вспышка в процессе» для восстановления после падения.\n\n**Восприятие:**\n- Без подглядывания.\n- Честные метки для перекрытых, свёрнутых и скрытых окон.\n- `capture` никогда не отдаёт чужие пиксели; видимые окна снимаются через проверенный снимок экрана.\n\n**Действия:**\n- Gate и физический клик не меняются.\n- `Presence`, атрибуция фокуса в хуке, маскированный Alt, консервативный hit-test.\n- `FocusGuard` после S18, запуск без удержания после S9.\n\n## Этапы\n**P0, неделя 1:**\n- T1: git.\n- T2: `ElementRegistry` и `ShieldState` (с происхождением ввода) переносятся в Core.\n- T3a: журнал помех.\n- T3b: пробы, включая то, что сделали ОС и провайдеры, плюс метрика «борьба за фокус».\n- T3c: ресурсы, включая режим «пользователь активен, UCA простаивает».\n- T3d: правильный замер хуков.\n- T4: отчёт.\n- T5: тексты инструментов с калибровкой токенов по письменностям.\n- T6: фикстуры для C1–C3.\n\n**P1, недели 1–3:**\n- T1a: честный `capture`.\n- T1b: `observe` без подглядывания.\n- T2: `wait` с доказательством.\n- T3: условия, в том числе `new:true`.\n- T4: `changes:true`, без паролей.\n- T5: ограждение текста.\n- T6: бюджет на процесс, `MatchSubstring`.\n- T7: settle по сигналам.\n- T8: ошибки и планы.\n- T9: кэши и обвал дерева.\n- T10: буферы и фоновый GC.\n- T11: workflow на локаторах.\n- T12: режим диктора и вставка.\n- T13: допуск вспышек.\n- T14: режимы щита и чужой инжект (за переключателем).\n- T15a–e: hit-test, голый клик, колесо, запуск (gate), раннеры.\n- T16: Esc (решение).\n- T17: браузер, ваша вкладка не переключается.\n- T18: инструкции.\n- T19: поток событий.\n- T20: активация без побочных эффектов.\n- T21: скрытые окна.\n- T22: восстановление после падения и откат.\n- T23: QoS и ReadyToRun.\n\n**P2, недели 3–6:**\n- T1: узкие блокировки.\n- T2a–c: экзекутор, «завис или занят», `ConnectionRecoveryBehavior`.\n- T3: поток хуков.\n- T4: сторож хуков через `GetLastInputInfo`.\n- T5: `FocusGuard`.\n- T6: `ChangeTracker`.\n- T7: кэш.\n- T8: `Presence` v2.\n- T9a–c: столы, мониторы, тихие вызовы.\n- T10: MSAA.\n- T11–T13: диалог, отпечаток контекста, приватность (решения).\n- T14: кэш «тихих» провайдеров.\n- T15: освобождение ссылок.\n- T16: питание.\n- T17: трей и список действий (решение).\n- T18: запуск без удержания.\n- T19: слияние шагов (решение).\n\n**P3, недели 6–10:**\n- События UIA (после S5), зеркало, Δ-счётчики.\n- OCR-фьюжн (решение), терминалы, браузер UIA+DOM, свёртка, `foreach`.\n- Мост T10a–e: установка, watch, act2, фреймы, вкладки агента.\n- Системный UI.\n- Skill.\n\n**P4, спайки:**\n- S5: сигналы.\n- S16: свёрнутые и скрытые чаты.\n- S2: фильтр Firefox.\n- S1: прогрев Chromium.\n- S6: `watch`.\n- S11: отправка в Telegram.\n- S14: вставка.\n- S9: матрица запуска.\n- S17: нативный шим.\n- S18: возврат фокуса.\n- S19: OCR-бенч.\n- S20: тосты.\n- S21: подсветка.\n- S22: `AutoSetFocus`.\n- S3, S4, S13, S15, S7, S8, S12.\n\n## Метрики\n- Помехи при чтении: 0. Борьба за фокус: 0. Мигания: 0.\n- Удержание ввода: p50 ≤ 150 мс, но только после S18.\n- Хук: p99 ≤ 1 мс по QPC, пауза GC ≤ 20 мс.\n- Ходы модели: `wait` → `observe` ≤ 5%.\n- Скриншотов ≤ 10 на 100 `observe`, чужих пикселей 0.\n- Токены считаются с калибровкой.\n- Честные метки вместо пустых деревьев.\n- Нагрузка на Telegram ≤ 15–30 с за 5 минут, суммарно по всем ожидающим.\n- CPU в простое ≤ 0,1%, при вашей активности ≤ 0,3%.\n- После падения: 0 окон, оставшихся поверх всех, и 0 залипших клавиш.\n\n## Решения от вас\n1. git.\n2. Путь моста. Решить в первую неделю; до этого перекрытый Firefox отвечает «скрыто».\n3. Telegram: «сворачивать в панель задач» или сигналы от тостов.\n4. Установка сборок и проверки при вашем согласии.\n5. Бюджет опросов Telegram.\n6. Esc.\n7. Слияние шагов в одно удержание до 2 с.\n8. Диалог подтверждения и строка контекста.\n9. Приватность журнала и очистка старых файлов.\n10. Трей и подсветка.\n11. OCR в `observe`.\n12. Тосты.\n13. `uca watch`, тесты в Telegram и Discord.\n14. Опциональные спайки.\n15. Skill и VirtualBox.\n16. Калибровка токенов: бесплатный `count_tokens` или пилот; всё дороже $1 только с вашего согласия.\n\n## Риски\n- Нет git, а демон у вас живой.\n- Перекрытый Firefox и Telegram в трее без моста не читаются.\n- Хуки видят не всё.\n- Хуки связаны с паузами GC.\n- Залипание клавиш при переносе хуков.\n- Побочные эффекты активации.\n- Запуски, крадущие фокус.\n- Hit-test только консервативный.\n- Переключение виртуального стола.\n- Общие таймауты UIA.\n- Accessibility остаётся включённым в ваших приложениях.\n- Двойное применение ремапов при удержании чужого инжекта.\n- Qt не шлёт сигналов.\n- Ошибки OCR.\n- Кнопка «Отправить подарок».\n- Реакция Defender.\n- Рост токенов.\n\n## Отклонено\n- `TrustOffscreen:false` для всех перекрытых окон.\n- Единый viewport для свёрнутых окон.\n- Чтение Telegram в трее или показ его окна.\n- Второй экземпляр UIA с короткими таймаутами.\n- Таймаут `SMTO` как признак зависания.\n- `.time` как метрика хука.\n- Простой `SetForegroundWindow` и снятие пола в 350 мс до S18.\n- Запуск без щита до S9.\n- Hit-test как гарантия.\n- Параллельный OCR без бенча.\n- `EVENT_SYSTEM_DESKTOPSWITCH` и действия на чужом столе.\n- Raw Input для клавиатуры по умолчанию.\n- Атрибуция фокуса по времени.\n- Освобождение lease во время диалога подтверждения.\n- Hit-test по зеркалу.\n- Сокращение ожидания вставки без сигнала.\n- Replay без предусловий.\n- `SCI_REPLACESEL`.\n- Heartbeat в `watch`.\n- Пакет `System.IO.Hashing`.\n- Постоянные WGC и DDA.\n- Локальные VLM.\n- Инъекции DLL.\n- Скрытые столы и отдельные сессии.\n- Притворяться экранным диктором.\n- `structuredContent`.\n- AOT для демона.\n- Новые shell- и файловые инструменты."
+}
