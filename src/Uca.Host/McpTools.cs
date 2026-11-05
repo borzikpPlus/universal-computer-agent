@@ -38,7 +38,7 @@ static class McpTools
         var e = new Dictionary<string, object?>
         {
             ["kind"] = "call", ["sid"] = s.Id, ["client"] = server.ClientInfo?.Name, ["tool"] = tool,
-            ["args"] = Redact(JsonNode.Parse(args.GetRawText()), s.Secret), ["ms"] = ms, ["ok"] = r.IsError != true,
+            ["args"] = JournalRedact.Args(JsonNode.Parse(args.GetRawText()), s.Secret), ["ms"] = ms, ["ok"] = r.IsError != true,
             ["out_chars"] = text.Length, ["images"] = r.Content.Count(c => c is ImageContentBlock),
         };
         var lines = text.Split('\n');
@@ -57,47 +57,6 @@ static class McpTools
             e["msg"] = Format.Clip(string.Join(" | ", lines.Where(l => l.Contains(" ERR ")).Take(3)), 400);
         }
         return e;
-    }
-
-    /// <summary>Strings clipped, secrets (typed into password fields) masked, whole thing size-capped.</summary>
-    static JsonNode? Redact(JsonNode? n, bool secret)
-    {
-        var r = RedactInner(n, secret);
-        var json = r?.ToJsonString() ?? "";
-        return json.Length > 2000 ? JsonValue.Create(Format.Clip(json, 2000)) : r;
-    }
-
-    static JsonNode? RedactInner(JsonNode? n, bool secret)
-    {
-        switch (n)
-        {
-            case JsonObject o:
-                foreach (var key in o.Select(p => p.Key).ToList())
-                {
-                    if (secret && key is "text" or "value") { o[key] = "***"; continue; }
-                    // A password can also arrive as a plan variable or workflow argument ("text":"${pw}").
-                    if (secret && key is "vars" or "set" or "args" && o[key] is JsonObject vars)
-                    {
-                        foreach (var name in vars.Select(p => p.Key).ToList()) vars[name] = "***";
-                        continue;
-                    }
-                    var child = o[key];
-                    var red = RedactInner(child, secret);
-                    if (!ReferenceEquals(red, child)) o[key] = red; // a node can't be re-attached to its own parent
-                }
-                return o;
-            case JsonArray a:
-                for (int i = 0; i < a.Count; i++)
-                {
-                    var child = a[i];
-                    var red = RedactInner(child, secret);
-                    if (!ReferenceEquals(red, child)) a[i] = red;
-                }
-                return a;
-            case JsonValue v when v.TryGetValue<string>(out var str) && str.Length > 120:
-                return JsonValue.Create(Format.Clip(str, 120));
-        }
-        return n;
     }
 
     static async ValueTask<CallToolResult> CallCore(Agent agent, Session s, McpServer server, CallToolRequestParams p, JsonElement args, CancellationToken ct)
