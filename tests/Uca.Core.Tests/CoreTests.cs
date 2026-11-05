@@ -243,6 +243,13 @@ public class GateBypassTests
     [InlineData("powershell", "-c Remove-Item -Recurse ~")]
     [InlineData("C:\\Windows\\System32\\cmd.exe", "/c del /s /q C:\\x")]
     [InlineData("msiexec", "/i https://example.com/x.msi /qn")]
+    [InlineData("wt", "cmd /c del /s /q C:\\x")]
+    [InlineData("C:\\Windows\\System32\\conhost.exe", "cmd.exe /c calc")]
+    [InlineData("pcalua", "-a C:\\x\\evil.exe")]
+    [InlineData("dotnet", "run --project C:\\x")]
+    [InlineData("C:\\Program Files\\Git\\cmd\\git.exe", "-c core.hooksPath=C:\\x commit -m x")]
+    [InlineData("explorer", "C:\\Users\\me\\run.bat")]
+    [InlineData("C:\\Windows\\explorer.exe", "\"C:\\My Dir\\setup.msi\"")]
     public void ShellsWithArgumentsAsk(string app, string args) => Assert.Equal(Kinds.Command, V("launch", app: null, text: args, launch: app).Kind);
 
     [Theory]
@@ -261,7 +268,21 @@ public class GateBypassTests
     [InlineData("Node.js", null)] // a Start-menu name, not a script file
     [InlineData("https://example.com/app.js", null)] // a web page opens in the browser
     [InlineData("C:\\Program Files\\App\\app.exe", null)]
+    [InlineData("wt", null)] // a terminal with nothing to run
+    [InlineData("git", null)]
+    [InlineData("explorer", "C:\\Users\\me\\Documents")] // a folder
+    [InlineData("C:\\Windows\\explorer.exe", "\"C:\\My Dir\\report.pdf\"")] // a document
     public void EverydayLaunchStaysAutomatic(string what, string? args) => Assert.Equal(Risk.R2, V("launch", app: null, text: args, launch: what).Risk);
+
+    [Fact]
+    public void TabCloseIsJudgedLikeWindowClose()
+    {
+        Assert.Equal(new Verdict(Risk.R2, "close tab", ""), RiskClassifier.Classify(new ActionContext { Action = "tab", App = "chrome", Op = "close" }));
+        Assert.Equal(Risk.R2, RiskClassifier.Classify(new ActionContext { Action = "window", Op = "close" }).Risk);
+        Assert.Equal(Risk.R1, RiskClassifier.Classify(new ActionContext { Action = "tab", App = "chrome", Op = "reload" }).Risk);
+        Assert.Equal(Risk.R1, RiskClassifier.Classify(new ActionContext { Action = "tab", App = "chrome" }).Risk); // activate
+        Assert.Equal(Risk.R1, RiskClassifier.Classify(new ActionContext { Action = "navigate", App = "chrome", Op = "close" }).Risk);
+    }
 
     [Theory]
     [InlineData("Send Gift")]
