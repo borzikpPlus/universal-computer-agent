@@ -59,6 +59,9 @@ public sealed partial class Agent
             s.LastActWindow = t.Hwnd;
             s.LastActTab = 0;
             if (t.Element?.Node.Has(ElementFlags.Password) == true) s.Secret = true;
+            if (RiskClassifier.BlindPress(action, t.Element is not null, t.Point is not null))
+                throw new UcaException(ErrorCodes.BadArgs,
+                    $"{action} on a bare window would press its centre unjudged; use an element ref (observe {t.Window?.Id}) or at:[x,y]");
             // A drag that ends on the element it started from is a press+release on it: judge it as a click.
             risk = await Gate(s, action == "drag" && DragEndsOnSource(a, t) ? "click" : action, a, t, ct);
             var (via, extra) = await Perform(s, action, a, t, risk, ct);
