@@ -107,6 +107,7 @@ internal static class Native
     public const int SW_MINIMIZE = 6, SW_MAXIMIZE = 3, SW_RESTORE = 9, SW_SHOW = 5;
     public const uint WM_CLOSE = 0x0010, WM_NULL = 0x0000;
     public const int WM_DISPLAYCHANGE = 0x007E;
+    public const int WM_UCA_PING = 0x8000 + 0x57; // WM_APP + n: the hook thread's pump-latency ping
     public const int HSHELL_FLASH = 0x8006; // HSHELL_REDRAW | HSHELL_HIGHBIT: a window flashes its taskbar button
     public const uint SMTO_ABORTIFHUNG = 0x2;
     public const uint SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2;

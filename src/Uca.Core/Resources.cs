@@ -65,7 +65,12 @@ public sealed class GcPauseTracker
 {
     readonly Lock _lock = new();
     PauseHistogram _hist = new();
+    List<PauseSpan> _spans = [];
     long _begin = -1;
+
+    /// <summary>Spans kept for the hook latency ledger between two takes; past it newer ones are dropped (a minute
+    /// with that many pauses has bigger problems than which one a slow hook call overlapped).</summary>
+    public const int MaxSpans = 1024;
 
     /// <param name="ticks">Event timestamp in <see cref="TimeSpan"/> ticks (100 ns).</param>
     public void Begin(long ticks) { lock (_lock) _begin = ticks; }
@@ -78,7 +83,20 @@ public sealed class GcPauseTracker
             if (_begin < 0) return;
             long d = ticks - _begin;
             _begin = -1;
-            if (d >= 0) _hist.Note(d / 10);
+            if (d < 0) return;
+            _hist.Note(d / 10);
+            if (_spans.Count < MaxSpans) _spans.Add(new PauseSpan((ticks - d) / 10, ticks / 10));
+        }
+    }
+
+    /// <summary>The pauses' spans in µs since the last call (the same 100 ns clock the events were given in, / 10).</summary>
+    public List<PauseSpan> TakeSpans()
+    {
+        lock (_lock)
+        {
+            var s = _spans;
+            _spans = [];
+            return s;
         }
     }
 
