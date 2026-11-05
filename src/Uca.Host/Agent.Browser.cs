@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -15,21 +16,108 @@ public sealed partial class Agent
 
     static string? HostOf(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : null;
 
-    /// <summary>
-    /// Site shown in a browser window that is driven through UI Automation (w-refs), so Enter in web.whatsapp.com is
-    /// judged like Enter in WhatsApp. Known only with the extension: the active tab whose title starts the window title.
-    /// </summary>
-    string? HostOfWindow(WindowInfo? w) => TabOfWindow(w) is { } tab ? HostOf(tab.Url) : null;
-
     /// <summary>The active tab shown in a browser window (its address goes into the confirmation dialog).</summary>
     TabInfo? TabOfWindow(WindowInfo? w)
     {
-        if (w is null || !Browser.Connected) return null;
-        var active = Browser.Tabs().Where(t => t.Active && t.Browser == w.App && t.Title.Length > 0).ToList();
-        // Then without the unread counter: "(2) WhatsApp" in the window while the pushed tab list still says "(1) WhatsApp".
-        return active.FirstOrDefault(t => w.Title.StartsWith(t.Title, StringComparison.Ordinal))
-               ?? active.FirstOrDefault(t => ConfirmContext.Title(t.Title) is { Length: > 0 } tt
-                                             && ConfirmContext.Title(w.Title).StartsWith(tt, StringComparison.Ordinal));
+        if (w is null) return null;
+        // The one extension tab that shows this window; then without the unread counter ("(2) WhatsApp" in the window
+        // while the pushed tab list still says "(1) WhatsApp"), only when a single tab fits.
+        if (CoveringTab(w) is { } tab) return tab;
+        if (!Browser.Connected) return null;
+        var title = ConfirmContext.Title(w.Title);
+        var fits = Browser.Tabs().Where(t => t.Active && t.Browser == w.App && ConfirmContext.Title(t.Title) is { Length: > 0 } tt
+                                             && title.StartsWith(tt, StringComparison.Ordinal)).Take(2).ToList();
+        return fits.Count == 1 ? fits[0] : null;
+    }
+
+    /// <summary>
+    /// Site shown in a browser window that is driven through UI Automation (w-refs), so Enter in web.whatsapp.com is
+    /// judged like Enter in WhatsApp: the extension tab that covers the window, else the window's own address field
+    /// confirmed by the page document. Asked by the gate and again inside the burst (GuardFocus): the UIA answer is
+    /// kept for a few seconds per window and title, so the keyboard burst does not wait on another tree walk.
+    /// </summary>
+    string? HostOfWindow(WindowInfo? w)
+    {
+        if (w is null) return null;
+        if (TabOfWindow(w) is { } tab) return HostOf(tab.Url);
+        if (BrowserUia.KindOf(w) == BrowserKind.None) return null;
+        long now = Environment.TickCount64;
+        if (_uiaHosts.TryGetValue(w.Handle, out var c) && c.Title == w.Title && now - c.At < UiaHostMs) return c.Host;
+        var (bar, docs) = BrowserChromeOf(w);
+        var host = BrowserUia.PageHost(bar, docs, w.Title);
+        if (_uiaHosts.Count > 64) _uiaHosts.Clear();
+        _uiaHosts[w.Handle] = (w.Title, now, host);
+        return host;
+    }
+
+    const long UiaHostMs = 3000;
+    readonly ConcurrentDictionary<long, (string Title, long At, string? Host)> _uiaHosts = new();
+
+    /// <summary>
+    /// The one extension tab shown in this browser window, if the extension covers it. Ambiguous titles (two windows
+    /// on "New Tab") cover nothing: the window is then driven through UI Automation, never through the other window.
+    /// </summary>
+    TabInfo? CoveringTab(WindowInfo w)
+    {
+        if (!Browser.Connected) return null;
+        var tabs = Browser.Tabs();
+        int i = BrowserUia.CoveringTab(tabs.Select(t => (t.Browser, t.Title, t.Active)).ToList(), w);
+        return i < 0 ? null : tabs[i];
+    }
+
+    /// <summary>
+    /// The browser's address field and its top page documents, from a walk of the browser's own UI that never enters a
+    /// document: a page field named like the address bar is never taken, and a heavy page costs nothing. A hung
+    /// browser is not asked: every UIA call would wait seconds.
+    /// </summary>
+    (ElementNode? Bar, List<ElementNode> Docs) BrowserChromeOf(WindowInfo w)
+    {
+        if (Windows.IsHung((nint)w.Handle)) return (null, []);
+        try
+        {
+            var hits = Uia.FindOutsideDocuments((nint)w.Handle, n => n.Role == "doc" || BrowserUia.IsAddressBar(n));
+            return (hits.FirstOrDefault(BrowserUia.IsAddressBar), hits.Where(n => n.Role == "doc").ToList());
+        }
+        catch (UcaException) { return (null, []); }
+    }
+
+    /// <summary>The extension tab whose page a browser window's default observe points to instead of reading it.</summary>
+    string? BridgeTabOf(WindowInfo info) => BrowserUia.KindOf(info) != BrowserKind.None ? CoveringTab(info)?.Ref : null;
+
+    /// <summary>
+    /// navigate for a browser window no extension tab covers: the URL goes into its address field, then Enter in a
+    /// keyboard burst. Enter is pressed only while that field (found outside the page) has the focus, never into a
+    /// page form.
+    /// </summary>
+    async Task<(string Via, string Extra)> NavigateWindow(Target t, JsonElement a, CancellationToken ct)
+    {
+        var raw = A.Str(a, "url") ?? A.Str(a, "text") ?? throw new UcaException(ErrorCodes.BadArgs, "navigate needs url");
+        var url = BrowserUia.NavigableUrl(raw)
+                  ?? throw new UcaException(ErrorCodes.BadArgs, $"navigate opens http(s), file and about: pages only, not '{Format.Clip(raw, 60)}'");
+        if (t.Window is not { } w || BrowserUia.KindOf(w) == BrowserKind.None)
+            throw new UcaException(ErrorCodes.BadArgs, $"navigate needs a tab ref (tN) or a browser window, not {t.Label}");
+        var found = BrowserChromeOf(w).Bar;
+        if (found is null)
+            throw new UcaException(ErrorCodes.TargetNotFound, $"no address field found in {t.Window?.Id} via UI Automation; navigate needs a browser window with one");
+        var bar = t with { Element = Uia.Resolve(t.Hwnd, found.Id) };
+        return await Foreground(() =>
+        {
+            FocusForTyping(bar);
+            // The focus must be on that very field: a page field with the address bar's name or id never passes.
+            if (WindowService.Foreground() != t.Hwnd || Uia.FocusedElement(out _) is not { } f || !BrowserUia.IsAddressBar(f)
+                || !Uia.Resolve(t.Hwnd, found.Id).Node.Has(ElementFlags.Focused))
+                throw new UcaException(ErrorCodes.FocusLost, $"the address field of {t.Window?.Id} did not take the focus; nothing was typed", retryable: true);
+            Quietly(() => Uia.SetValue(bar.Element!, url));
+            if (Uia.CurrentValue(bar.Element!) != url)
+            {
+                // Provider ignored the value: type it. Delete drops an inline autocompletion, so Enter opens this URL.
+                Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
+                Input.Text(url);
+                Input.Keys(KeySyntax.Parse("Delete"));
+            }
+            Input.Keys(KeySyntax.Parse("Enter"));
+            return ("address+enter", "");
+        }, ct, shieldMs: 4000, keyboard: true);
     }
 
     /// <summary>Element refs of a page the session has not read since it was reloaded or left are refused, not reused.</summary>

@@ -478,6 +478,45 @@ public sealed class UiaService
         };
     }
 
+    /// <summary>
+    /// Elements of a window's own UI that <paramref name="match"/> accepts, never looking inside a document: for a
+    /// browser, its chrome without the page, so no page element can be returned and a heavy page costs nothing.
+    /// Breadth-first, one round trip per container, at most <paramref name="maxNodes"/> nodes. Documents themselves
+    /// are offered to <paramref name="match"/>, but not entered; leaves and tab items are not entered either.
+    /// </summary>
+    public List<ElementNode> FindOutsideDocuments(nint hwnd, Func<ElementNode, bool> match, int maxNodes = 400) => _exec.Run(hwnd, "find", () =>
+    {
+        using var meter = Meter(hwnd);
+        var reg = Registry(hwnd);
+        IUIAutomationElement root;
+        try { root = _uia.ElementFromHandleBuildCache(hwnd, _childrenReq); }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "find"); }
+        var result = new List<ElementNode>();
+        var read = new List<Seen>();
+        int budget = maxNodes;
+        var queue = new Queue<IUIAutomationElement>();
+        queue.Enqueue(root);
+        bool first = true;
+        while (queue.Count > 0 && budget > 0)
+        {
+            var el = queue.Dequeue();
+            IUIAutomationElementArray? kids;
+            try { kids = first ? el.GetCachedChildren() : el.BuildUpdatedCache(_childrenReq).GetCachedChildren(); }
+            catch (Exception uiaEx) when (IsUia(uiaEx)) { kids = null; }
+            first = false;
+            for (int i = 0; kids is not null && i < kids.Length && budget > 0; i++)
+            {
+                var k = kids.GetElement(i);
+                var kn = Convert(k, null, read, ref budget, withChildren: false);
+                if (match(kn)) result.Add(kn);
+                if (kn.Role is not ("doc" or "edit" or "button" or "tabitem" or "text" or "image" or "separator" or "thumb" or "scrollbar"))
+                    queue.Enqueue(k);
+            }
+        }
+        reg.Commit(read, trim: false);
+        return result;
+    });
+
     /// <summary>Returns a live element for eN, rebinding transparently if the element was re-created.</summary>
     public Entry Resolve(nint hwnd, int id) => _exec.Run(hwnd, "resolve", () =>
     {

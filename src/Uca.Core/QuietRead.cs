@@ -140,12 +140,15 @@ public static class QuietRead
     /// hidden while covered is never rendered from the offscreen nodes: the extension's tabs (when connected), else
     /// an honest note plus the lines this session last saw.
     /// </summary>
-    public static ObserveBody Render(WindowInfo w, QuietReadResult read, TreeOptions opts, bool bridge, (long AgoMs, string Lines)? lastSeen)
+    /// <param name="bridgeTab">A browser window's extension tab: its page is pointed to, not read (<see cref="BrowserUia.View"/>).</param>
+    public static ObserveBody Render(WindowInfo w, QuietReadResult read, TreeOptions opts, bool bridge, (long AgoMs, string Lines)? lastSeen,
+        string? bridgeTab = null)
     {
         var sb = new StringBuilder(read.Note);
         if (read.Root is null) return new(sb.ToString(), "", true);
-        var (tree, emitted, _) = Format.Tree(read.Root, opts with { Viewport = read.Viewport });
-        if (HidesWhileCovered(w, read.Root, emitted))
+        // A browser's chrome is folded into a header and judged apart from its page; every other window as Format.Tree.
+        var (tree, _, _, pageHidden) = BrowserUia.View(read.Root, w, opts with { Viewport = read.Viewport }, bridgeTab);
+        if (pageHidden && HidesWhileCovered(w, read.Root, emitted: 0))
         {
             sb.Clear(); // the hides note says it all: no "positions approximate" before it
             if (bridge) sb.Append(BridgeNote(w));

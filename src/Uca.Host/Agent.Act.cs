@@ -42,7 +42,16 @@ public sealed partial class Agent
         try
         {
             var target = A.Str(a, "target");
-            if (IsTabRef(target, out var tabRef) || action is "navigate" or "tab" or "eval")
+            bool tabTarget = IsTabRef(target, out var tabRef);
+            // navigate on a browser window: through its extension tab when one covers it, else its address field.
+            bool windowNav = false;
+            if (action == "navigate" && !tabTarget && target is not null && Ref.TryParse(target, out var wr) && wr.Scope == 'w')
+            {
+                if (Windows.Describe(Windows.HandleOf(wr.ScopeRef)) is { } bw && CoveringTab(bw) is { } covering)
+                    (target, tabRef, tabTarget) = (covering.Ref, Ref.Parse(covering.Ref), true);
+                else windowNav = true;
+            }
+            if (tabTarget || !windowNav && action is "navigate" or "tab" or "eval")
             {
                 label = target ?? action;
                 s.LastActWindow = 0;
@@ -321,7 +330,8 @@ public sealed partial class Agent
         var where = t.Window?.Id ?? t.Label;
         if (Windows.Describe(t.Hwnd) is not { } w) { ThrowIfStale("the window closed", where); return; }
         var tab = TabOfWindow(w);
-        var now = ok with { App = w.App, WindowTitle = w.Title, Host = tab is null ? null : HostOf(tab.Url) };
+        // Host asked the same way as the gate did: without the extension it comes from the address field (UIA).
+        var now = ok with { App = w.App, WindowTitle = w.Title, Host = HostOfWindow(w) };
         if (t.Element is { } e)
         {
             var n = Uia.Resolve(t.Hwnd, e.Node.Id).Node; // refreshes the cached name; an element that is gone is STALE_REF
@@ -522,6 +532,8 @@ public sealed partial class Agent
         // ---- foreground burst: real cursor/keyboard for a moment, then the user's window and cursor are restored ----
         switch (action)
         {
+            case "navigate":
+                return await NavigateWindow(t, a, ct);
             case "launch":
             {
                 var plan = t.Launch ?? throw new UcaException(ErrorCodes.BadArgs, "launch needs app");

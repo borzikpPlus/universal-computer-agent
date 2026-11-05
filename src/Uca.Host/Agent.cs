@@ -251,7 +251,7 @@ public sealed partial class Agent : IDisposable
             var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, MaxChars: Format.TreeChars);
             var tabs = opts.Full ? [] : Browser.Tabs().Where(t => t.Browser == info.App).ToList();
             (long, string)? last = s.LastSeen.TryGetValue(hwnd, out var ls) && ls.Pid == info.Pid ? (Environment.TickCount64 - ls.Tick, ls.Lines) : null;
-            var body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last);
+            var body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last, opts.Full ? null : BridgeTabOf(info));
             // The page this window shows, read through the extension in the background (see ObserveAsync).
             if (body.Hidden && read.Root is not null)
                 pageTab = tabs.FirstOrDefault(t => t.Active && t.Title.Length > 0 && info.Title.StartsWith(t.Title, StringComparison.Ordinal))?.Ref;
