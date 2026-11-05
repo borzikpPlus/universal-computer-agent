@@ -45,6 +45,14 @@ internal static class Native
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] public static extern bool PrintWindow(nint hwnd, nint hdc, uint flags);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(nint hwnd);
+    public delegate bool MonitorEnumProc(nint hMonitor, nint hdc, nint rect, nint lParam);
+    [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(nint hdc, nint clip, MonitorEnumProc cb, nint lParam);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
+    [DllImport("user32.dll")] public static extern bool GetMonitorInfoW(nint hMonitor, ref MONITORINFO info);
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(nint hMonitor, int dpiType, out uint dpiX, out uint dpiY);
+    public const uint MONITORINFOF_PRIMARY = 1;
+    public const int MDT_EFFECTIVE_DPI = 0;
     [DllImport("user32.dll")] public static extern nint WindowFromPoint(POINT p);
     [DllImport("user32.dll")] public static extern bool GetWindowDisplayAffinity(nint hwnd, out uint affinity);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -84,6 +92,7 @@ internal static class Native
     public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9, DWMWA_CLOAKED = 14;
     public const int SW_MINIMIZE = 6, SW_MAXIMIZE = 3, SW_RESTORE = 9, SW_SHOW = 5;
     public const uint WM_CLOSE = 0x0010, WM_NULL = 0x0000;
+    public const int WM_DISPLAYCHANGE = 0x007E;
     public const uint SMTO_ABORTIFHUNG = 0x2;
     public const uint SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2;
     public const nint HWND_TOPMOST = -1, HWND_NOTOPMOST = -2;

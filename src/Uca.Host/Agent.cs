@@ -66,6 +66,10 @@ public sealed record Target(nint Hwnd, WindowInfo? Window, UiaEntry? Element, (i
     public string? PointText { get; init; }
     /// <summary>launch: what will start, resolved once so the gate judges what the burst runs.</summary>
     public LaunchPlan? Launch { get; init; }
+    /// <summary>Display-configuration version Point was computed under: checked again right before the click.</summary>
+    public int? Display { get; init; }
+    /// <summary>The window Point lies in and that window's rect then: right before the click Point follows it if it moved.</summary>
+    public (nint Hwnd, Rect Bounds)? Anchor { get; init; }
 }
 
 /// <summary>Wires the backends together; one instance per daemon, shared by all sessions.</summary>
@@ -90,6 +94,8 @@ public sealed partial class Agent : IDisposable
         Journal = new Journal(Path.Combine(dataDir, "journal"));
         Ui = new UiThread(Monitor, dataDir, Journal.Directory);
         Ui.WinEvent += State.OnWinEvent;
+        // Monitor plugged, resolution changed (WM_DISPLAYCHANGE): points from earlier captures no longer map to the screen.
+        Ui.DisplayChanged += Windows.Displays.Invalidate;
         Browser.Changed += State.Bump;
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
@@ -121,6 +127,7 @@ public sealed partial class Agent : IDisposable
         if (target is null or "desktop" && winSel is null && query is null)
         {
             var list = Windows.List();
+            sb.Append(Format.Monitors(Windows.Displays.Current().Monitors));
             foreach (var win in list) sb.Append(Format.Window(win)).Append('\n');
             if (list.Count == 0) sb.Append("no windows\n");
             Delta(s); // the list itself is the news
@@ -224,6 +231,8 @@ public sealed partial class Agent : IDisposable
         bool ocr = A.Bool(a, "ocr");
         bool image = A.Bool(a, "image", dflt: true);
 
+        // Stamped before the grab: a display change during it makes the capture stale, never silently valid.
+        var (monitors, display) = Windows.Displays.Current();
         Rect src;
         WindowInfo? win = null;
         string what;
@@ -237,6 +246,13 @@ public sealed partial class Agent : IDisposable
         {
             src = WindowService.VirtualScreen();
             what = "screen";
+            // Follow-up for P0.T5 (tool text): say in the capture description that "screen" is one monitor with 2+
+            // monitors, and that another monitor or the whole desktop is a region.
+            if (monitors.Count >= 2 && Displays.CaptureMonitor(monitors, WindowService.LiveBounds(s.LastWindow), WindowService.LiveBounds(WindowService.Foreground())) is { } m)
+            {
+                src = m.Bounds;
+                what = $"screen m{m.Number} of {monitors.Count}";
+            }
         }
         else
         {
@@ -250,7 +266,8 @@ public sealed partial class Agent : IDisposable
         if (src.IsEmpty) throw new UcaException(ErrorCodes.CaptureFailed, "empty capture area");
         var bmp = win is null ? CaptureService.GrabScreen(src) : CaptureWindow(win, src, ref what);
         Capture cap;
-        using (bmp) cap = Capture.Store(bmp, src, maxSide, ocr, png: A.Str(a, "format") == "png", hwnd: (nint)(win?.Handle ?? 0));
+        using (bmp) cap = Capture.Store(bmp, src, maxSide, ocr, png: A.Str(a, "format") == "png", hwnd: (nint)(win?.Handle ?? 0),
+            windowBounds: win?.Bounds ?? default, display: display);
 
         var sb = new StringBuilder();
         sb.Append('c').Append(cap.Id).Append(' ').Append(what).Append(' ').Append(cap.Width).Append('x').Append(cap.Height)

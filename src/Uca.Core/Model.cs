@@ -83,9 +83,10 @@ public enum WindowFlags
     Topmost = 1 << 6,
 }
 
+/// <param name="Monitor">Its display's number (m2); 0 with a single monitor, so that output stays unchanged.</param>
 public sealed record WindowInfo(
     string Id, long Handle, int Pid, string App, string Title, string ClassName,
-    string Kind, Rect Bounds, string? OwnerId, WindowFlags Flags)
+    string Kind, Rect Bounds, string? OwnerId, WindowFlags Flags, int Monitor = 0)
 {
     public bool Has(WindowFlags f) => (Flags & f) != 0;
 }
