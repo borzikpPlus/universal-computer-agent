@@ -32,7 +32,10 @@ public sealed class UiaService
     ];
 
     readonly IUIAutomation _uia;
-    readonly IUIAutomationCacheRequest _subtreeReq, _elementReq, _childrenReq;
+    // Lean: what a wait needs to tell a match (role, name, id, class, where, which element), not a reference to it.
+    static readonly int[] LeanProps = [P_Name, P_ControlType, P_RuntimeId, P_Bounds, P_AutomationId, P_ClassName];
+
+    readonly IUIAutomationCacheRequest _subtreeReq, _elementReq, _childrenReq, _leanReq;
     readonly object _notSupported;
     readonly Lock _lock = new();
     readonly Dictionary<long, WindowElements> _windows = [];
@@ -49,16 +52,61 @@ public sealed class UiaService
         _subtreeReq = MakeRequest(TreeScope.TreeScope_Subtree);
         _elementReq = MakeRequest(TreeScope.TreeScope_Element);
         _childrenReq = MakeRequest(TreeScope.TreeScope_Element | TreeScope.TreeScope_Children);
+        _leanReq = MakeRequest(TreeScope.TreeScope_Element, LeanProps, AutomationElementMode.AutomationElementMode_None);
     }
 
-    IUIAutomationCacheRequest MakeRequest(TreeScope scope)
+    IUIAutomationCacheRequest MakeRequest(TreeScope scope, int[]? props = null,
+        AutomationElementMode mode = AutomationElementMode.AutomationElementMode_Full)
     {
         var r = _uia.CreateCacheRequest();
-        foreach (var p in Props) r.AddProperty(p);
+        foreach (var p in props ?? Props) r.AddProperty(p);
         r.TreeScope = scope;
         r.TreeFilter = _uia.ControlViewCondition;
-        r.AutomationElementMode = AutomationElementMode.AutomationElementMode_Full;
+        r.AutomationElementMode = mode;
         return r;
+    }
+
+    // ---- Budget ------------------------------------------------------------------------------------------------
+
+    /// <summary>UIA work per target process, shared by every caller of this service (see <see cref="UiaBudget"/>).</summary>
+    public UiaBudget Budget { get; } = new(() => Environment.TickCount64);
+
+    /// <summary>Process name by pid, to tell Electron from Chromium browsers in the budget; set by the host.</summary>
+    public Func<uint, string>? ProcessName { get; set; }
+
+    /// <summary>
+    /// How long a non-urgent poll that read these windows waits before reading again: until their processes' shared
+    /// budget is back at zero, and 2 s after the user's last keystroke if one of them is in front; at most until
+    /// <see cref="PollPlan.FloorMs"/> after <paramref name="lastCheck"/>.
+    /// </summary>
+    public long PollDelayMs(IReadOnlyCollection<nint> read, long lastCheck, long lastKeyTick)
+    {
+        if (read.Count == 0) return 0;
+        Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out uint fg);
+        long budget = 0;
+        bool typedThere = false;
+        foreach (var h in read)
+        {
+            long pid = Owner(h);
+            budget = Math.Max(budget, Budget.DelayMs(pid));
+            typedThere |= pid != 0 && pid == fg;
+        }
+        return PollPlan.DelayMs(budget, Environment.TickCount64, lastCheck, typedThere ? lastKeyTick : null);
+    }
+
+    /// <summary>Charges the enclosing read to the window's process when disposed: <c>using var meter = Meter(hwnd);</c></summary>
+    Metered Meter(nint hwnd) => new(this, hwnd, Stopwatch.GetTimestamp());
+
+    readonly struct Metered(UiaService uia, nint hwnd, long start) : IDisposable
+    {
+        public void Dispose()
+        {
+            long pid = Owner(hwnd);
+            if (pid == 0) return;
+            var cls = Native.ClassName(hwnd);
+            var app = cls.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal) ? uia.ProcessName?.Invoke((uint)pid) : null;
+            uia.Budget.Charge(pid, AppClasses.Classify(app, cls), (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+        }
     }
 
     // ---- Snapshots ---------------------------------------------------------------------------------------------
@@ -66,6 +114,7 @@ public sealed class UiaService
     /// <summary>Whole control-view subtree of a window (or of an element) in one cached round trip.</summary>
     public ElementNode Snapshot(nint hwnd, int? rootElementId = null, int maxNodes = 6000)
     {
+        using var meter = Meter(hwnd);
         var reg = Registry(hwnd);
         IUIAutomationElement root;
         try
@@ -169,6 +218,7 @@ public sealed class UiaService
     /// <summary>Alternative for huge trees: breadth-first, one round trip per container, stops at a node budget.</summary>
     public ElementNode SnapshotBounded(nint hwnd, int maxNodes, Rect? viewport = null)
     {
+        using var meter = Meter(hwnd);
         var reg = Registry(hwnd);
         IUIAutomationElement root;
         try { root = _uia.ElementFromHandleBuildCache(hwnd, _childrenReq); }
@@ -309,20 +359,13 @@ public sealed class UiaService
     /// <summary>Provider-side search (exact/substring/case-insensitive), then client-side filter for ^ and regex.</summary>
     public List<ElementNode> Find(nint hwnd, Selector sel, int? withinId = null, int limit = 50)
     {
+        using var meter = Meter(hwnd);
         var reg = Registry(hwnd);
         IUIAutomationElement scope;
         try { scope = withinId is int w ? Resolve(hwnd, w).El : _uia.ElementFromHandle(hwnd); }
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "find"); }
 
-        var conds = new List<IUIAutomationCondition> { _uia.ControlViewCondition };
-        if (sel.Role is not null && ControlTypeOf(sel.Role) is int ct) conds.Add(_uia.CreatePropertyCondition(P_ControlType, ct));
-        if (sel.Name is not null) conds.Add(_uia.CreatePropertyConditionEx(P_Name, sel.Name, PropertyConditionFlags.PropertyConditionFlags_IgnoreCase));
-        else if (sel.NameContains is not null)
-            conds.Add(_uia.CreatePropertyConditionEx(P_Name, sel.NameContains, (PropertyConditionFlags)3)); // IgnoreCase | MatchSubstring
-        if (sel.Id is not null) conds.Add(_uia.CreatePropertyCondition(P_AutomationId, sel.Id));
-        if (sel.Class is not null) conds.Add(_uia.CreatePropertyCondition(P_ClassName, sel.Class));
-        var cond = conds.Count == 1 ? conds[0] : _uia.CreateAndConditionFromArray([.. conds]);
-
+        var cond = Condition(sel, out _);
         IUIAutomationElementArray? arr;
         try { arr = scope.FindAllBuildCache(TreeScope.TreeScope_Descendants, cond, _elementReq); }
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "find"); }
@@ -338,6 +381,70 @@ public sealed class UiaService
             }
         }
         return result;
+    }
+
+    /// <summary>
+    /// Provider-side conditions for a selector. A name~, name^ or the literal a name/ regex requires becomes a
+    /// case-insensitive MatchSubstring condition. <paramref name="decides"/>: no filter is left for the client, so the
+    /// provider's first hit is a match.
+    /// </summary>
+    IUIAutomationCondition Condition(Selector sel, out bool decides)
+    {
+        decides = sel.ProviderDecidesName;
+        var conds = new List<IUIAutomationCondition> { _uia.ControlViewCondition };
+        if (sel.Role is not null)
+        {
+            if (ControlTypeOf(sel.Role) is int ct) conds.Add(_uia.CreatePropertyCondition(P_ControlType, ct));
+            else decides = false;
+        }
+        if (sel.Name is not null) conds.Add(_uia.CreatePropertyConditionEx(P_Name, sel.Name, PropertyConditionFlags.PropertyConditionFlags_IgnoreCase));
+        else if (sel.NameSubstring is { } sub)
+            conds.Add(_uia.CreatePropertyConditionEx(P_Name, sub, (PropertyConditionFlags)3)); // IgnoreCase | MatchSubstring
+        if (sel.Id is not null) conds.Add(_uia.CreatePropertyCondition(P_AutomationId, sel.Id));
+        if (sel.Class is not null) conds.Add(_uia.CreatePropertyCondition(P_ClassName, sel.Class));
+        return conds.Count == 1 ? conds[0] : _uia.CreateAndConditionFromArray([.. conds]);
+    }
+
+    /// <summary>
+    /// Search for waits: a lean request (6 properties, no element references) instead of the full one, and FindFirst
+    /// when one match is enough and the provider alone decides it. Qt answers on its UI thread, so every property per
+    /// element is felt there. The nodes are not registered (no eN, no flags): evidence, never something to act on.
+    /// </summary>
+    public List<ElementNode> FindLean(nint hwnd, Selector sel, int limit = 1)
+    {
+        using var meter = Meter(hwnd);
+        var cond = Condition(sel, out bool decides);
+        var result = new List<ElementNode>();
+        try
+        {
+            var scope = _uia.ElementFromHandle(hwnd);
+            if (limit == 1 && decides)
+            {
+                if (scope.FindFirstBuildCache(TreeScope.TreeScope_Descendants, cond, _leanReq) is { } one && LeanNode(one) is var n
+                    && sel.Matches(n)) result.Add(n);
+                return result;
+            }
+            var arr = scope.FindAllBuildCache(TreeScope.TreeScope_Descendants, cond, _leanReq);
+            for (int i = 0; arr is not null && i < arr.Length && result.Count < limit; i++)
+                if (LeanNode(arr.GetElement(i)) is var node && sel.Matches(node)) result.Add(node);
+            return result;
+        }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "find"); }
+    }
+
+    static ElementNode LeanNode(IUIAutomationElement el)
+    {
+        var r = el.CachedBoundingRectangle;
+        var aid = el.CachedAutomationId;
+        var cls = el.CachedClassName;
+        return new ElementNode
+        {
+            Role = RoleOf(el.CachedControlType),
+            Name = el.CachedName ?? "",
+            AutomationId = string.IsNullOrEmpty(aid) ? null : aid,
+            ClassName = string.IsNullOrEmpty(cls) ? null : cls,
+            Bounds = new Rect(r.left, r.top, r.right - r.left, r.bottom - r.top),
+        };
     }
 
     /// <summary>Returns a live element for eN, rebinding transparently if the element was re-created.</summary>

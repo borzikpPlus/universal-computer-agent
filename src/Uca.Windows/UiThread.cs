@@ -214,7 +214,7 @@ public sealed class UiThread : IDisposable
                     Post(() => { if (!ControlDisabled) SetDisabled(true); });
                     return 1;
             }
-            if (origin == InputOrigin.Physical && m is WM_KEYDOWN or WM_SYSKEYDOWN) _monitor.MarkInput();
+            if (origin == InputOrigin.Physical && m is WM_KEYDOWN or WM_SYSKEYDOWN) _monitor.MarkKey();
         }
         return CallNextHookEx(0, code, wParam, lParam);
     }

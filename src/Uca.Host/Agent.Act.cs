@@ -744,7 +744,10 @@ public sealed partial class Agent
         {
             ct.ThrowIfCancellationRequested();
             var checkedAt = Environment.TickCount64;
-            bool met = Eval(s, cond);
+            var read = t_read = [];
+            bool met;
+            try { met = Eval(s, cond); }
+            finally { t_read = null; }
             long now = Environment.TickCount64, checkMs = now - checkedAt;
             stats.NoteCheck(checkMs);
             if (met) return;
@@ -753,15 +756,17 @@ public sealed partial class Agent
                 stats.End("timeout");
                 throw new UcaException(ErrorCodes.Timeout, $"condition not met in {timeoutMs}ms: {Format.Clip(cond.GetRawText(), 160)}", retryable: true);
             }
-            // Window-level changes wake us immediately; element-level ones are polled — fast at first, when most UIs
-            // react, slower in long waits (a chat reply). Each check is work on the app's UI thread (a full search in
-            // Telegram takes ~300 ms), so checks never take more than a fifth of its time, wake-ups included.
-            long elapsed = now - start;
-            int poll = elapsed < 1000 ? 40 : elapsed < 15_000 ? 120 : 500;
+            // Window-level changes wake us immediately; element-level ones are polled (PollPlan.IntervalMs). Each check
+            // is work on the app's UI thread (a Telegram search takes ~300 ms), so the next one also waits for the
+            // app's budget, shared with every other wait, session and read of that process, and for a pause in the
+            // user's typing there; never longer than PollPlan.FloorMs. Asked again after each pause: other waiters may
+            // have spent the budget meanwhile, or the user kept typing.
+            var poll = PollPlan.IntervalMs(now - start);
             var change = State.NextChange;
             stats.NoteWake(byEvent: await Task.WhenAny(change, Task.Delay(poll, ct)) == change);
-            long rest = Math.Min(checkedAt + checkMs * 5, deadline) - Environment.TickCount64;
-            if (rest > 0) await Task.Delay((int)rest, ct);
+            long rest;
+            while ((rest = Math.Min(Uia.PollDelayMs(read, checkedAt, Monitor.LastKeyTick), deadline - Environment.TickCount64)) > 0)
+                await Task.Delay((int)rest, ct);
         }
     }
 
@@ -784,6 +789,9 @@ public sealed partial class Agent
         throw new UcaException(ErrorCodes.BadArgs, $"unknown condition {Format.Clip(c.GetRawText(), 120)}");
     }
 
+    /// <summary>Windows the running wait check read through UIA, so its next check can wait for their budget.</summary>
+    [ThreadStatic] static List<nint>? t_read;
+
     int FindIn(Session s, JsonElement scope, Selector? sel)
     {
         if (sel is null) throw new UcaException(ErrorCodes.BadArgs, "condition needs an element selector");
@@ -800,7 +808,8 @@ public sealed partial class Agent
                 hwnd = (nint)w.Handle;
             }
             else hwnd = s.LastWindow != 0 ? s.LastWindow : WindowService.Foreground();
-            return Uia.Find(hwnd, sel, limit: 1).Count;
+            t_read?.Add(hwnd);
+            return Uia.FindLean(hwnd, sel).Count;
         }
         catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound) { return 0; }
     }

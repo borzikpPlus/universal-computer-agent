@@ -19,6 +19,18 @@ public sealed class Selector
     public bool IsEmpty => Role is null && Name is null && NameContains is null && NamePrefix is null
                            && NameRegex is null && Id is null && Class is null;
 
+    /// <summary>
+    /// A substring every match's name contains, for a provider-side MatchSubstring condition when no exact name is
+    /// given: name~, else the name^ prefix, else the longest literal the name/ regex requires. Matches re-checks all.
+    /// </summary>
+    public string? NameSubstring => Name is not null ? null
+        : !string.IsNullOrEmpty(NameContains) ? NameContains
+        : !string.IsNullOrEmpty(NamePrefix) ? NamePrefix
+        : RegexLiteral.Required(NameRegex?.ToString());
+
+    /// <summary>No client-only name filter (name^, name/): the provider's first hit is a match, so FindFirst will do.</summary>
+    public bool ProviderDecidesName => NamePrefix is null && NameRegex is null;
+
     public static Selector? FromJson(JsonElement e)
     {
         if (e.ValueKind != JsonValueKind.Object) return null;
