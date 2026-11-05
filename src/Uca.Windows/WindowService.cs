@@ -1,0 +1,424 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using Uca.Core;
+using static Uca.Windows.Native;
+
+namespace Uca.Windows;
+
+/// <summary>Top-level windows: listing, stable ids (wN), activation, window ops, app launch.</summary>
+public sealed class WindowService
+{
+    readonly Lock _idLock = new();
+    readonly Dictionary<nint, (int Id, uint Pid)> _ids = [];
+    readonly Dictionary<int, nint> _handles = [];
+    int _nextId = 1;
+    readonly ConcurrentDictionary<uint, (string Name, bool Elevated)> _procs = new();
+    readonly uint _ownPid = (uint)Environment.ProcessId;
+
+    public string IdOf(nint hwnd)
+    {
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        lock (_idLock)
+        {
+            if (_ids.TryGetValue(hwnd, out var e) && e.Pid == pid) return "w" + e.Id;
+            int id = _nextId++;
+            _ids[hwnd] = (id, pid);
+            _handles[id] = hwnd;
+            ScheduleSave();
+            return "w" + id;
+        }
+    }
+
+    // Window ids survive daemon restarts (updates, crashes): sessions keep using the w-refs they already hold.
+    string? _stateFile;
+    System.Threading.Timer? _saveTimer;
+
+    sealed record IdState(int Next, List<long[]> Ids);
+
+    public void Persist(string file)
+    {
+        _stateFile = file;
+        try
+        {
+            if (!File.Exists(file)) return;
+            var st = System.Text.Json.JsonSerializer.Deserialize<IdState>(File.ReadAllText(file));
+            if (st is null) return;
+            lock (_idLock)
+            {
+                _nextId = Math.Max(_nextId, st.Next);
+                foreach (var x in st.Ids)
+                {
+                    var h = (nint)x[0];
+                    if (!IsWindow(h)) continue;
+                    GetWindowThreadProcessId(h, out uint pid);
+                    if (pid != (uint)x[1]) continue; // handle reused by another process: a different window
+                    _ids[h] = ((int)x[2], pid);
+                    _handles[(int)x[2]] = h;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException) { /* start fresh */ }
+    }
+
+    void ScheduleSave()
+    {
+        if (_stateFile is null) return;
+        _saveTimer ??= new System.Threading.Timer(_ => Save(), null, Timeout.Infinite, Timeout.Infinite);
+        _saveTimer.Change(1000, Timeout.Infinite);
+    }
+
+    void Save()
+    {
+        IdState st;
+        lock (_idLock)
+            st = new IdState(_nextId, _ids.Where(kv => IsWindow(kv.Key)).Select(kv => new long[] { kv.Key, kv.Value.Pid, kv.Value.Id }).ToList());
+        try { File.WriteAllText(_stateFile!, System.Text.Json.JsonSerializer.Serialize(st)); }
+        catch (IOException) { }
+    }
+
+    public nint HandleOf(string windowRef)
+    {
+        var r = Ref.Parse(windowRef);
+        if (r.Scope != 'w') throw new UcaException(ErrorCodes.BadArgs, $"'{windowRef}' is not a window ref");
+        nint h;
+        lock (_idLock)
+        {
+            if (!_handles.TryGetValue(r.ScopeId, out h))
+                throw new UcaException(ErrorCodes.StaleRef, $"unknown window {r.ScopeRef}; call observe");
+        }
+        if (!IsWindow(h)) throw new UcaException(ErrorCodes.StaleRef, $"window {r.ScopeRef} is closed");
+        return h;
+    }
+
+    public List<WindowInfo> List(bool all = false)
+    {
+        var handles = new List<nint>(128);
+        EnumWindows((h, _) => { handles.Add(h); return true; }, 0);
+        var fgRoot = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        var result = new List<WindowInfo>(32);
+        foreach (var h in handles)
+        {
+            if (!IsCandidate(h, all)) continue;
+            var info = Describe(h, fgRoot);
+            if (info is not null) result.Add(info);
+        }
+        return result;
+    }
+
+    bool IsCandidate(nint h, bool all)
+    {
+        if (!IsWindowVisible(h)) return false;
+        if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0) return false;
+        GetWindowThreadProcessId(h, out uint pid);
+        if (pid == _ownPid) return false;
+        if (all) return true;
+        long ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        var cls = ClassName(h);
+        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return false;
+        bool hasTitle = GetWindowTextLengthW(h) > 0;
+        if ((ex & WS_EX_TOOLWINDOW) != 0 && cls != "#32768") return false;
+        if (!hasTitle && cls != "#32768" && GetWindow(h, GW_OWNER) == 0) return false;
+        if (DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, out RECT r, 16) == 0 && (r.Right - r.Left < 8 || r.Bottom - r.Top < 8))
+            return false;
+        return true;
+    }
+
+    public WindowInfo? Describe(nint h, nint fgRoot = 0)
+    {
+        if (!IsWindow(h)) return null;
+        GetWindowThreadProcessId(h, out uint pid);
+        var (app, elevated) = ProcessInfo(pid);
+        var cls = ClassName(h);
+        if (app == "applicationframehost") app = HostedAppName(h) ?? app;
+        long style = GetWindowLongPtrW(h, GWL_STYLE), ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        var owner = GetWindow(h, GW_OWNER);
+        string kind = cls switch
+        {
+            "#32770" => "dialog",
+            "#32768" => "menu",
+            _ when owner != 0 && (style & WS_POPUP) != 0 && (style & WS_CAPTION) != 0 => "dialog",
+            _ when owner != 0 => "popup",
+            _ => "app",
+        };
+        var flags = WindowFlags.None;
+        if (fgRoot == 0) fgRoot = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        if (h == fgRoot) flags |= WindowFlags.Foreground;
+        if (IsIconic(h)) flags |= WindowFlags.Minimized;
+        if (IsZoomed(h)) flags |= WindowFlags.Maximized;
+        if (!IsWindowEnabled(h)) flags |= WindowFlags.Disabled;
+        if (IsHungAppWindow(h)) flags |= WindowFlags.Hung;
+        if (elevated) flags |= WindowFlags.Elevated;
+        if ((ex & WS_EX_TOPMOST) != 0) flags |= WindowFlags.Topmost;
+        return new WindowInfo(IdOf(h), h, (int)pid, app, WindowText(h), cls, kind, Bounds(h),
+            owner != 0 && IsWindowVisible(owner) ? IdOf(owner) : null, flags);
+    }
+
+    public static Rect Bounds(nint h)
+    {
+        if (DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, out RECT r, 16) != 0) GetWindowRect(h, out r);
+        return new Rect(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+    }
+
+    /// <summary>UWP apps live inside ApplicationFrameHost; report the real app (calculatorapp, systemsettings…).</summary>
+    string? HostedAppName(nint frame)
+    {
+        string? found = null;
+        EnumChildWindows(frame, (c, _) =>
+        {
+            if (ClassName(c) == "Windows.UI.Core.CoreWindow")
+            {
+                GetWindowThreadProcessId(c, out uint p);
+                found = ProcessInfo(p).Name;
+                return false;
+            }
+            return true;
+        }, 0);
+        return found;
+    }
+
+    public (string Name, bool Elevated) ProcessInfo(uint pid)
+    {
+        if (_procs.TryGetValue(pid, out var cached)) return cached;
+        string name = "?";
+        bool elevated = false;
+        var h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h != 0)
+        {
+            try
+            {
+                var sb = new StringBuilder(1024);
+                uint size = (uint)sb.Capacity;
+                if (QueryFullProcessImageNameW(h, 0, sb, ref size))
+                    name = Path.GetFileNameWithoutExtension(sb.ToString()).ToLowerInvariant();
+                if (OpenProcessToken(h, TOKEN_QUERY, out var tok))
+                {
+                    if (GetTokenInformation(tok, TokenElevation, out int el, 4, out _)) elevated = el != 0 && !SelfElevated;
+                    CloseHandle(tok);
+                }
+                else elevated = !SelfElevated; // token unreadable from medium IL: treat as elevated
+            }
+            finally { CloseHandle(h); }
+        }
+        var v = (name, elevated);
+        if (name != "?") _procs[pid] = v;
+        return v;
+    }
+
+    static readonly bool SelfElevated =
+        new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent())
+            .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+
+    /// <summary>
+    /// The OS verdict (no message processing for ~5 s). A short WM_NULL probe gave false alarms: the app's UI thread
+    /// is legitimately busy while it answers our own UI Automation requests.
+    /// </summary>
+    public bool IsHung(nint h) => IsHungAppWindow(h);
+
+    public static nint WindowAt(int x, int y) => GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), GA_ROOT);
+
+    /// <summary>Milliseconds since the last input of any kind (system-wide).</summary>
+    public static long IdleMs()
+    {
+        var info = new LASTINPUTINFO { cbSize = 8 };
+        return GetLastInputInfo(ref info) ? (uint)Environment.TickCount - info.dwTime : 0;
+    }
+
+    public static nint Foreground() => GetAncestor(GetForegroundWindow(), GA_ROOT);
+
+    public static Rect VirtualScreen() => new(GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+        GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+    public static bool IsForeground(nint h) => GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(h, GA_ROOT);
+
+    /// <summary>Brings a window to the foreground despite the foreground lock; verifies the result.</summary>
+    public void Activate(nint h, InputService input)
+    {
+        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        if (IsForeground(h)) return;
+        SetForegroundWindow(h);
+        if (WaitForeground(h, 60)) return;
+
+        // Holding Alt lifts the foreground lock (same mechanism Alt+Tab relies on).
+        input.KeyDownUp(0x12, down: true);
+        SetForegroundWindow(h);
+        BringWindowToTop(h);
+        input.KeyDownUp(0x12, down: false);
+        if (WaitForeground(h, 250)) return;
+
+        uint fgThread = GetWindowThreadProcessId(GetForegroundWindow(), out _), me = GetCurrentThreadId();
+        if (AttachThreadInput(me, fgThread, true))
+        {
+            try { BringWindowToTop(h); SetForegroundWindow(h); }
+            finally { AttachThreadInput(me, fgThread, false); }
+        }
+        if (!WaitForeground(h, 250))
+            throw new UcaException(ErrorCodes.FocusLost, $"could not bring {IdOf(h)} to the foreground", retryable: true);
+    }
+
+    /// <summary>
+    /// Keeps the user's window above everything while another window takes keyboard focus behind it. Only ordinary
+    /// app windows that are not topmost already; false = not pinned (the caller then has nothing to undo).
+    /// </summary>
+    public bool PinOnTop(nint h)
+    {
+        if (Describe(h) is not { Kind: "app" or "dialog" } w || w.ClassName is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
+            || w.Has(WindowFlags.Topmost) || w.Has(WindowFlags.Minimized) || w.Has(WindowFlags.Elevated)) return false;
+        return SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    public static void Unpin(nint h) => SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    public static void Raise(nint h) => BringWindowToTop(h);
+
+    static bool WaitForeground(nint h, int ms)
+    {
+        var sw = Stopwatch.StartNew();
+        do
+        {
+            if (IsForeground(h)) return true;
+            Thread.Sleep(10);
+        } while (sw.ElapsedMilliseconds < ms);
+        return IsForeground(h);
+    }
+
+    public void WindowOp(nint h, string op, int? x, int? y, int? w, int? hgt)
+    {
+        switch (op)
+        {
+            case "minimize": ShowWindow(h, SW_SHOWMINNOACTIVE); break; // never pulls focus away from the user
+            case "maximize": ShowWindow(h, SW_MAXIMIZE); break;
+            case "restore": ShowWindow(h, SW_SHOWNOACTIVATE); break;
+            case "close": PostMessageW(h, WM_CLOSE, 0, 0); break;
+            case "move" or "resize":
+            {
+                // SetWindowPos works on the outer rect; DWM frame bounds exclude the invisible resize border.
+                GetWindowRect(h, out var outer);
+                var vis = Bounds(h);
+                int dl = vis.X - outer.Left, dt = vis.Y - outer.Top;
+                int dr = outer.Right - vis.Right, db = outer.Bottom - vis.Bottom;
+                if (IsZoomed(h) || IsIconic(h)) ShowWindow(h, SW_RESTORE);
+                int nx = (x ?? vis.X) - dl, ny = (y ?? vis.Y) - dt;
+                int nw = (w ?? vis.W) + dl + dr, nh = (hgt ?? vis.H) + dt + db;
+                SetWindowPos(h, 0, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+                break;
+            }
+            default: throw new UcaException(ErrorCodes.BadArgs, $"unknown window op '{op}' (minimize|maximize|restore|close|move|resize)");
+        }
+    }
+
+    // ---- Launch ------------------------------------------------------------------------------------------------
+
+    List<(string Name, string Path)>? _apps;
+    DateTime _appsAt;
+
+    /// <summary>Start menu apps (Win32 + UWP) as Explorer sees them in shell:AppsFolder.</summary>
+    public List<(string Name, string Path)> InstalledApps(bool refresh = false)
+    {
+        if (_apps is not null && !refresh && DateTime.UtcNow - _appsAt < TimeSpan.FromMinutes(10)) return _apps;
+        var list = new List<(string, string)>();
+        var t = new Thread(() =>
+        {
+            var shellType = Type.GetTypeFromProgID("Shell.Application");
+            if (shellType is null) return;
+            dynamic shell = Activator.CreateInstance(shellType)!;
+            dynamic folder = shell.NameSpace("shell:AppsFolder");
+            foreach (dynamic item in folder.Items())
+                list.Add(((string)item.Name, (string)item.Path));
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join(TimeSpan.FromSeconds(10));
+        _apps = list;
+        _appsAt = DateTime.UtcNow;
+        return list;
+    }
+
+    /// <summary>
+    /// Launches by path, PATH command, Start-menu display name or AUMID, then waits for a new (or newly
+    /// focused) top-level window. Returns null if nothing showed up within the timeout.
+    /// </summary>
+    public WindowInfo? Launch(string app, string? args, int timeoutMs)
+    {
+        var before = new HashSet<long>(List().Select(w => w.Handle));
+        var fgBefore = GetForegroundWindow();
+        string? expectedName = null;
+
+        if (File.Exists(app) || app.Contains('\\') || app.Contains('/'))
+        {
+            Process.Start(new ProcessStartInfo(app, args ?? "") { UseShellExecute = true });
+            expectedName = Path.GetFileNameWithoutExtension(app).ToLowerInvariant();
+        }
+        else if (app.Contains('!'))
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"shell:AppsFolder\\{app}") { UseShellExecute = true });
+        }
+        else
+        {
+            var apps = InstalledApps();
+            var hit = apps.FirstOrDefault(a => a.Name.Equals(app, StringComparison.OrdinalIgnoreCase));
+            if (hit.Name is null && ResolveOnPath(app) is null)
+            {
+                var partial = apps.Where(a => a.Name.Contains(app, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (partial.Count == 1) hit = partial[0];
+                else if (partial.Count > 1 && ResolveOnPath(app) is null)
+                    throw new UcaException(ErrorCodes.AmbiguousTarget, $"'{app}' matches several apps")
+                    {
+                        Context = string.Join("; ", partial.Take(8).Select(a => a.Name)),
+                    };
+            }
+            if (hit.Name is not null && args is null)
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"shell:AppsFolder\\{hit.Path}") { UseShellExecute = true });
+                expectedName = Path.GetFileNameWithoutExtension(hit.Path).ToLowerInvariant();
+            }
+            else
+            {
+                var exe = ResolveOnPath(app) ?? app;
+                Process.Start(new ProcessStartInfo(exe, args ?? "") { UseShellExecute = true });
+                expectedName = Path.GetFileNameWithoutExtension(exe).ToLowerInvariant();
+            }
+        }
+
+        var sw = Stopwatch.StartNew();
+        WindowInfo? fallback = null;
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            Thread.Sleep(50);
+            var now = List();
+            var fresh = now.Where(w => !before.Contains(w.Handle)).ToList();
+            var best = fresh.FirstOrDefault(w => expectedName is not null && w.App == expectedName) ?? fresh.FirstOrDefault(w => w.Kind == "app");
+            if (best is not null) return WaitTitled(best);
+            var fg = GetForegroundWindow();
+            if (fg != fgBefore && fg != 0)
+                fallback = now.FirstOrDefault(w => w.Handle == GetAncestor(fg, GA_ROOT));
+            if (fallback is not null && sw.ElapsedMilliseconds > 1500) return fallback; // single-instance app re-focused
+        }
+        return fallback;
+    }
+
+    WindowInfo WaitTitled(WindowInfo w)
+    {
+        // Fresh windows often get their title a few ms after showing.
+        for (int i = 0; i < 20 && string.IsNullOrEmpty(w.Title); i++)
+        {
+            Thread.Sleep(25);
+            w = Describe((nint)w.Handle) ?? w;
+        }
+        return w;
+    }
+
+    static string? ResolveOnPath(string cmd)
+    {
+        var exts = (Environment.GetEnvironmentVariable("PATHEXT") ?? ".EXE;.CMD;.BAT").Split(';');
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            foreach (var ext in exts)
+            {
+                var p = Path.Combine(dir.Trim(), cmd + ext.ToLowerInvariant());
+                if (File.Exists(p)) return p;
+            }
+        }
+        return null;
+    }
+}

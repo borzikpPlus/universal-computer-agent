@@ -1,0 +1,287 @@
+using System.Text.Json;
+using Uca.Core;
+
+namespace Uca.Core.Tests;
+
+public class RefTests
+{
+    [Theory]
+    [InlineData("w9", 'w', 9, '\0', 0)]
+    [InlineData("w9.e3", 'w', 9, 'e', 3)]
+    [InlineData("c7.o12", 'c', 7, 'o', 12)]
+    [InlineData(" t3.e1 ", 't', 3, 'e', 1)]
+    public void Parses(string s, char scope, int sid, char item, int iid)
+    {
+        Assert.True(Ref.TryParse(s, out var r));
+        Assert.Equal(new Ref(scope, sid, item, iid), r);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("x9")]
+    [InlineData("w")]
+    [InlineData("w9.")]
+    [InlineData("w9.z3")]
+    public void RejectsGarbage(string s) => Assert.False(Ref.TryParse(s, out _));
+
+    [Fact]
+    public void RoundTrips() => Assert.Equal("w9.e3", Ref.Parse("w9.e3").ToString());
+}
+
+public class KeyTests
+{
+    [Fact]
+    public void ParsesChordsAndRepeats()
+    {
+        var k = KeySyntax.Parse("Ctrl+Shift+P Down*3 enter");
+        Assert.Equal(3, k.Count);
+        Assert.Equal(["ctrl", "shift"], k[0].Modifiers);
+        Assert.Equal("p", k[0].Key);
+        Assert.Equal(("down", 3), (k[1].Key, k[1].Repeat));
+        Assert.Equal("enter", k[2].Key);
+    }
+
+    [Theory]
+    [InlineData("Ctrl++", "plus")]
+    [InlineData("Esc", "escape")]
+    [InlineData("Win", "win")]
+    [InlineData("Control+Del", "delete")]
+    public void Aliases(string s, string key) => Assert.Equal(key, KeySyntax.Parse(s)[^1].Key);
+
+    [Fact]
+    public void UnknownModifierIsBadArgs()
+    {
+        var ex = Assert.Throws<UcaException>(() => KeySyntax.Parse("Hyper+X"));
+        Assert.Equal(ErrorCodes.BadArgs, ex.Code);
+    }
+}
+
+public class SelectorTests
+{
+    static ElementNode N(string role, string name, string? id = null) => new() { Role = role, Name = name, AutomationId = id };
+
+    static Selector S(string json) => Selector.FromJson(JsonDocument.Parse(json).RootElement)!;
+
+    [Fact]
+    public void MatchesCaseInsensitiveAndAliases()
+    {
+        Assert.True(S("""{"role":"Button","name":"save"}""").Matches(N("button", "Save")));
+        Assert.True(S("""{"role":"textbox"}""").Matches(N("edit", "")));
+        Assert.True(S("""{"name~":"ave"}""").Matches(N("button", "Save As")));
+        Assert.True(S("""{"name^":"sav"}""").Matches(N("button", "Save As")));
+        Assert.True(S("""{"name/":"^S.+s$"}""").Matches(N("button", "Save As")));
+        Assert.False(S("""{"role":"button","name":"Save"}""").Matches(N("button", "Save As")));
+        Assert.True(S("""{"id":"1001"}""").Matches(N("edit", "", "1001")));
+    }
+
+    [Fact]
+    public void PickOneReportsAmbiguityWithCandidates()
+    {
+        var sel = S("""{"role":"button"}""");
+        var hits = new List<ElementNode> { N("button", "A"), N("button", "B") };
+        var ex = Assert.Throws<UcaException>(() => sel.PickOne(hits, "w1"));
+        Assert.Equal(ErrorCodes.AmbiguousTarget, ex.Code);
+        Assert.Contains("\"A\"", ex.Context);
+        Assert.Equal("B", S("""{"role":"button","nth":1}""").PickOne(hits, "w1").Name);
+    }
+
+    [Fact]
+    public void NestedTwinsAreOneControl()
+    {
+        // Telegram's InputField wraps its editor and repeats role and name: the inner one is the real field.
+        ElementNode E(int id, Rect r) => new() { Id = id, Role = "edit", Name = "Write a message...", Bounds = r };
+        var outer = E(1, new Rect(676, 945, 699, 33));
+        var inner = E(2, new Rect(677, 946, 697, 31));
+        Assert.Equal(2, S("""{"role":"edit"}""").PickOne([outer, inner], "w1").Id);
+        Assert.Equal(2, S("""{"role":"edit"}""").PickOne([inner, outer], "w1").Id);
+        var elsewhere = E(3, new Rect(10, 10, 100, 20));
+        Assert.Equal(ErrorCodes.AmbiguousTarget,
+            Assert.Throws<UcaException>(() => S("""{"role":"edit"}""").PickOne([outer, elsewhere], "w1")).Code);
+    }
+
+    [Fact]
+    public void EmptySelectorIsNull() => Assert.Null(Selector.FromJson(JsonDocument.Parse("{}").RootElement));
+}
+
+public class RiskTests
+{
+    static Risk R(string action, string? app = null, string? name = null, string? keys = null, string? text = null, string? role = "button", bool pwd = false) =>
+        RiskClassifier.Classify(new ActionContext { Action = action, App = app, Name = name, Keys = keys, Text = text, Role = role, TargetIsPassword = pwd }).Risk;
+
+    [Theory]
+    [InlineData("Send")]
+    [InlineData("Отправить")]
+    [InlineData("Удалить")]
+    [InlineData("Delete account")]
+    [InlineData("Оплатить заказ")]
+    [InlineData("Install")]
+    [InlineData("Опубликовать")]
+    [InlineData("Format the drive")]
+    public void DangerousButtonsNeedConfirmation(string name) => Assert.Equal(Risk.R3, R("click", "chrome", name));
+
+    [Theory]
+    [InlineData("Sender")]
+    [InlineData("Отправленные")]
+    [InlineData("Deleted items")]
+    [InlineData("Format Document")]
+    [InlineData("Installed apps")]
+    [InlineData("Display")]
+    [InlineData("Save")]
+    public void LookalikesStayAutomatic(string name) => Assert.NotEqual(Risk.R3, R("click", "outlook", name));
+
+    [Fact]
+    public void EnterInMessengerSends()
+    {
+        Assert.Equal(Risk.R3, R("key", "telegram", keys: "Enter"));
+        Assert.NotEqual(Risk.R3, R("key", "telegram", keys: "Shift+Enter"));
+        Assert.Equal(Risk.R3, R("type", "discord", text: "hi\n"));
+        Assert.NotEqual(Risk.R3, R("type", "discord", text: "hi"));
+        Assert.NotEqual(Risk.R3, R("key", "code", keys: "Enter"));
+    }
+
+    [Theory]
+    [InlineData("sample_lib.dll — Блокнот", "sample_lib.dll")]
+    [InlineData("*main.py - Notepad++", "main.py")]
+    [InlineData("report.docx - Word", "report.docx")]
+    [InlineData("README.md - UCA - Visual Studio Code", "README.md")]
+    [InlineData("Безымянный — Блокнот", null)]
+    [InlineData("Блокнот", null)]
+    [InlineData("новый 1 - Notepad++", null)]
+    [InlineData("Document1 - Word", null)]
+    [InlineData("127.0.0.1:4610/drip4-c.html - Google Chrome", null)]
+    [InlineData("Jane D (DM) - Acme Team - Slack", null)]
+    public void FileNameInTitle(string title, string? file) => Assert.Equal(file, RiskClassifier.ExistingFile(title));
+
+    [Fact]
+    public void OverwritingExistingFilesNeedsConfirmation()
+    {
+        static Risk K(string keys, string title) => RiskClassifier.Classify(new ActionContext { Action = "key", App = "notepad", Keys = keys, WindowTitle = title }).Risk;
+        static Risk C(string name, string title) => RiskClassifier.Classify(new ActionContext { Action = "click", App = "notepad", Role = "button", Name = name, WindowTitle = title }).Risk;
+        Assert.Equal(Risk.R3, K("Ctrl+S", "sample_lib.dll — Блокнот"));
+        Assert.Equal(Risk.R2, K("Ctrl+S", "Безымянный — Блокнот"));
+        Assert.NotEqual(Risk.R3, K("Ctrl+Shift+S", "a.txt — Блокнот")); // Save As only opens a dialog
+        Assert.Equal(Risk.R3, C("Сохранить", "a.txt — Блокнот"));
+        Assert.NotEqual(Risk.R3, C("Сохранить", "Сохранение"));
+        Assert.Equal(Risk.R3, C("Да", "Подтвердить сохранение в виде"));
+        Assert.Equal(Risk.R3, C("Yes", "Confirm Save As"));
+        Assert.Equal(Risk.R3, C("Заменить файл в папке назначения", "Замена или пропуск файлов"));
+        Assert.NotEqual(Risk.R3, C("Да", "Параметры"));
+    }
+
+    static Verdict V(string action, string app, string? name = null, string? keys = null, string? text = null, bool byPoint = false, string? title = null) =>
+        RiskClassifier.Classify(new ActionContext { Action = action, App = app, Name = name, Keys = keys, Text = text, Role = "button", ByPoint = byPoint, WindowTitle = title });
+
+    [Fact]
+    public void KindsAreReported()
+    {
+        Assert.Equal(Kinds.Send, V("key", "telegram", keys: "Enter").Kind);
+        Assert.Equal(Kinds.Send, V("type", "telegram", text: "hi\n").Kind);
+        Assert.Equal(Kinds.Send, V("click", "telegram", name: "Send").Kind);
+        Assert.Equal(Kinds.Delete, V("click", "telegram", name: "Удалить").Kind);
+        Assert.Equal(Kinds.Pay, V("click", "firefox", name: "Оплатить заказ").Kind);
+        Assert.Equal(Kinds.Install, V("click", "explorer", name: "Install").Kind);
+        Assert.Equal(Kinds.Edit, V("click", "telegram", name: "Изменить").Kind);
+        Assert.Equal(Risk.R1, V("click", "code", name: "Изменить").Risk); // editing is only special in messengers
+        Assert.Equal(Kinds.Overwrite, V("key", "notepad", keys: "Ctrl+S", title: "a.txt — Блокнот").Kind);
+    }
+
+    [Fact]
+    public void UnnamedPointClickInMessengerNeedsConfirmation()
+    {
+        Assert.Equal(Kinds.Unknown, V("click", "telegram", byPoint: true).Kind);
+        Assert.Equal(Kinds.Send, V("click", "telegram", name: "Send", byPoint: true).Kind); // named via ElementFromPoint
+        Assert.Equal(Risk.R1, V("click", "code", byPoint: true).Risk);
+    }
+
+    [Fact]
+    public void PolicyAllowsOnlyWhatItNames()
+    {
+        var p = PolicyRules.Parse("""{ "allow": [ { "app": "telegram", "kind": "send" }, { "host": "web.telegram.org", "kind": "send", "title~": "Коллега" } ] }""");
+        var tgSend = new ActionContext { Action = "key", App = "telegram", Keys = "Enter" };
+        Assert.NotNull(p.Match(tgSend, Kinds.Send));
+        Assert.Null(p.Match(tgSend, Kinds.Delete));
+        Assert.Null(p.Match(tgSend, Kinds.Edit));
+        Assert.Null(p.Match(tgSend, Kinds.Unknown));
+        Assert.Null(p.Match(tgSend with { App = "discord" }, Kinds.Send));
+        var web = new ActionContext { Action = "key", App = "firefox", Host = "web.telegram.org", WindowTitle = "Коллега – Telegram" };
+        Assert.NotNull(p.Match(web, Kinds.Send));
+        Assert.Null(p.Match(web with { WindowTitle = "Соседка – Telegram" }, Kinds.Send));
+    }
+
+    [Theory]
+    [InlineData("""{ "allow": [ { "app": "*", "kind": "send" } ] }""")]
+    [InlineData("""{ "allow": [ { "kind": "send" } ] }""")]
+    [InlineData("""{ "allow": [ { "app": "telegram", "kind": "unknown" } ] }""")]
+    [InlineData("""{ "allow": [ { "app": "telegram", "kind": "send", "chat": "x" } ] }""")]
+    [InlineData("""not json""")]
+    public void BadPoliciesAreRejected(string json) =>
+        Assert.Equal(ErrorCodes.BadArgs, Assert.Throws<UcaException>(() => PolicyRules.Parse(json)).Code);
+
+    [Fact]
+    public void DeletingFilesAndPasswordsAndSettings()
+    {
+        Assert.Equal(Risk.R3, R("key", "explorer", keys: "Delete"));
+        Assert.Equal(Risk.R3, R("key", "code", keys: "Shift+Delete"));
+        Assert.Equal(Risk.R3, R("type", "firefox", text: "secret", pwd: true));
+        Assert.Equal(Risk.R3, R("toggle", "systemsettings", name: "Bluetooth", role: "check"));
+        Assert.Equal(Risk.R1, R("scroll", "systemsettings"));
+    }
+}
+
+public class FormatTests
+{
+    static ElementNode Tree()
+    {
+        var root = new ElementNode { Id = 1, Role = "window", Name = "W", Bounds = new Rect(0, 0, 500, 500) };
+        void Add(ElementNode parent, ElementNode child) { child.Parent = parent; parent.Children.Add(child); }
+        var pane = new ElementNode { Id = 2, Role = "pane", Bounds = new Rect(0, 0, 500, 500) };
+        Add(root, pane);
+        Add(pane, new ElementNode { Id = 3, Role = "button", Name = "OK", Bounds = new Rect(10, 10, 50, 20) });
+        Add(pane, new ElementNode { Id = 4, Role = "button", Name = "Hidden", Bounds = new Rect(10, 900, 50, 20) });
+        var list = new ElementNode { Id = 5, Role = "list", Name = "Chats", Bounds = new Rect(0, 50, 500, 5000) };
+        Add(pane, list);
+        var item = new ElementNode { Id = 6, Role = "item", Name = "Alice, hi, 10:24", Bounds = new Rect(0, 50, 500, 40) };
+        Add(list, item);
+        Add(item, new ElementNode { Id = 7, Role = "row", Name = "Name", Value = "Alice", Bounds = new Rect(0, 50, 500, 40) });
+        Add(item, new ElementNode { Id = 8, Role = "button", Name = "Pin", Bounds = new Rect(450, 50, 40, 40) });
+        Add(pane, new ElementNode { Id = 9, Role = "group", Bounds = new Rect(0, 0, 10, 10), Flags = ElementFlags.CanInvoke });
+        Add(pane, new ElementNode { Id = 10, Role = "text", Name = "Do you‎ want⁨ to save?⁩", Bounds = new Rect(0, 100, 100, 20) });
+        return root;
+    }
+
+    [Fact]
+    public void InteractiveViewDropsNoiseAndOutOfViewport()
+    {
+        var (text, _, _) = Format.Tree(Tree(), new TreeOptions(Viewport: new Rect(0, 0, 500, 500)));
+        Assert.Contains("e3 button \"OK\"", text);
+        Assert.DoesNotContain("Hidden", text);          // geometry says out of view
+        Assert.DoesNotContain("e7 row", text);          // cell duplicates its item
+        Assert.Contains(" e8 button \"Pin\"", text);    // real control inside an item stays
+        Assert.DoesNotContain("e9", text);              // anonymous container with a pattern is noise
+        Assert.Contains("e10 text \"Do you want to save?\"", text); // invisible bidi chars stripped
+        Assert.StartsWith("e3", text);
+    }
+
+    [Fact]
+    public void DiffReportsAppearedGoneAndChanged()
+    {
+        var before = Format.LinesById("e1 edit \"Search\"\n e2 button \"Cancel\"\ne3 item \"Chat A\"\n… +4 more (offset=3)");
+        var after = Format.LinesById("e1 edit \"Search\" =\"abc\"\ne3 item \"Chat A\"\ne9 dialog \"Подтверждение\"\n e10 button \"Да\"");
+        var d = Format.Diff(before, after);
+        Assert.Contains("~ e1 edit \"Search\" =\"abc\"", d);
+        Assert.Contains("- e2 button \"Cancel\"", d);
+        Assert.Contains("+ e9 dialog \"Подтверждение\"", d);
+        Assert.Contains("+ e10 button \"Да\"", d);
+        Assert.DoesNotContain("e3", d);
+        Assert.Equal("", Format.Diff(before, before));
+        Assert.Contains("+2 more changes", Format.Diff(before, after, max: 2));
+    }
+
+    [Fact]
+    public void PaginationReportsRemainder()
+    {
+        var (text, emitted, total) = Format.Tree(Tree(), new TreeOptions(MaxItems: 2, Viewport: new Rect(0, 0, 500, 500)));
+        Assert.Equal(2, emitted);
+        Assert.Contains($"+{total - 2} more (offset=2)", text);
+    }
+}

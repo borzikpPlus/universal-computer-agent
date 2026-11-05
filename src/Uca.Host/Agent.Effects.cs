@@ -1,0 +1,92 @@
+using System.Text;
+using Uca.Core;
+using Uca.Windows;
+
+namespace Uca.Host;
+
+/// <summary>
+/// Every action reports its own effect: windows/dialogs it opened (with their elements) and what changed in the
+/// window or page it touched, as a diff against what this session last saw. The model's think time between calls
+/// dominates end-to-end speed, so saving the follow-up observe call matters far more than any millisecond here.
+/// </summary>
+public sealed partial class Agent
+{
+    const int EffectLines = 30, NewWindowLines = 40;
+
+    static TreeOptions CacheOptions(WindowInfo w) => new(MaxItems: 2000, Viewport: w.Bounds);
+
+    void RememberWindow(Session s, nint hwnd, ElementNode root, WindowInfo info)
+    {
+        s.WinLines[hwnd] = Format.LinesById(Format.Tree(root, CacheOptions(info)).Text);
+        s.RefWindows.Add(hwnd);
+    }
+
+    async Task<string> Effects(Session s, CancellationToken ct)
+    {
+        try
+        {
+            if (s.LastActTab != 0) return await TabEffects(s, s.LastActTab, ct);
+            return await Task.Run(() => WindowEffects(s, s.LastActWindow), ct);
+        }
+        catch (UcaException) { return ""; } // best effort: the action itself already succeeded
+        catch (OperationCanceledException) { return ""; }
+    }
+
+    string WindowEffects(Session s, nint hwnd)
+    {
+        Thread.Sleep(150); // let the UI react to the action
+        var sb = new StringBuilder();
+        if (s.Seen is { } seen)
+        {
+            foreach (var w in Windows.List().Where(w => !seen.ContainsKey(w.Handle) && w.Kind is "dialog" or "app" && !w.Has(WindowFlags.Elevated)).Take(2))
+            {
+                var root = Uia.SnapshotSettled((nint)w.Handle, w.ClassName, w.Bounds);
+                RememberWindow(s, (nint)w.Handle, root, w);
+                sb.Append(Format.Window(w)).Append(" (new)\n")
+                  .Append(Format.Tree(root, new TreeOptions(MaxItems: NewWindowLines, Viewport: w.Bounds)).Text);
+                if ((nint)w.Handle == hwnd) hwnd = 0;
+            }
+        }
+        if (hwnd != 0 && s.WinLines.TryGetValue(hwnd, out var before) && Windows.Describe(hwnd) is { } info && !info.Has(WindowFlags.Minimized))
+        {
+            var root = Uia.SnapshotAuto(hwnd, info.Bounds);
+            var after = Format.LinesById(Format.Tree(root, CacheOptions(info)).Text);
+            s.WinLines[hwnd] = after;
+            var d = Format.Diff(before, after, EffectLines);
+            if (d.Length > 0) sb.Append(info.Id).Append(" changed:\n").Append(d);
+        }
+        return sb.ToString();
+    }
+
+    async Task<string> TabEffects(Session s, int tab, CancellationToken ct)
+    {
+        await Task.Delay(250, ct); // SPA re-render
+        TabInfo info;
+        try { info = Browser.Tab(tab); }
+        catch (UcaException) { return ""; } // tab closed by the action
+        if (s.ExpectNav)
+        {
+            // A clicked link usually navigates a moment later: wait for the new URL, then for the page to load.
+            s.ExpectNav = false;
+            var from = s.TabLines.TryGetValue(tab, out var seen) ? seen.Url : info.Url;
+            var until = Environment.TickCount64 + 3000;
+            while (info.Url == from && Environment.TickCount64 < until) { await Task.Delay(100, ct); info = Browser.Tab(tab); }
+            until = Environment.TickCount64 + 8000;
+            while (info.Url != from && info.Status != "complete" && Environment.TickCount64 < until) { await Task.Delay(100, ct); info = Browser.Tab(tab); }
+        }
+        var res = await Browser.Page(tab, "snapshot", new { max = 400, offset = 0, full = false }, ct);
+        var after = Format.LinesById(A.Str(res, "text") ?? "");
+        var url = A.Str(res, "url") ?? info.Url;
+        bool had = s.TabLines.TryGetValue(tab, out var prev);
+        s.TabLines[tab] = (url, after);
+        if (had && prev.Url == url)
+        {
+            var d = Format.Diff(prev.Lines, after, EffectLines);
+            return d.Length == 0 ? "" : $"t{tab} changed:\n⟦untrusted:web⟧\n{d}⟦/untrusted⟧\n";
+        }
+        // New page (navigation, fresh tab): its first elements instead of a meaningless diff.
+        var head = string.Join('\n', after.Values.Take(NewWindowLines));
+        return $"t{tab} now: \"{Format.Clip(A.Str(res, "title"), 70)}\" {Format.Clip(url, 90)}\n⟦untrusted:web⟧\n{head}\n" +
+               (after.Count > NewWindowLines ? $"… +{after.Count - NewWindowLines} more (observe t{tab})\n" : "") + "⟦/untrusted⟧\n";
+    }
+}

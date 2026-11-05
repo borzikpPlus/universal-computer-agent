@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "UCA Browser Bridge",
+  "short_name": "UCA",
+  "version": "0.1.0",
+  "description": "Lets the local Universal Computer Agent (UCA) read and operate your open tabs. Talks only to the local uca.exe via native messaging.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "nativeMessaging",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "uca@local",
+      "strict_min_version": "128.0"
+    }
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1JICgAu0EMLNLH16SkFkboivj2+osYoF5y/cVzH5x1wz4tw/qU+3IAOKUsnLnaAiv0etlVbLh3vPZvyfR+k0fLrkH6QVsQJPbpnn0QEzioCt5ENPXZzGrwEYBspSf/r6v8VGlVX3I3Zlx2n56lZPk//57vYcG6r1Bpx7m3Sf9TFJ8MSJyYKZwEvVAgJnoOLsN85n4Y5n8P+chgeFdjUrORMq316E/xjR6s8Y1dz0wfDx4zqkrIjAnQIq7j4AxIaS8kPrSrUoN4RWWEccjY69rc8GD5IlgExlqoaTGiIgqZ1lJG8aefCAwNE1MwrTZWXgVhEVDHoT+5d1qfEzh8HwcQIDAQAB"
+}

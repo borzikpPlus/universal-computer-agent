@@ -1,0 +1,611 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Interop.UIAutomationClient;
+using Uca.Core;
+
+namespace Uca.Windows;
+
+/// <summary>
+/// UI Automation client: cached subtree snapshots (one cross-process round trip), provider-side search,
+/// stable element ids (eN) keyed by RuntimeId, pattern-based actions.
+/// </summary>
+public sealed class UiaService
+{
+    // Property ids (UIAutomationClient.h)
+    const int P_RuntimeId = 30000, P_Bounds = 30001, P_ControlType = 30003, P_Name = 30005, P_HasFocus = 30008,
+        P_Focusable = 30009, P_Enabled = 30010, P_AutomationId = 30011, P_ClassName = 30012, P_IsPassword = 30019,
+        P_Offscreen = 30022, P_CanExpand = 30028, P_CanInvoke = 30031, P_CanScroll = 30034, P_CanSelectItem = 30036,
+        P_CanToggle = 30041, P_CanValue = 30043, P_Value = 30045, P_ValueReadOnly = 30046, P_ExpandState = 30070,
+        P_IsSelected = 30079, P_ToggleState = 30086;
+
+    // Pattern ids
+    const int Pat_Invoke = 10000, Pat_Value = 10002, Pat_Scroll = 10004, Pat_ExpandCollapse = 10005,
+        Pat_SelectionItem = 10010, Pat_Text = 10014, Pat_Toggle = 10015, Pat_ScrollItem = 10017;
+
+    static readonly int[] Props =
+    [
+        P_RuntimeId, P_Bounds, P_ControlType, P_Name, P_HasFocus, P_Focusable, P_Enabled, P_AutomationId, P_ClassName,
+        P_IsPassword, P_Offscreen, P_CanExpand, P_CanInvoke, P_CanScroll, P_CanSelectItem, P_CanToggle, P_CanValue,
+        P_Value, P_ValueReadOnly, P_ExpandState, P_IsSelected, P_ToggleState,
+    ];
+
+    readonly IUIAutomation _uia;
+    readonly IUIAutomationCacheRequest _subtreeReq, _elementReq, _childrenReq;
+    readonly object _notSupported;
+    readonly Lock _lock = new();
+    readonly Dictionary<long, WindowElements> _windows = [];
+
+    public sealed class Entry(IUIAutomationElement el, ElementNode node, string runtimeKey)
+    {
+        public IUIAutomationElement El { get; set; } = el;
+        public ElementNode Node { get; set; } = node;
+        public string RuntimeKey { get; set; } = runtimeKey;
+        public bool Rebound { get; set; }
+    }
+
+    sealed class WindowElements
+    {
+        public readonly Dictionary<string, int> IdsByRuntime = [];
+        public readonly Dictionary<int, Entry> Entries = [];
+        public int NextId = 1;
+
+        /// <summary>
+        /// Before a new snapshot. Refs the agent got earlier stay usable (an action's follow-up read must not void
+        /// them; Resolve refreshes or rebinds each one); only a huge registry is dropped, to bound memory.
+        /// </summary>
+        public void Trim()
+        {
+            if (Entries.Count > 20_000) Entries.Clear();
+        }
+    }
+
+    public UiaService()
+    {
+        _uia = new CUIAutomation8();
+        if (_uia is IUIAutomation2 u2)
+        {
+            u2.ConnectionTimeout = 2000;
+            u2.TransactionTimeout = 3000;
+        }
+        _notSupported = _uia.ReservedNotSupportedValue;
+        _subtreeReq = MakeRequest(TreeScope.TreeScope_Subtree);
+        _elementReq = MakeRequest(TreeScope.TreeScope_Element);
+        _childrenReq = MakeRequest(TreeScope.TreeScope_Element | TreeScope.TreeScope_Children);
+    }
+
+    IUIAutomationCacheRequest MakeRequest(TreeScope scope)
+    {
+        var r = _uia.CreateCacheRequest();
+        foreach (var p in Props) r.AddProperty(p);
+        r.TreeScope = scope;
+        r.TreeFilter = _uia.ControlViewCondition;
+        r.AutomationElementMode = AutomationElementMode.AutomationElementMode_Full;
+        return r;
+    }
+
+    // ---- Snapshots ---------------------------------------------------------------------------------------------
+
+    /// <summary>Whole control-view subtree of a window (or of an element) in one cached round trip.</summary>
+    public ElementNode Snapshot(nint hwnd, int? rootElementId = null, int maxNodes = 6000)
+    {
+        var reg = Registry(hwnd);
+        IUIAutomationElement root;
+        try
+        {
+            root = rootElementId is int rid
+                ? Resolve(hwnd, rid).El.BuildUpdatedCache(_subtreeReq)
+                : _uia.ElementFromHandleBuildCache(hwnd, _subtreeReq);
+        }
+        catch (COMException ex) { throw Map(ex, $"snapshot of window"); }
+
+        lock (_lock)
+        {
+            reg.Trim();
+            int budget = maxNodes;
+            return Convert(root, null, reg, ref budget, withChildren: true);
+        }
+    }
+
+    readonly Dictionary<nint, bool> _visibleWalk = [];
+
+    /// <summary>
+    /// Picks the faster strategy per window, measured on first sight: one cached round trip for the whole tree is
+    /// best for most apps; huge trees that are mostly invisible (Telegram's 35 000 px chat list) are faster walked
+    /// level by level, descending only into what intersects the window.
+    /// </summary>
+    public ElementNode SnapshotAuto(nint hwnd, Rect viewport)
+    {
+        bool known, visibleWalk;
+        lock (_lock) known = _visibleWalk.TryGetValue(hwnd, out visibleWalk);
+        if (!known && Native.ClassName(hwnd).StartsWith("Qt", StringComparison.Ordinal))
+        {
+            // Qt answers UI Automation on its UI thread: a full read of a huge tree visibly freezes the app
+            // (Telegram). Walk only what is on screen, and never probe with a full read.
+            lock (_lock) _visibleWalk[hwnd] = true;
+            return SnapshotBounded(hwnd, 3000, viewport);
+        }
+        if (known) return visibleWalk ? SnapshotBounded(hwnd, 6000, viewport) : Snapshot(hwnd);
+
+        var sw = Stopwatch.StartNew();
+        var full = Snapshot(hwnd);
+        long fullMs = sw.ElapsedMilliseconds;
+        if (fullMs < 200 || Count(full) < 1500)
+        {
+            lock (_lock) _visibleWalk[hwnd] = false;
+            return full;
+        }
+        sw.Restart();
+        var vis = SnapshotBounded(hwnd, 6000, viewport);
+        bool faster = sw.ElapsedMilliseconds < fullMs * 0.7;
+        lock (_lock) _visibleWalk[hwnd] = faster;
+        return faster ? vis : Snapshot(hwnd); // re-read so the element registry matches the tree we return
+    }
+
+    /// <summary>
+    /// Snapshot that copes with Chromium/Electron lazily building their accessibility tree on first UIA contact:
+    /// a suspiciously small tree is re-read a few times.
+    /// </summary>
+    public ElementNode SnapshotSettled(nint hwnd, string windowClass, Rect? viewport = null)
+    {
+        var root = viewport is { } v ? SnapshotAuto(hwnd, v) : Snapshot(hwnd);
+        if (!windowClass.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal)) return root;
+        for (int i = 0; i < 4 && Count(root) < 60; i++)
+        {
+            Thread.Sleep(250);
+            root = Snapshot(hwnd);
+        }
+        return root;
+    }
+
+    /// <summary>Alternative for huge trees: breadth-first, one round trip per container, stops at a node budget.</summary>
+    public ElementNode SnapshotBounded(nint hwnd, int maxNodes, Rect? viewport = null)
+    {
+        var reg = Registry(hwnd);
+        IUIAutomationElement root;
+        try { root = _uia.ElementFromHandleBuildCache(hwnd, _childrenReq); }
+        catch (COMException ex) { throw Map(ex, "snapshot of window"); }
+        lock (_lock)
+        {
+            reg.Trim();
+            int budget = maxNodes;
+            var rootNode = Convert(root, null, reg, ref budget, withChildren: false);
+            var queue = new Queue<(IUIAutomationElement El, ElementNode Node)>();
+            queue.Enqueue((root, rootNode));
+            bool first = true;
+            while (queue.Count > 0 && budget > 0)
+            {
+                var (el, node) = queue.Dequeue();
+                IUIAutomationElementArray? kids;
+                try { kids = first ? el.GetCachedChildren() : el.BuildUpdatedCache(_childrenReq).GetCachedChildren(); }
+                catch (COMException) { kids = null; }
+                first = false;
+                if (kids is null) continue;
+                for (int i = 0; i < kids.Length && budget > 0; i++)
+                {
+                    var k = kids.GetElement(i);
+                    var kn = Convert(k, node, reg, ref budget, withChildren: false);
+                    node.Children.Add(kn);
+                    // Descend only into what can be on screen. Geometry, not IsOffscreen: Qt never sets it and
+                    // Firefox sets it on everything while covered. Zero-size wrappers may still hold visible children.
+                    bool visible = viewport is not { } v || kn.Bounds.IsEmpty || !kn.Bounds.Intersect(v).IsEmpty;
+                    if (visible && kn.Role is not ("text" or "image" or "separator" or "thumb" or "scrollbar"))
+                        queue.Enqueue((k, kn));
+                }
+            }
+            return rootNode;
+        }
+    }
+
+    ElementNode Convert(IUIAutomationElement el, ElementNode? parent, WindowElements reg, ref int budget, bool withChildren)
+    {
+        budget--;
+        var node = new ElementNode { Parent = parent };
+        Fill(el, node);
+        var key = RuntimeKey(el);
+        if (!reg.IdsByRuntime.TryGetValue(key, out var id))
+        {
+            id = reg.NextId++;
+            reg.IdsByRuntime[key] = id;
+        }
+        node.Id = id;
+        reg.Entries[id] = new Entry(el, node, key);
+
+        if (withChildren && budget > 0)
+        {
+            IUIAutomationElementArray? kids = null;
+            try { kids = el.GetCachedChildren(); } catch (COMException) { }
+            if (kids is not null)
+            {
+                for (int i = 0; i < kids.Length && budget > 0; i++)
+                    node.Children.Add(Convert(kids.GetElement(i), node, reg, ref budget, true));
+            }
+        }
+        return node;
+    }
+
+    void Fill(IUIAutomationElement el, ElementNode n)
+    {
+        n.Role = RoleOf(el.CachedControlType);
+        n.Name = el.CachedName ?? "";
+        var aid = el.CachedAutomationId;
+        n.AutomationId = string.IsNullOrEmpty(aid) ? null : aid;
+        var cls = el.CachedClassName;
+        n.ClassName = string.IsNullOrEmpty(cls) ? null : cls;
+        var r = el.CachedBoundingRectangle;
+        n.Bounds = new Rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+
+        var f = ElementFlags.None;
+        if (el.CachedIsEnabled == 0) f |= ElementFlags.Disabled;
+        if (el.CachedHasKeyboardFocus != 0) f |= ElementFlags.Focused;
+        if (el.CachedIsOffscreen != 0) f |= ElementFlags.Offscreen;
+        if (el.CachedIsPassword != 0) f |= ElementFlags.Password;
+        if (el.CachedIsKeyboardFocusable != 0) f |= ElementFlags.Focusable;
+        if (Bool(el, P_CanInvoke)) f |= ElementFlags.CanInvoke;
+        if (Bool(el, P_CanScroll)) f |= ElementFlags.CanScroll;
+        if (Bool(el, P_CanSelectItem))
+        {
+            f |= ElementFlags.CanSelect;
+            if (Bool(el, P_IsSelected)) f |= ElementFlags.Selected;
+        }
+        if (Bool(el, P_CanToggle))
+        {
+            f |= ElementFlags.CanToggle;
+            f |= Int(el, P_ToggleState) switch { 1 => ElementFlags.On, 2 => ElementFlags.Mixed, _ => ElementFlags.Off };
+        }
+        if (Bool(el, P_CanExpand))
+        {
+            var st = Int(el, P_ExpandState);
+            if (st != 3) // 3 = LeafNode: nothing to expand
+            {
+                f |= ElementFlags.CanExpand;
+                f |= st is 1 or 2 ? ElementFlags.Expanded : ElementFlags.Collapsed;
+            }
+        }
+        if (Bool(el, P_CanValue))
+        {
+            f |= ElementFlags.CanValue;
+            if (Bool(el, P_ValueReadOnly)) f |= ElementFlags.ReadOnly;
+            if ((f & ElementFlags.Password) == 0 && el.GetCachedPropertyValue(P_Value) is string v && v.Length > 0) n.Value = v;
+        }
+        n.Flags = f;
+    }
+
+    bool Bool(IUIAutomationElement el, int prop)
+    {
+        var v = el.GetCachedPropertyValue(prop);
+        return v is bool b ? b : v is int i && i != 0;
+    }
+
+    int Int(IUIAutomationElement el, int prop) => el.GetCachedPropertyValue(prop) is int i ? i : -1;
+
+    static string RuntimeKey(IUIAutomationElement el)
+    {
+        try
+        {
+            if (el.GetCachedPropertyValue(P_RuntimeId) is int[] ids) return string.Join('.', ids);
+        }
+        catch (COMException) { }
+        return "x" + Guid.NewGuid().ToString("N");
+    }
+
+    WindowElements Registry(nint hwnd)
+    {
+        lock (_lock)
+        {
+            if (!_windows.TryGetValue(hwnd, out var reg))
+            {
+                if (_windows.Count > 64) // forget closed windows
+                    foreach (var k in _windows.Keys.Where(k => !Native.IsWindow((nint)k)).ToList()) _windows.Remove(k);
+                _windows[hwnd] = reg = new WindowElements();
+            }
+            return reg;
+        }
+    }
+
+    // ---- Search & resolution -----------------------------------------------------------------------------------
+
+    /// <summary>Provider-side search (exact/substring/case-insensitive), then client-side filter for ^ and regex.</summary>
+    public List<ElementNode> Find(nint hwnd, Selector sel, int? withinId = null, int limit = 50)
+    {
+        var reg = Registry(hwnd);
+        IUIAutomationElement scope;
+        try { scope = withinId is int w ? Resolve(hwnd, w).El : _uia.ElementFromHandle(hwnd); }
+        catch (COMException ex) { throw Map(ex, "find"); }
+
+        var conds = new List<IUIAutomationCondition> { _uia.ControlViewCondition };
+        if (sel.Role is not null && ControlTypeOf(sel.Role) is int ct) conds.Add(_uia.CreatePropertyCondition(P_ControlType, ct));
+        if (sel.Name is not null) conds.Add(_uia.CreatePropertyConditionEx(P_Name, sel.Name, PropertyConditionFlags.PropertyConditionFlags_IgnoreCase));
+        else if (sel.NameContains is not null)
+            conds.Add(_uia.CreatePropertyConditionEx(P_Name, sel.NameContains, (PropertyConditionFlags)3)); // IgnoreCase | MatchSubstring
+        if (sel.Id is not null) conds.Add(_uia.CreatePropertyCondition(P_AutomationId, sel.Id));
+        if (sel.Class is not null) conds.Add(_uia.CreatePropertyCondition(P_ClassName, sel.Class));
+        var cond = conds.Count == 1 ? conds[0] : _uia.CreateAndConditionFromArray([.. conds]);
+
+        IUIAutomationElementArray? arr;
+        try { arr = scope.FindAllBuildCache(TreeScope.TreeScope_Descendants, cond, _elementReq); }
+        catch (COMException ex) { throw Map(ex, "find"); }
+
+        var result = new List<ElementNode>();
+        lock (_lock)
+        {
+            int budget = int.MaxValue;
+            for (int i = 0; arr is not null && i < arr.Length && result.Count < limit; i++)
+            {
+                var node = Convert(arr.GetElement(i), null, reg, ref budget, withChildren: false);
+                if (sel.Matches(node)) result.Add(node);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Returns a live element for eN, rebinding transparently if the element was re-created.</summary>
+    public Entry Resolve(nint hwnd, int id)
+    {
+        var reg = Registry(hwnd);
+        Entry? e;
+        lock (_lock) reg.Entries.TryGetValue(id, out e);
+        if (e is null) throw new UcaException(ErrorCodes.StaleRef, $"e{id} is unknown in this window; call observe");
+        try
+        {
+            var fresh = e.El.BuildUpdatedCache(_elementReq);
+            lock (_lock)
+            {
+                Fill(fresh, e.Node);
+                e.El = fresh;
+            }
+            return e;
+        }
+        catch (COMException ex) when ((uint)ex.HResult == 0x80040201)
+        {
+            return Rebind(hwnd, reg, id, e);
+        }
+        catch (COMException ex) { throw Map(ex, $"e{id}"); }
+    }
+
+    Entry Rebind(nint hwnd, WindowElements reg, int id, Entry old)
+    {
+        var n = old.Node;
+        var sel = new Selector { Role = n.Role, Name = n.Name.Length > 0 ? n.Name : null, Id = n.AutomationId };
+        if (sel.Name is null && sel.Id is null)
+            throw new UcaException(ErrorCodes.StaleRef, $"e{id} ({n.Role}) disappeared; call observe");
+        var hits = Find(hwnd, sel, limit: 3);
+        if (hits.Count != 1)
+            throw new UcaException(ErrorCodes.StaleRef, $"e{id} {n.Role} \"{Format.Clip(n.Name, 40)}\" disappeared ({hits.Count} similar now); call observe");
+        lock (_lock)
+        {
+            var hit = reg.Entries[hits[0].Id];
+            reg.Entries.Remove(hits[0].Id);
+            reg.IdsByRuntime[hit.RuntimeKey] = id;
+            hit.Node.Id = id;
+            hit.Rebound = true;
+            reg.Entries[id] = hit;
+            return hit;
+        }
+    }
+
+    /// <summary>The element at a screen point (name/role for classifying clicks by coordinates).</summary>
+    public ElementNode? ElementAt(int x, int y)
+    {
+        try
+        {
+            var el = _uia.ElementFromPointBuildCache(new tagPOINT { x = x, y = y }, _elementReq);
+            var node = new ElementNode();
+            Fill(el, node);
+            // Unnamed leaves (icons inside a button) take the name of the nearest named ancestor.
+            var walker = _uia.ControlViewWalker;
+            for (var p = el; node.Name.Length == 0 && p is not null; )
+            {
+                try { p = walker.GetParentElementBuildCache(p, _elementReq); } catch (COMException) { break; }
+                if (p is null) break;
+                var pn = new ElementNode();
+                Fill(p, pn);
+                if (pn.Role == "window") break;
+                if (pn.Name.Length > 0) { node.Name = pn.Name; node.Role = pn.Role; }
+            }
+            return node;
+        }
+        catch (COMException) { return null; }
+    }
+
+    /// <summary>
+    /// The element under a screen point inside one window, also while other windows cover it (ElementFromPoint would
+    /// return theirs). Walks down the children that contain the point, later siblings first (they paint on top); a
+    /// sibling that leads nowhere useful (Slack lays an empty pane over its page) yields to the next one.
+    /// Returns the innermost element on that path that <paramref name="prefer"/> accepts, else the innermost named one.
+    /// </summary>
+    public Entry? ElementAtIn(nint hwnd, int x, int y, Func<ElementNode, bool> prefer)
+    {
+        var reg = Registry(hwnd);
+        var path = new List<IUIAutomationElement>();
+        int budget = 300; // containers visited; zero-size wrappers make this a search, not a single descent
+        bool Inside(IUIAutomationElement el)
+        {
+            var r = el.CachedBoundingRectangle;
+            return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        }
+        bool Preferred(IUIAutomationElement el)
+        {
+            var n = new ElementNode();
+            Fill(el, n);
+            return prefer(n);
+        }
+        // 2 = the path holds an element prefer accepts, 1 = only plain elements, 0 = nothing under the point.
+        int Descend(IUIAutomationElement el, bool cached)
+        {
+            if (--budget < 0) return 0;
+            IUIAutomationElementArray? kids;
+            try { kids = cached ? el.GetCachedChildren() : el.FindAllBuildCache(TreeScope.TreeScope_Children, _uia.ControlViewCondition, _elementReq); }
+            catch (COMException) { return 0; }
+            int start = path.Count;
+            List<IUIAutomationElement>? plain = null;
+            for (int i = (kids?.Length ?? 0) - 1; i >= 0; i--)
+            {
+                var k = kids!.GetElement(i);
+                var r = k.CachedBoundingRectangle;
+                bool empty = r.right <= r.left || r.bottom <= r.top;
+                if (!empty && !Inside(k)) continue;
+                path.Add(k);
+                int got = Descend(k, false);
+                if (got == 0 && !empty) got = 1;
+                if (got == 1 && Preferred(k)) got = 2; // deeper levels already checked their own part
+                if (got == 2) return 2;
+                if (got == 1) plain ??= path.GetRange(start, path.Count - start);
+                path.RemoveRange(start, path.Count - start);
+            }
+            if (plain is null) return 0;
+            path.AddRange(plain); // nothing actionable under the point: the topmost plain element
+            return 1;
+        }
+        try { Descend(_uia.ElementFromHandleBuildCache(hwnd, _childrenReq), true); }
+        catch (COMException) { return null; }
+        if (path.Count == 0) return null;
+        lock (_lock)
+        {
+            int b = int.MaxValue;
+            var nodes = path.Select(el => Convert(el, null, reg, ref b, withChildren: false)).ToList();
+            var pick = nodes.LastOrDefault(prefer) ?? nodes.LastOrDefault(n => n.Name.Length > 0) ?? nodes[^1];
+            return reg.Entries[pick.Id];
+        }
+    }
+
+    public ElementNode? FocusedElement(out nint hwnd)
+    {
+        hwnd = 0;
+        try
+        {
+            var el = _uia.GetFocusedElementBuildCache(_elementReq);
+            var node = new ElementNode();
+            Fill(el, node);
+            return node;
+        }
+        catch (COMException) { return null; }
+    }
+
+    // ---- Actions -----------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Invoke can block until a modal dialog it opened closes (WinForms, some Win32 proxies),
+    /// so it runs off-thread; a timeout means "probably done, UI is busy".
+    /// </summary>
+    public bool Invoke(Entry e, int timeoutMs = 1500)
+    {
+        var p = Pattern<IUIAutomationInvokePattern>(e, Pat_Invoke);
+        var t = Task.Run(() => p.Invoke());
+        try
+        {
+            if (t.Wait(timeoutMs)) return true;
+            return false;
+        }
+        catch (AggregateException ae) when (ae.InnerException is COMException ce) { throw Map(ce, $"invoke e{e.Node.Id}"); }
+    }
+
+    public void SetValue(Entry e, string value)
+    {
+        try { Pattern<IUIAutomationValuePattern>(e, Pat_Value).SetValue(value); }
+        catch (COMException ex) { throw Map(ex, $"set_value e{e.Node.Id}"); }
+    }
+
+    public string? CurrentValue(Entry e)
+    {
+        try { return e.El.GetCurrentPropertyValue(P_Value) as string; }
+        catch (COMException) { return null; }
+    }
+
+    public void Toggle(Entry e) => Do(e, () => Pattern<IUIAutomationTogglePattern>(e, Pat_Toggle).Toggle(), "toggle");
+    public void Expand(Entry e) => Do(e, () => Pattern<IUIAutomationExpandCollapsePattern>(e, Pat_ExpandCollapse).Expand(), "expand");
+    public void Collapse(Entry e) => Do(e, () => Pattern<IUIAutomationExpandCollapsePattern>(e, Pat_ExpandCollapse).Collapse(), "collapse");
+    public void Select(Entry e) => Do(e, () => Pattern<IUIAutomationSelectionItemPattern>(e, Pat_SelectionItem).Select(), "select");
+    public void Focus(Entry e) => Do(e, () => e.El.SetFocus(), "focus");
+
+    public bool TryScrollIntoView(Entry e)
+    {
+        try
+        {
+            if (e.El.GetCurrentPattern(Pat_ScrollItem) is IUIAutomationScrollItemPattern p) { p.ScrollIntoView(); return true; }
+        }
+        catch (COMException) { }
+        return false;
+    }
+
+    public void ScrollBy(Entry e, int dy, int dx)
+    {
+        var p = Pattern<IUIAutomationScrollPattern>(e, Pat_Scroll);
+        var v = dy > 0 ? ScrollAmount.ScrollAmount_SmallIncrement : dy < 0 ? ScrollAmount.ScrollAmount_SmallDecrement : ScrollAmount.ScrollAmount_NoAmount;
+        var h = dx > 0 ? ScrollAmount.ScrollAmount_SmallIncrement : dx < 0 ? ScrollAmount.ScrollAmount_SmallDecrement : ScrollAmount.ScrollAmount_NoAmount;
+        for (int i = 0; i < Math.Max(Math.Abs(dy), Math.Abs(dx)); i++)
+            Do(e, () => p.Scroll(i < Math.Abs(dx) ? h : ScrollAmount.ScrollAmount_NoAmount, i < Math.Abs(dy) ? v : ScrollAmount.ScrollAmount_NoAmount), "scroll");
+    }
+
+    public (int X, int Y)? ClickablePoint(Entry e)
+    {
+        try
+        {
+            if (e.El.GetClickablePoint(out var pt) != 0) return (pt.x, pt.y);
+        }
+        catch (COMException) { }
+        return null;
+    }
+
+    /// <summary>Text content via TextPattern (editors, documents), falling back to Value and Name.</summary>
+    public string ReadText(Entry e, int max)
+    {
+        try
+        {
+            if (e.El.GetCurrentPattern(Pat_Text) is IUIAutomationTextPattern tp)
+                return tp.DocumentRange.GetText(max) ?? "";
+        }
+        catch (COMException) { }
+        return CurrentValue(e) ?? e.Node.Name;
+    }
+
+    T Pattern<T>(Entry e, int id) where T : class
+    {
+        object? p;
+        try { p = e.El.GetCurrentPattern(id); }
+        catch (COMException ex) { throw Map(ex, $"e{e.Node.Id}"); }
+        return p as T ?? throw new UcaException(ErrorCodes.NotInteractable, $"e{e.Node.Id} {e.Node.Role} does not support {typeof(T).Name[13..^7]}");
+    }
+
+    static void Do(Entry e, Action a, string what)
+    {
+        try { a(); }
+        catch (COMException ex) { throw Map(ex, $"{what} e{e.Node.Id}"); }
+    }
+
+    static UcaException Map(COMException ex, string what) => (uint)ex.HResult switch
+    {
+        0x80040201 => new UcaException(ErrorCodes.StaleRef, $"{what}: element no longer exists; call observe"),
+        0x80040200 => new UcaException(ErrorCodes.NotInteractable, $"{what}: element is disabled"),
+        0x80131505 => new UcaException(ErrorCodes.AppHung, $"{what}: app did not answer UI Automation in time", retryable: true),
+        0x80070005 => new UcaException(ErrorCodes.ElevatedTarget, $"{what}: access denied (app runs as administrator?)"),
+        _ => new UcaException(ErrorCodes.ActionFailed, $"{what}: UIA error 0x{ex.HResult:X8} {ex.Message}"),
+    };
+
+    // ---- Control types -----------------------------------------------------------------------------------------
+
+    static readonly string[] RoleNames =
+    [
+        "button", "calendar", "check", "combo", "edit", "link", "image", "item", "list", "menu", "menubar", "menuitem",
+        "progress", "radio", "scrollbar", "slider", "spinner", "status", "tab", "tabitem", "text", "toolbar", "tooltip",
+        "tree", "treeitem", "custom", "group", "thumb", "grid", "row", "doc", "split", "window", "pane", "header",
+        "headeritem", "table", "titlebar", "separator", "zoom", "appbar",
+    ];
+
+    static string RoleOf(int controlType)
+    {
+        int i = controlType - 50000;
+        return i >= 0 && i < RoleNames.Length ? RoleNames[i] : "custom";
+    }
+
+    static int? ControlTypeOf(string role)
+    {
+        int i = Array.IndexOf(RoleNames, role);
+        return i >= 0 ? 50000 + i : null;
+    }
+
+    // ---- Diagnostics -------------------------------------------------------------------------------------------
+
+    public static int Count(ElementNode n) => 1 + n.Children.Sum(Count);
+
+    public static long Ms(Stopwatch sw) => sw.ElapsedMilliseconds;
+}

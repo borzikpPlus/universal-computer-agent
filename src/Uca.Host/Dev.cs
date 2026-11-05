@@ -1,0 +1,108 @@
+using System.Diagnostics;
+using Uca.Core;
+using Uca.Windows;
+
+namespace Uca.Host;
+
+/// <summary>Read-only developer probes: uca dev list | snap &lt;app|wN&gt; [full] | find &lt;app&gt; &lt;role&gt; [name~] | at &lt;app&gt; x y.</summary>
+static class Dev
+{
+    public static int Run(string[] args)
+    {
+        Console.OutputEncoding = System.Text.Encoding.UTF8;
+        var windows = new WindowService();
+        var uia = new UiaService();
+        var cmd = args.ElementAtOrDefault(0) ?? "list";
+        if (cmd == "mcp") return McpCall(args.Skip(1).ToArray()).GetAwaiter().GetResult();
+        if (cmd == "waitidle")
+        {
+            // Blocks until nobody touched mouse/keyboard for N seconds (max wait M minutes): input tests must not fight the user.
+            int need = int.Parse(args.ElementAtOrDefault(1) ?? "45") * 1000, maxMin = int.Parse(args.ElementAtOrDefault(2) ?? "120");
+            var until = DateTime.UtcNow.AddMinutes(maxMin);
+            while (WindowService.IdleMs() < need)
+            {
+                if (DateTime.UtcNow > until) { Console.WriteLine("user never idle"); return 1; }
+                Thread.Sleep(1000);
+            }
+            Console.WriteLine($"idle {WindowService.IdleMs() / 1000}s");
+            return 0;
+        }
+        var all = windows.List();
+        if (cmd == "list")
+        {
+            Console.WriteLine("# ids below are local to this probe; the daemon numbers windows separately (use: dev mcp observe {})");
+            foreach (var w in all) Console.WriteLine(Format.Window(w));
+            return 0;
+        }
+
+        var key = args.ElementAtOrDefault(1) ?? "";
+        var win = all.FirstOrDefault(w => w.Id == key) ?? all.FirstOrDefault(w => w.App == key && !w.Has(WindowFlags.Minimized)) ?? all.FirstOrDefault(w => w.App == key);
+        if (win is null) { Console.WriteLine("no window " + key); return 1; }
+        Console.WriteLine(Format.Window(win));
+        var sw = Stopwatch.StartNew();
+        if (cmd == "snap")
+        {
+            var root = uia.SnapshotSettled((nint)win.Handle, win.ClassName);
+            var ms = sw.ElapsedMilliseconds;
+            bool full = args.Contains("full");
+            var (text, emitted, total) = Format.Tree(root, new TreeOptions(Full: full, MaxItems: args.Contains("all") ? 100_000 : 150,
+                Bounds: args.Contains("bounds"), Viewport: win.Bounds, TrustOffscreen: !args.Contains("nooff")));
+            Console.Write(text);
+            Console.WriteLine($"-- {UiaService.Count(root)} nodes, {emitted}/{total} lines, {text.Length} chars, {ms} ms");
+        }
+        else if (cmd == "at")
+        {
+            // What a click at screen x,y would hit inside this window (also while covered); nothing is clicked.
+            int x = int.Parse(args[2]), y = int.Parse(args[3]);
+            var hit = uia.ElementAtIn((nint)win.Handle, x, y, n => Agent.ClicksInBackground(n) || Agent.IsField(n));
+            Console.WriteLine(hit is null ? "nothing" : Format.ElementLine(hit.Node, bounds: true) + $" flags={hit.Node.Flags}");
+            Console.WriteLine($"-- {sw.ElapsedMilliseconds} ms");
+        }
+        else if (cmd == "find")
+        {
+            var sel = new Selector { Role = args.ElementAtOrDefault(2) is { } r ? Roles.Normalize(r) : null, NameContains = args.ElementAtOrDefault(3) };
+            foreach (var n in uia.Find((nint)win.Handle, sel, limit: 50)) Console.WriteLine(Format.ElementLine(n, bounds: true));
+            Console.WriteLine($"-- {sw.ElapsedMilliseconds} ms");
+        }
+        return 0;
+    }
+
+    /// <summary>End-to-end through the real path: MCP client → `uca mcp` proxy → daemon. Args: tool json [tool json…].</summary>
+    static async Task<int> McpCall(string[] calls)
+    {
+        var sw = Stopwatch.StartNew();
+        var transport = new ModelContextProtocol.Client.StdioClientTransport(new()
+        {
+            Name = "uca", Command = Environment.ProcessPath!, Arguments = ["mcp"],
+        });
+        await using var client = await ModelContextProtocol.Client.McpClient.CreateAsync(transport);
+        Console.WriteLine($"connected in {sw.ElapsedMilliseconds} ms; server instructions {client.ServerInstructions?.Length} chars");
+        if (calls.Length == 0)
+        {
+            var tools = await client.ListToolsAsync();
+            int schemaChars = 0;
+            foreach (var t in tools)
+            {
+                var len = t.Description.Length + t.ProtocolTool.InputSchema.GetRawText().Length;
+                schemaChars += len;
+                Console.WriteLine($"{t.Name}: {len} chars");
+            }
+            Console.WriteLine($"total tool defs {schemaChars} chars (~{schemaChars / 3.5:0} tokens) + instructions");
+            return 0;
+        }
+        for (int i = 0; i + 1 < calls.Length; i += 2)
+        {
+            if (calls[i] == "sleep") { await Task.Delay(int.Parse(calls[i + 1])); continue; } // test pacing
+            var args = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, object?>>(calls[i + 1]);
+            sw.Restart();
+            var r = await client.CallToolAsync(calls[i], args);
+            Console.WriteLine($"--- {calls[i]} {sw.ElapsedMilliseconds} ms{(r.IsError == true ? " (error)" : "")}");
+            foreach (var c in r.Content)
+            {
+                if (c is ModelContextProtocol.Protocol.TextContentBlock tb) Console.WriteLine(tb.Text);
+                else if (c is ModelContextProtocol.Protocol.ImageContentBlock ib) Console.WriteLine($"[image {ib.MimeType} {ib.Data.Length / 1024} KB base64]");
+            }
+        }
+        return 0;
+    }
+}

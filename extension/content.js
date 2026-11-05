@@ -1,0 +1,342 @@
+// UCA content script, injected on demand. Produces the same compact element lines as the desktop side
+// ("e12 button \"Send\" disabled") and performs DOM-level actions. Element ids are stable while the node lives.
+(() => {
+  if (globalThis.__ucaContent) return;
+  globalThis.__ucaContent = true;
+  const api = globalThis.browser ?? globalThis.chrome;
+
+  const ids = new WeakMap();
+  const els = new Map();
+  let nextId = 1;
+  const idOf = (el) => {
+    let id = ids.get(el);
+    if (!id) { id = nextId++; ids.set(el, id); els.set(id, new WeakRef(el)); }
+    return id;
+  };
+  const byId = (id) => {
+    const el = els.get(id)?.deref();
+    if (!el || !el.isConnected) throw new Error(`STALE_REF e${id} is gone; observe again`);
+    return el;
+  };
+
+  const INVISIBLE = /[​-‏‪-‮⁦-⁩﻿]/g;
+  const clip = (s, n) => {
+    s = (s ?? "").replace(INVISIBLE, "").replace(/\s+/g, " ").trim().replace(/"/g, "'");
+    return s.length <= n ? s : s.slice(0, n - 1) + "…";
+  };
+
+  const ARIA = {
+    button: "button", link: "link", checkbox: "check", switch: "check", radio: "radio", tab: "tabitem",
+    menuitem: "menuitem", menuitemcheckbox: "menuitem", menuitemradio: "menuitem", option: "item",
+    treeitem: "treeitem", textbox: "edit", searchbox: "edit", combobox: "combo", slider: "slider",
+    spinbutton: "spinner", dialog: "dialog", alertdialog: "dialog", alert: "alert", heading: "header",
+  };
+
+  function roleOf(el) {
+    const ar = el.getAttribute("role");
+    if (ar) {
+      const m = ARIA[ar.split(" ")[0]];
+      if (m) return m;
+      if (ar === "presentation" || ar === "none") return null;
+    }
+    switch (el.tagName) {
+      case "A": return el.hasAttribute("href") ? "link" : null;
+      case "BUTTON": case "SUMMARY": return "button";
+      case "INPUT": {
+        const t = (el.type || "text").toLowerCase();
+        if (t === "hidden") return null;
+        if (t === "checkbox") return "check";
+        if (t === "radio") return "radio";
+        if (t === "range") return "slider";
+        if (["button", "submit", "reset", "image", "file", "color"].includes(t)) return "button";
+        return "edit";
+      }
+      case "TEXTAREA": return "edit";
+      case "SELECT": return "combo";
+      case "H1": case "H2": case "H3": return "header";
+      case "DIALOG": return el.open ? "dialog" : null;
+      case "VIDEO": case "AUDIO": return "media";
+      case "IFRAME": return null;
+    }
+    if (el.isContentEditable && !el.parentElement?.isContentEditable) return "edit";
+    if (el.hasAttribute("onclick")) return "button";
+    if (el.hasAttribute("tabindex") && el.tabIndex >= 0 && el.childElementCount < 6) return "button";
+    return null;
+  }
+
+  function textOf(el) {
+    // innerText respects CSS visibility; textContent is the cheap fallback for detached/shadow cases.
+    return el.innerText ?? el.textContent ?? "";
+  }
+
+  function nameOf(el, role) {
+    let n = el.getAttribute("aria-label");
+    if (!n) {
+      const lb = el.getAttribute("aria-labelledby");
+      if (lb) n = lb.split(/\s+/).map((i) => el.getRootNode().getElementById?.(i)?.textContent ?? "").join(" ");
+    }
+    if (!n && el.labels?.length) n = el.labels[0].textContent;
+    if (!n) n = el.getAttribute("alt") || el.getAttribute("title") || "";
+    if (!n && el.tagName === "INPUT" && ["button", "submit", "reset"].includes(el.type)) n = el.value;
+    if (!n && !["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) && role !== "edit" && role !== "dialog")
+      n = textOf(el).slice(0, 300);
+    if (!n && role === "dialog") n = el.querySelector("h1,h2,h3,[role=heading]")?.textContent ?? "";
+    if (!n) n = el.getAttribute("placeholder") || el.getAttribute("name") || "";
+    if (!n && role === "link") n = el.getAttribute("href") ?? "";
+    return clip(n, role === "header" ? 120 : 80);
+  }
+
+  function valueOf(el, role) {
+    if (el.tagName === "INPUT") {
+      if (el.type === "password") return el.value ? "••••" : "";
+      if (["checkbox", "radio", "button", "submit", "reset", "file", "image"].includes(el.type)) return "";
+      return el.value;
+    }
+    if (el.tagName === "TEXTAREA") return el.value;
+    if (el.tagName === "SELECT") return el.selectedOptions?.[0]?.textContent ?? "";
+    if (role === "edit" && el.isContentEditable) return textOf(el);
+    return "";
+  }
+
+  function deepActive() {
+    let a = document.activeElement;
+    while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  }
+
+  function flags(el, role, active) {
+    const f = [];
+    if (el === active) f.push("focus");
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") f.push("disabled");
+    const checked = el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio") ? el.checked
+      : el.getAttribute("aria-checked") === "true" ? true : el.getAttribute("aria-checked") === "false" ? false
+      : el.getAttribute("aria-pressed") === "true" ? true : null;
+    if (checked === true) f.push("on");
+    else if (checked === false && (role === "check" || role === "radio")) f.push("off");
+    if (el.getAttribute("aria-selected") === "true") f.push("sel");
+    const exp = el.getAttribute("aria-expanded");
+    if (exp) f.push(exp === "true" ? "open" : "closed");
+    if (el.readOnly && role === "edit") f.push("ro");
+    if (el.tagName === "INPUT" && el.type === "password") f.push("pwd");
+    if (el.required) f.push("required");
+    if (el.tagName === "A" && el.target === "_blank") f.push("newtab");
+    return f;
+  }
+
+  const shadowOf = (el) => el.openOrClosedShadowRoot ?? api.dom?.openOrClosedShadowRoot?.(el) ?? el.shadowRoot;
+
+  // DOM order, through open/closed shadow roots and same-origin iframes.
+  function* walk(root) {
+    const stack = [root];
+    while (stack.length) {
+      const n = stack.pop();
+      if (n.nodeType === 1) {
+        yield n;
+        const sr = shadowOf(n);
+        if (sr) stack.push(...Array.from(sr.children).reverse());
+        if (n.tagName === "IFRAME" || n.tagName === "FRAME") {
+          try { if (n.contentDocument?.documentElement) stack.push(n.contentDocument.documentElement); } catch { /* cross-origin */ }
+        }
+      }
+      const kids = n.children ?? [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+  }
+
+  function frameOffset(el) {
+    let x = 0, y = 0;
+    let w = el.ownerDocument.defaultView;
+    while (w && w !== window) {
+      const fe = w.frameElement;
+      if (!fe) break;
+      const r = fe.getBoundingClientRect();
+      x += r.left; y += r.top;
+      w = fe.ownerDocument.defaultView;
+    }
+    return { x, y };
+  }
+
+  function rectOf(el) {
+    const r = el.getBoundingClientRect();
+    const o = frameOffset(el);
+    return { x: r.left + o.x, y: r.top + o.y, w: r.width, h: r.height };
+  }
+
+  function hidden(el, r) {
+    if (r.w <= 0 || r.h <= 0) return true;
+    if (el.closest?.("[aria-hidden=true],[inert]")) return true;
+    const cs = el.ownerDocument.defaultView.getComputedStyle(el);
+    return cs.visibility === "hidden" || cs.opacity === "0";
+  }
+
+  function line(el, role, active) {
+    const id = idOf(el);
+    let s = `e${id} ${role}`;
+    const name = nameOf(el, role);
+    if (name) s += ` "${name}"`;
+    const v = clip(valueOf(el, role), 100);
+    if (v && v !== name) s += ` ="${v}"`;
+    const f = flags(el, role, active);
+    if (f.length) s += " " + f.join(" ");
+    return s;
+  }
+
+  function* candidates(full) {
+    const vh = innerHeight, vw = innerWidth;
+    for (const el of walk(document.documentElement)) {
+      const role = roleOf(el);
+      if (!role) continue;
+      // Controls nested in an already-listed control (icon spans inside a button) add nothing.
+      if (role !== "dialog" && role !== "header" && el.parentElement?.closest?.("button,a[href],[role=button],[role=link],[role=menuitem],[role=tab],[role=option]")) continue;
+      const r = rectOf(el);
+      if (hidden(el, r)) continue;
+      const inView = r.x < vw && r.y < vh && r.x + r.w > 0 && r.y + r.h > 0;
+      yield { el, role, r, inView };
+    }
+  }
+
+  function snapshot({ max = 150, offset = 0, full = false }) {
+    const active = deepActive();
+    const lines = [];
+    let below = 0, above = 0;
+    for (const c of candidates(full)) {
+      if (!full && !c.inView) { if (c.r.y >= innerHeight) below++; else above++; continue; }
+      lines.push(line(c.el, c.role, active));
+    }
+    const out = lines.slice(offset, offset + max);
+    let text = out.join("\n");
+    if (lines.length > offset + max) text += `\n… +${lines.length - offset - max} more (offset=${offset + max})`;
+    if (!full && (below || above)) text += `\n(${above} above, ${below} below the viewport: scroll or full:true)`;
+    return { title: document.title, url: location.href, text, total: lines.length };
+  }
+
+  function matches(el, role, s) {
+    if (s.role && s.role !== role) return false;
+    const name = nameOf(el, role).toLowerCase();
+    if (s.name != null && name !== String(s.name).toLowerCase()) return false;
+    if (s["name~"] != null && !name.includes(String(s["name~"]).toLowerCase())) return false;
+    if (s["name^"] != null && !name.startsWith(String(s["name^"]).toLowerCase())) return false;
+    if (s["name/"] != null && !new RegExp(s["name/"], "i").test(name)) return false;
+    if (s.id != null && el.id !== s.id && el.getAttribute("data-testid") !== s.id && el.getAttribute("name") !== s.id) return false;
+    if (s.css != null && !el.matches(s.css)) return false;
+    return true;
+  }
+
+  function find({ sel = {}, max = 30 }) {
+    const active = deepActive();
+    const out = [];
+    if (sel.css && !sel.role && !sel.name && !sel["name~"]) {
+      for (const el of document.querySelectorAll(sel.css)) {
+        if (out.length >= max) break;
+        out.push(line(el, roleOf(el) ?? el.tagName.toLowerCase(), active));
+      }
+    } else {
+      for (const c of candidates(true)) {
+        if (out.length >= max) break;
+        if (matches(c.el, c.role, sel)) out.push(line(c.el, c.role, active) + (c.inView ? "" : " offscreen"));
+      }
+    }
+    return { text: out.join("\n"), count: out.length, ids: out.map((l) => +l.slice(1, l.indexOf(" "))) };
+  }
+
+  function setValue(el, text, clear) {
+    el.focus();
+    if (el.isContentEditable) {
+      if (clear) document.execCommand("selectAll", false);
+      // insertText goes through the editor's own input pipeline (works for Slack, Discord, Telegram Web, Gmail).
+      document.execCommand("insertText", false, text);
+      return;
+    }
+    if (el.tagName === "SELECT") {
+      const opt = Array.from(el.options).find((o) => o.textContent.trim().toLowerCase() === text.toLowerCase() || o.value === text)
+               ?? Array.from(el.options).find((o) => o.textContent.toLowerCase().includes(text.toLowerCase()));
+      if (!opt) throw new Error(`NOT_FOUND option '${text}'`);
+      el.value = opt.value;
+    } else {
+      // Prototype setter bypasses React's instance tracker, so onChange fires.
+      const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, "value").set.call(el, clear ? text : el.value + text);
+    }
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: text }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function click(el, count) {
+    el.scrollIntoView({ block: "center", inline: "nearest" });
+    const r = el.getBoundingClientRect();
+    const o = { bubbles: true, cancelable: true, composed: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, view: el.ownerDocument.defaultView };
+    for (let i = 0; i < count; i++) {
+      el.dispatchEvent(new PointerEvent("pointerdown", o));
+      el.dispatchEvent(new MouseEvent("mousedown", o));
+      el.focus?.({ preventScroll: true });
+      el.dispatchEvent(new PointerEvent("pointerup", o));
+      el.dispatchEvent(new MouseEvent("mouseup", o));
+      el.click();
+    }
+    if (count === 2) el.dispatchEvent(new MouseEvent("dblclick", o));
+  }
+
+  function scrollTarget(el) {
+    for (let p = el; p && p !== document.documentElement; p = p.parentElement) {
+      const cs = getComputedStyle(p);
+      if (/(auto|scroll)/.test(cs.overflowY + cs.overflowX) && (p.scrollHeight > p.clientHeight || p.scrollWidth > p.clientWidth)) return p;
+    }
+    return null;
+  }
+
+  function act({ id, action, text, clear, dx = 0, dy = 0, max = 6000 }) {
+    if (action === "text" && id == null) return { text: clip(document.body?.innerText ?? "", max) };
+    if (action === "scroll" && id == null) { scrollBy(dx * 120, dy * 120); return {}; }
+    const el = byId(id);
+    const role = roleOf(el) ?? "";
+    switch (action) {
+      case "rect": {
+        el.scrollIntoView({ block: "center", inline: "nearest" });
+        const r = rectOf(el);
+        const needTrusted = (el.tagName === "INPUT" && el.type === "file") || (el.tagName === "A" && el.target === "_blank");
+        return { ...r, vw: innerWidth, vh: innerHeight, dpr: devicePixelRatio, needTrusted,
+                 sx: globalThis.mozInnerScreenX ?? null, sy: globalThis.mozInnerScreenY ?? null };
+      }
+      case "click": case "invoke": click(el, 1); return {};
+      case "double_click": click(el, 2); return {};
+      case "toggle": case "select": case "expand": case "collapse":
+        if (action === "select" && el.tagName === "SELECT") { setValue(el, text ?? "", true); return {}; }
+        click(el, 1); return {};
+      case "focus": el.focus(); return {};
+      case "type": setValue(el, text ?? "", !!clear); return { value: clip(valueOf(el, role), 60) };
+      case "set_value": setValue(el, text ?? "", true); return { value: clip(valueOf(el, role), 60) };
+      case "scroll": {
+        if (!dx && !dy) { el.scrollIntoView({ block: "center" }); return {}; }
+        (scrollTarget(el) ?? document.scrollingElement).scrollBy(dx * 120, dy * 120);
+        return {};
+      }
+      case "text": return { text: clip(el.innerText ?? el.value ?? "", max) };
+    }
+    throw new Error(`BAD_ARGS action ${action} not supported on web elements`);
+  }
+
+  function handle(op, a) {
+    switch (op) {
+      case "ping": return "pong";
+      case "snapshot": return snapshot(a);
+      case "find": return find(a);
+      case "act": return act(a);
+      case "describe": {
+        const el = byId(a.id);
+        const role = roleOf(el) ?? el.tagName.toLowerCase();
+        return { role, name: nameOf(el, role), pwd: el.tagName === "INPUT" && el.type === "password" };
+      }
+    }
+    return { error: "unknown op " + op };
+  }
+
+  // Isolated world: the page cannot see this; tests drive it directly.
+  globalThis.__ucaContent = (op, a = {}) => {
+    try { return handle(op, a); } catch (e) { return { error: String(e?.message ?? e) }; }
+  };
+
+  api?.runtime?.onMessage?.addListener((msg, _sender, reply) => {
+    if (!msg?.uca) return;
+    reply(globalThis.__ucaContent(msg.uca, msg.args ?? {}));
+  });
+})();

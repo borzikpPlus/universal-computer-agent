@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Uca.Core/Uca.Core.csproj" />
+    <Project Path="src/Uca.Host/Uca.Host.csproj" />
+    <Project Path="src/Uca.Windows/Uca.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Uca.Core.Tests/Uca.Core.Tests.csproj" />
+  </Folder>
+</Solution>

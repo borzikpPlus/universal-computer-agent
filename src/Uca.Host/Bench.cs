@@ -1,0 +1,125 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using Uca.Core;
+using Uca.Windows;
+
+namespace Uca.Host;
+
+/// <summary>
+/// Read-only micro-benchmarks on the live desktop: nothing is clicked or typed.
+/// Output: markdown on stdout and in bench/out (repo) or %LOCALAPPDATA%\UCA\bench.
+/// </summary>
+static class Bench
+{
+    static readonly string[] Apps = ["notepad", "explorer", "systemsettings", "code", "telegram", "discord", "slack", "chatgpt", "firefox", "chrome", "msedge"];
+
+    public static int Run(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        var sb = new StringBuilder();
+        var inv = CultureInfo.InvariantCulture;
+        sb.Append("# UCA bench ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm")).Append('\n');
+        sb.Append($"Machine: {Environment.MachineName}, {Environment.ProcessorCount} threads, OS {Environment.OSVersion.Version}, power: {PowerSource()}\n\n");
+
+        var windows = new WindowService();
+        var uia = new UiaService();
+        var capture = new CaptureService();
+
+        // 1. Window list
+        var t = Time(30, () => windows.List());
+        int count = windows.List().Count;
+        sb.Append("## Window list\n").Append($"{count} windows: p50 {t.P50:0.0} ms, p95 {t.P95:0.0} ms\n\n");
+
+        // 2. UIA per app
+        sb.Append("## UIA snapshot per app\n");
+        sb.Append("| app | nodes | full p50 ms | visible-BFS p50 ms | BFS nodes | lines | lines lost by BFS | out chars | ~tokens | find buttons ms |\n");
+        sb.Append("|---|---|---|---|---|---|---|---|---|---|\n");
+        var all = windows.List();
+        foreach (var app in Apps)
+        {
+            var w = all.FirstOrDefault(x => x.App == app && !x.Has(WindowFlags.Minimized) && x.Kind == "app")
+                    ?? all.FirstOrDefault(x => x.App == app);
+            if (w is null) continue;
+            var h = (nint)w.Handle;
+            try
+            {
+                ElementNode? root = null;
+                uia.SnapshotSettled(h, w.ClassName); // warm-up (Chromium/Electron build their tree on first UIA contact)
+                var full = Time(5, () => root = uia.Snapshot(h));
+                ElementNode? vis = null;
+                var bounded = Time(5, () => vis = uia.SnapshotBounded(h, 6000, w.Bounds));
+                var opts = new TreeOptions(MaxItems: 100_000, Viewport: w.Bounds);
+                var (text, lines, _) = Format.Tree(root!, opts);
+                var fullLines = Format.LinesById(text);
+                var visLines = Format.LinesById(Format.Tree(vis!, opts).Text);
+                int lost = fullLines.Keys.Count(k => !visLines.ContainsKey(k));
+                var findSel = new Selector { Role = "button" };
+                var find = Time(5, () => uia.Find(h, findSel, limit: 500));
+                sb.Append(inv, $"| {app} | {UiaService.Count(root!)} | {full.P50:0} | {bounded.P50:0} | {UiaService.Count(vis!)} | {lines} | {lost} | {text.Length} | {text.Length / 3.5:0} | {find.P50:0} |\n");
+            }
+            catch (Exception ex)
+            {
+                sb.Append($"| {app} | error: {ex.GetType().Name} {Format.Clip(ex.Message, 60)} |||||||||\n");
+            }
+        }
+        sb.Append("\n~tokens = chars/3.5 (rough estimate for mixed ru/en text).\n\n");
+
+        // 3. Capture
+        sb.Append("## Capture\n");
+        var screen = WindowService.VirtualScreen();
+        var grab = Time(10, () => CaptureService.GrabScreen(screen).Dispose());
+        sb.Append(inv, $"- screen BitBlt {screen.W}x{screen.H}: p50 {grab.P50:0.0} ms, p95 {grab.P95:0.0} ms\n");
+        var winForPrint = all.FirstOrDefault(x => x.App == "code" && !x.Has(WindowFlags.Minimized)) ?? all.FirstOrDefault(x => !x.Has(WindowFlags.Minimized));
+        if (winForPrint is not null)
+        {
+            bool ok = true;
+            var pw = Time(5, () => { var b = CaptureService.GrabWindow((nint)winForPrint.Handle, winForPrint.Bounds); ok &= b is not null; b?.Dispose(); });
+            sb.Append(inv, $"- PrintWindow {winForPrint.App} {winForPrint.Bounds.W}x{winForPrint.Bounds.H}: p50 {pw.P50:0.0} ms (content ok: {ok})\n");
+        }
+        using (var bmp = CaptureService.GrabScreen(screen))
+        {
+            foreach (var max in new[] { 1280, 1568, 1920 })
+            foreach (var png in new[] { false, true })
+            {
+                Capture? c = null;
+                var enc = Time(5, () => c = capture.Store(bmp, screen, max, ocr: false, png));
+                sb.Append(inv, $"- downscale+{(png ? "PNG" : "JPEG")} max {max}: p50 {enc.P50:0} ms → {c!.Width}x{c.Height}, {c.Bytes.Length / 1024} KB, ~{c.Width * c.Height / 750} image tokens\n");
+            }
+
+            // 4. OCR
+            sb.Append("\n## OCR (Windows.Media.Ocr, ru+en)\n");
+            List<OcrLine> lines = [];
+            var ocrFull = Time(3, () => lines = capture.Recognize(bmp, screen));
+            sb.Append(inv, $"- full screen: p50 {ocrFull.P50:0} ms, {lines.Count} lines, {lines.Sum(l => l.Text.Length)} chars\n");
+            var region = new Rect(0, 0, Math.Min(800, screen.W), Math.Min(600, screen.H));
+            using var part = CaptureService.GrabScreen(region);
+            var ocrPart = Time(3, () => capture.Recognize(part, region));
+            sb.Append(inv, $"- region 800x600: p50 {ocrPart.P50:0} ms\n");
+        }
+
+        var report = sb.ToString();
+        Console.Out.Write(report);
+        var dir = args.FirstOrDefault() ?? Path.Combine(Paths.Data, "bench");
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, $"bench-{DateTime.Now:yyyyMMdd-HHmm}.md"), report);
+        return 0;
+    }
+
+    sealed record Stats(double P50, double P95, double Max);
+
+    static Stats Time(int n, Action a)
+    {
+        var xs = new List<double>(n);
+        for (int i = 0; i < n; i++)
+        {
+            var sw = Stopwatch.StartNew();
+            a();
+            xs.Add(sw.Elapsed.TotalMilliseconds);
+        }
+        xs.Sort();
+        return new Stats(xs[xs.Count / 2], xs[Math.Min(xs.Count - 1, (int)Math.Ceiling(xs.Count * 0.95) - 1)], xs[^1]);
+    }
+
+    static string PowerSource() => System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus.ToString();
+}

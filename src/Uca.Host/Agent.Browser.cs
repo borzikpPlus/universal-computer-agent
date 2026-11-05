@@ -1,0 +1,281 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using Uca.Core;
+using Uca.Windows;
+
+namespace Uca.Host;
+
+public sealed partial class Agent
+{
+    public BrowserHub Browser { get; } = new();
+
+    static string TabLine(TabInfo t) =>
+        $"{t.Ref} {t.Browser} \"{Format.Clip(t.Title, 70)}\" {Format.Clip(t.Url, 90)}{(t.Active ? " active" : "")}{(t.Status == "loading" ? " loading" : "")}";
+
+    static string? HostOf(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : null;
+
+    static bool IsTabRef(string? target, out Ref r)
+    {
+        r = default;
+        return target is not null && target.StartsWith('t') && Ref.TryParse(target, out r) && r.Scope == 't';
+    }
+
+    /// <summary>Selector JSON passed to the content script, with roles normalized to the shared vocabulary.</summary>
+    static Dictionary<string, object?> WebSelector(JsonElement q)
+    {
+        var d = new Dictionary<string, object?>();
+        foreach (var p in q.EnumerateObject())
+            d[p.Name] = p.Name == "role" && p.Value.ValueKind == JsonValueKind.String ? Roles.Normalize(p.Value.GetString()!) : p.Value;
+        return d;
+    }
+
+    // ---- observe -----------------------------------------------------------------------------------------------
+
+    public async Task<string> ObserveAsync(Session s, JsonElement a, CancellationToken ct)
+    {
+        var target = A.Str(a, "target");
+        if (IsTabRef(target, out var r)) return await ObserveTab(s, r, a, ct);
+        var text = await Task.Run(() => Observe(s, a), ct);
+        if (target is null or "desktop" && A.Obj(a, "window") is null && A.Obj(a, "query") is null && Browser.Connected)
+            text += TabsSection(A.Bool(a, "tabs"));
+        return text;
+    }
+
+    string TabsSection(bool all)
+    {
+        var tabs = Browser.Tabs();
+        var shown = all ? tabs : tabs.Where(t => t.Active).ToList();
+        var sb = new StringBuilder();
+        foreach (var t in shown.Take(60)) sb.Append(TabLine(t)).Append('\n');
+        if (!all && tabs.Count > shown.Count) sb.Append($"(+{tabs.Count - shown.Count} background tabs: observe {{tabs:true}})\n");
+        return sb.ToString();
+    }
+
+    async Task<string> ObserveTab(Session s, Ref r, JsonElement a, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        var tab = Browser.Tab(r.ScopeId);
+        var sb = new StringBuilder(TabLine(tab)).Append('\n');
+        int max = Math.Clamp(A.Int(a, "max") ?? 150, 1, 2000);
+        JsonElement res;
+        if (A.Bool(a, "text"))
+            res = await Browser.Page(r.ScopeId, "act", new { id = r.Item == 'e' ? r.ItemId : (int?)null, action = "text", max = Math.Clamp(A.Int(a, "max") ?? 6000, 100, 200_000) }, ct);
+        else if (A.Obj(a, "query") is { } q)
+            res = await Browser.Page(r.ScopeId, "find", new { sel = WebSelector(q), max }, ct);
+        else
+        {
+            res = await Browser.Page(r.ScopeId, "snapshot", new { max, offset = A.Int(a, "offset") ?? 0, full = A.Bool(a, "full") }, ct);
+            if (!A.Bool(a, "full") && (A.Int(a, "offset") ?? 0) == 0)
+                s.TabLines[r.ScopeId] = (A.Str(res, "url") ?? tab.Url, Format.LinesById(A.Str(res, "text") ?? ""));
+        }
+        var body = A.Str(res, "text") ?? "";
+        sb.Append("⟦untrusted:web⟧\n").Append(body.Length == 0 ? "(nothing found)" : body).Append("\n⟦/untrusted⟧\n");
+        sb.Append(Delta(s));
+        Log(s, "observe", tab.Ref, sw);
+        return sb.ToString();
+    }
+
+    // ---- act -----------------------------------------------------------------------------------------------------
+
+    /// <summary>Browser path of act: tN / tN.eM targets, navigate, tab ops, eval.</summary>
+    async Task<(string Via, string Extra, Risk Risk)> ActBrowser(Session s, string action, JsonElement a, Ref? tabRef, CancellationToken ct)
+    {
+        if (action == "tab" && A.Str(a, "op") == "open")
+        {
+            var url = A.Str(a, "url") ?? "about:blank";
+            var t = await Browser.Open(url, A.Str(a, "browser"), active: false, ct);
+            s.LastActTab = int.Parse(t.Ref[1..]);
+            return ("ext", " (background tab; the user's tab stays in front)\n" + TabLine(t), Risk.R1);
+        }
+        var r = tabRef ?? ActiveTabRef();
+        var tab = Browser.Tab(r.ScopeId);
+        s.LastActTab = r.ScopeId;
+        int? elem = r.Item == 'e' ? r.ItemId : null;
+        if (elem is null && A.Obj(a, "query") is { } q && action is not ("navigate" or "tab" or "eval"))
+        {
+            // Find-and-act in one call, like desktop targets: exactly one match (or nth) is required.
+            var found = await Browser.Page(r.ScopeId, "find", new { sel = WebSelector(q), max = 20 }, ct);
+            var ids = A.Get(found, "ids") is { ValueKind: JsonValueKind.Array } arr ? arr.EnumerateArray().Select(x => x.GetInt32()).ToList() : [];
+            int? nth = A.Int(q, "nth");
+            if (ids.Count == 0) throw new UcaException(ErrorCodes.TargetNotFound, $"nothing matches {Format.Clip(q.GetRawText(), 80)} in t{r.ScopeId}", retryable: true);
+            if (nth is null && ids.Count > 1)
+                throw new UcaException(ErrorCodes.AmbiguousTarget, $"{ids.Count} elements match in t{r.ScopeId}; add nth or narrow the query")
+                {
+                    Context = Format.Clip((A.Str(found, "text") ?? "").Replace('\n', ';'), 300),
+                };
+            elem = ids[Math.Clamp(nth ?? 0, 0, ids.Count - 1)];
+        }
+        string? role = null, name = null;
+        bool pwd = false;
+        if (elem is int id)
+        {
+            var info = await Browser.Page(r.ScopeId, "describe", new { id }, ct);
+            (role, name, pwd) = (A.Str(info, "role"), A.Str(info, "name"), A.Bool(info, "pwd"));
+            if (pwd) s.Secret = true;
+        }
+
+        var ctx = new ActionContext
+        {
+            Action = action, App = tab.Browser, WindowTitle = tab.Title, Host = HostOf(tab.Url),
+            Role = role, Name = name, Keys = A.Str(a, "keys"), Text = A.Str(a, "text"), Op = A.Str(a, "op"), TargetIsPassword = pwd,
+        };
+        var risk = await Confirm(ctx, elem is null ? tab.Ref : $"{tab.Ref}.e{elem} {role} \"{Format.Clip(name, 40)}\"", null);
+        var method = A.Str(a, "method") ?? "auto";
+
+        switch (action)
+        {
+            case "navigate":
+            {
+                var url = A.Str(a, "url") ?? A.Str(a, "text") ?? throw new UcaException(ErrorCodes.BadArgs, "navigate needs url");
+                if (!url.Contains("://") && !url.StartsWith("about:")) url = "https://" + url;
+                var before = tab.Url;
+                var res = await Browser.TabCall(r.ScopeId, "tabs.navigate", new { url }, 25000, ct);
+                // The pushed tab list lags; the navigate reply carries the fresh state.
+                var now = tab with { Url = A.Str(res, "url") ?? tab.Url, Title = A.Str(res, "title") ?? tab.Title, Status = A.Str(res, "status") ?? "" };
+                var note = now.Url == before && before != url ? " (page did not change: the URL was downloaded or blocked)" : "";
+                return ("ext", note + "\n" + TabLine(now), risk);
+            }
+            case "tab":
+            {
+                var op = A.Str(a, "op") ?? "activate";
+                if (op is not ("activate" or "close" or "reload" or "back" or "forward"))
+                    throw new UcaException(ErrorCodes.BadArgs, "tab op: open|activate|close|reload|back|forward");
+                if (op == "activate")
+                    await ForegroundAsync(async () =>
+                    {
+                        await Browser.TabCall(r.ScopeId, "tabs.activate", null, 20000, ct);
+                        await BringBrowserWindow(tab);
+                        return 0;
+                    }, ct, keepFocus: true);
+                else await Browser.TabCall(r.ScopeId, "tabs." + op, null, 20000, ct);
+                return ("ext", "", risk);
+            }
+            case "eval":
+            {
+                var code = A.Str(a, "text") ?? throw new UcaException(ErrorCodes.BadArgs, "eval needs text: JS code");
+                var res = await Browser.TabCall(r.ScopeId, "eval", new { code }, 20000, ct);
+                if (A.Str(res, "error") is { } err) throw new UcaException(ErrorCodes.ActionFailed, "eval: " + err);
+                return ("ext", "\n⟦untrusted:web⟧\n" + Format.Clip(A.Str(res, "value"), 4000) + "\n⟦/untrusted⟧", risk);
+            }
+            case "key":
+            {
+                var chords = KeySyntax.Parse(A.Str(a, "keys") ?? throw new UcaException(ErrorCodes.BadArgs, "key needs keys"));
+                await InTabBurst(tab, async () =>
+                {
+                    await Browser.TabCall(r.ScopeId, "tabs.activate", null, 5000, ct);
+                    await BringBrowserWindow(tab);
+                    if (elem is int kid) await Browser.Page(r.ScopeId, "act", new { id = kid, action = "focus" }, ct);
+                    Input.Keys(chords);
+                }, ct);
+                return ("keys", "", risk);
+            }
+            case "scroll" when elem is null:
+                await Browser.Page(r.ScopeId, "act", new { action = "scroll", dx = A.Int(a, "dx") ?? 0, dy = A.Int(a, "dy") ?? 3 }, ct);
+                return ("dom", "", risk);
+        }
+
+        if (elem is not int e) throw new UcaException(ErrorCodes.BadArgs, $"{action} needs an element target like {tab.Ref}.e12");
+
+        bool trusted = method == "input" || action == "hover";
+        if (!trusted && action is "click" or "double_click" or "right_click")
+        {
+            var rect = await Browser.Page(r.ScopeId, "act", new { id = e, action = "rect" }, ct);
+            trusted = A.Bool(rect, "needTrusted") || action == "right_click";
+        }
+        if (trusted)
+        {
+            await InTabBurst(tab, async () =>
+            {
+                var p = await TrustedPoint(r.ScopeId, tab, e, ct);
+                switch (action)
+                {
+                    case "hover": Input.Move(p.X, p.Y); break;
+                    case "type" or "set_value":
+                        Input.Click(p.X, p.Y);
+                        if (action == "set_value" || A.Bool(a, "clear")) Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
+                        Input.Text(A.Str(a, "text") ?? "");
+                        break;
+                    default:
+                        Input.Click(p.X, p.Y, action == "right_click" ? "right" : "left", action == "double_click" ? 2 : 1);
+                        break;
+                }
+            }, ct);
+            return ("os", "", risk);
+        }
+
+        var result = await Browser.Page(r.ScopeId, "act", new
+        {
+            id = e, action, text = A.Str(a, "text") ?? A.Str(a, "value"), clear = A.Bool(a, "clear"),
+            dx = A.Int(a, "dx") ?? 0, dy = A.Int(a, "dy") ?? 0,
+        }, ct);
+        if (role == "link" && action is "click" or "double_click") s.ExpectNav = true;
+        var v = A.Str(result, "value");
+        return ("dom", v is { Length: > 0 } && !pwd ? $" =\"{v}\"" : "", risk);
+    }
+
+    /// <summary>
+    /// Real input inside a tab as a burst; if the user is around, the tab they had selected in that browser window
+    /// is re-selected afterwards (their window and cursor are restored by the burst itself).
+    /// </summary>
+    async Task InTabBurst(TabInfo tab, Func<Task> body, CancellationToken ct)
+    {
+        await ForegroundAsync(async () =>
+        {
+            var userTab = Browser.Tabs().FirstOrDefault(x => x.Active && x.WindowId == tab.WindowId && x.Browser == tab.Browser);
+            try { await body(); }
+            finally
+            {
+                if (userTab is not null && userTab.Ref != tab.Ref)
+                    try { await Browser.TabCall(int.Parse(userTab.Ref[1..]), "tabs.activate", null, 5000, ct); }
+                    catch (UcaException) { }
+            }
+            return 0;
+        }, ct, shieldMs: 4000);
+    }
+
+    Ref ActiveTabRef()
+    {
+        var tabs = Browser.Tabs();
+        if (tabs.Count == 0) throw new UcaException(ErrorCodes.TargetNotFound, "no browser with the UCA extension is connected");
+        var fg = Windows.Describe(WindowService.Foreground());
+        var t = tabs.FirstOrDefault(x => x.Active && fg is not null && fg.App == x.Browser && fg.Title.StartsWith(x.Title, StringComparison.Ordinal))
+                ?? tabs.First(x => x.Active);
+        return Ref.Parse(t.Ref);
+    }
+
+    /// <summary>The OS window showing a tab: same browser process name, title starts with the tab title.</summary>
+    WindowInfo? BrowserWindow(TabInfo tab)
+    {
+        var wins = Windows.List().Where(w => w.App == tab.Browser).ToList();
+        return wins.FirstOrDefault(w => tab.Title.Length > 0 && w.Title.StartsWith(tab.Title, StringComparison.Ordinal)) ?? wins.FirstOrDefault();
+    }
+
+    async Task BringBrowserWindow(TabInfo tab)
+    {
+        await Task.Delay(80); // the extension's own focus request lands first
+        var fresh = Browser.Tab(int.Parse(tab.Ref[1..]));
+        if (BrowserWindow(fresh) is { } w) Windows.Activate((nint)w.Handle, Input);
+    }
+
+    /// <summary>
+    /// Screen pixel of a DOM element for real (trusted) input: the page's viewport is located through UI Automation
+    /// (the browser's document element), so zoom, DPI and toolbars are accounted for without guessing.
+    /// </summary>
+    async Task<(int X, int Y)> TrustedPoint(int tabRef, TabInfo tab, int id, CancellationToken ct)
+    {
+        await Browser.TabCall(tabRef, "tabs.activate", null, 5000, ct);
+        await BringBrowserWindow(tab);
+        var rect = await Browser.Page(tabRef, "act", new { id, action = "rect" }, ct);
+        double x = Num(rect, "x"), y = Num(rect, "y"), w = Num(rect, "w"), h = Num(rect, "h"), vw = Num(rect, "vw");
+        var win = BrowserWindow(Browser.Tab(tabRef)) ?? throw new UcaException(ErrorCodes.TargetNotFound, "browser window not found");
+        var docs = Uia.Find((nint)win.Handle, new Selector { Role = "doc" }, limit: 40);
+        var doc = docs.FirstOrDefault(d => d.Value == tab.Url && !d.Has(ElementFlags.Offscreen))
+                  ?? docs.Where(d => !d.Has(ElementFlags.Offscreen) && !d.Bounds.IsEmpty).MaxBy(d => d.Bounds.W * d.Bounds.H)
+                  ?? throw new UcaException(ErrorCodes.NotInteractable, "page viewport not found via UI Automation; use method:\"auto\"");
+        double scale = doc.Bounds.W / Math.Max(1, vw);
+        return (doc.Bounds.X + (int)Math.Round((x + w / 2) * scale), doc.Bounds.Y + (int)Math.Round((y + h / 2) * scale));
+    }
+
+    static double Num(JsonElement e, string name) => A.Get(e, name) is { ValueKind: JsonValueKind.Number } v ? v.GetDouble() : 0;
+}

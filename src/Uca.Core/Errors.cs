@@ -1,0 +1,33 @@
+namespace Uca.Core;
+
+public static class ErrorCodes
+{
+    public const string BadArgs = "BAD_ARGS";
+    public const string TargetNotFound = "TARGET_NOT_FOUND";
+    public const string AmbiguousTarget = "AMBIGUOUS_TARGET";
+    public const string StaleRef = "STALE_REF";
+    public const string NotInteractable = "NOT_INTERACTABLE";
+    public const string FocusLost = "FOCUS_LOST";
+    public const string AppHung = "APP_HUNG";
+    public const string ElevatedTarget = "ELEVATED_TARGET";
+    public const string Timeout = "TIMEOUT";
+    public const string Cancelled = "CANCELLED";
+    public const string UserActive = "USER_ACTIVE";
+    public const string PausedByUser = "PAUSED_BY_USER";
+    public const string Disabled = "DISABLED";
+    public const string ConfirmationDenied = "CONFIRMATION_DENIED";
+    public const string ConfirmationTimeout = "CONFIRMATION_TIMEOUT";
+    public const string PolicyBlocked = "POLICY_BLOCKED";
+    public const string Busy = "BUSY";
+    public const string CaptureFailed = "CAPTURE_FAILED";
+    public const string ActionFailed = "ACTION_FAILED";
+    public const string Internal = "INTERNAL";
+}
+
+public sealed class UcaException(string code, string message, bool retryable = false) : Exception(message)
+{
+    public string Code { get; } = code;
+    public bool Retryable { get; } = retryable;
+    /// <summary>Short state excerpt to spare Claude a follow-up observe call.</summary>
+    public string? Context { get; init; }
+}

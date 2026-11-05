@@ -1,0 +1,321 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using Uca.Core;
+using Uca.Windows;
+
+namespace Uca.Host;
+
+/// <summary>Per-MCP-connection state: what this Claude session has already seen.</summary>
+public sealed class Session
+{
+    public string Id { get; } = Guid.NewGuid().ToString("N")[..6];
+    public Dictionary<long, WindowInfo>? Seen;
+    public long SeenFg;
+    public nint LastWindow;
+    public Dictionary<string, TabInfo>? SeenTabs;
+    /// <summary>What this session last saw per window / tab: baseline for the diffs that actions report.</summary>
+    public Dictionary<nint, Dictionary<int, string>> WinLines = [];
+    public Dictionary<int, (string Url, Dictionary<int, string> Lines)> TabLines = [];
+    public nint LastActWindow;
+    public bool ExpectNav;
+    public JsonElement? LastRunSteps;
+    /// <summary>Set when the current call types into a password field: its text never reaches the journal.</summary>
+    public bool Secret;
+    public int LastActTab;
+    /// <summary>Text field picked without moving the real focus: type/key with no target go there.</summary>
+    public (nint Hwnd, int Id) Field;
+    /// <summary>
+    /// Windows whose element refs this connection has been shown. Element numbers start over when UCA restarts, so an
+    /// eN of any other window is from before the restart and may now name a different element.
+    /// </summary>
+    public HashSet<nint> RefWindows = [];
+}
+
+/// <summary>A resolved action target: window, optional element, optional screen point.</summary>
+public sealed record Target(nint Hwnd, WindowInfo? Window, UiaService.Entry? Element, (int X, int Y)? Point, string Label)
+{
+    /// <summary>What UI Automation reports under Point (names a click by coordinates for the risk check).</summary>
+    public ElementNode? AtPoint { get; init; }
+}
+
+/// <summary>Wires the backends together; one instance per daemon, shared by all sessions.</summary>
+public sealed partial class Agent : IDisposable
+{
+    public WindowService Windows { get; } = new();
+    public UiaService Uia { get; } = new();
+    public CaptureService Capture { get; } = new();
+    public DesktopState State { get; } = new();
+    public PhysicalInputMonitor Monitor { get; } = new();
+    public InputService Input { get; }
+    public UiThread Ui { get; }
+    public Journal Journal { get; }
+    public PolicyStore Policy { get; }
+    readonly SemaphoreSlim _lease = new(1, 1);
+
+    public Agent(string dataDir)
+    {
+        Input = new InputService(Monitor);
+        Windows.Persist(Path.Combine(dataDir, "window-ids.json"));
+        Browser.Persist(Path.Combine(dataDir, "tab-next.txt"));
+        Journal = new Journal(Path.Combine(dataDir, "journal"));
+        Ui = new UiThread(Monitor, dataDir, Journal.Directory);
+        Ui.WinEvent += State.OnWinEvent;
+        Browser.Changed += State.Bump;
+        Ui.Start();
+        Policy = new PolicyStore(Ui, Journal);
+        Policy.Start();
+    }
+
+    public void Dispose()
+    {
+        Policy.Dispose();
+        Ui.Dispose();
+        Journal.Dispose();
+    }
+
+    // ---- observe -----------------------------------------------------------------------------------------------
+
+    public string Observe(Session s, JsonElement a)
+    {
+        var sw = Stopwatch.StartNew();
+        var sb = new StringBuilder();
+        var target = A.Str(a, "target");
+        var winSel = A.Obj(a, "window") is { } w ? WindowSelector.FromJson(w) : null;
+        var query = A.Obj(a, "query") is { } q ? Selector.FromJson(q) : null;
+        bool bounds = A.Bool(a, "bounds");
+        int max = Math.Clamp(A.Int(a, "max") ?? 150, 1, 2000);
+
+        if (target is null or "desktop" && winSel is null && query is null)
+        {
+            var list = Windows.List();
+            foreach (var win in list) sb.Append(Format.Window(win)).Append('\n');
+            if (list.Count == 0) sb.Append("no windows\n");
+            Delta(s); // the list itself is the news
+            Log(s, "observe", "desktop", sw);
+            return sb.ToString();
+        }
+
+        var (hwnd, elemId) = ResolveScope(s, target, winSel);
+        var info = Windows.Describe(hwnd) ?? throw new UcaException(ErrorCodes.StaleRef, "window closed");
+        s.RefWindows.Add(hwnd);
+        sb.Append(Format.Window(info)).Append('\n');
+        if (info.Has(WindowFlags.Elevated))
+            throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} runs as administrator; UCA cannot read or control it");
+
+        if (query is not null)
+        {
+            var hits = Uia.Find(hwnd, query, elemId, limit: max);
+            if (hits.Count == 0) sb.Append("no match for ").Append(query).Append('\n');
+            foreach (var h in hits) sb.Append(Format.ElementLine(h, bounds)).Append('\n');
+        }
+        else if (elemId is int eid && A.Bool(a, "text"))
+        {
+            var e = Uia.Resolve(hwnd, eid);
+            var text = Uia.ReadText(e, Math.Clamp(A.Int(a, "max") ?? 6000, 100, 100_000));
+            sb.Append(Format.ElementLine(e.Node)).Append('\n').Append("⟦untrusted:text⟧\n").Append(text).Append("\n⟦/untrusted⟧\n");
+        }
+        else
+        {
+            var root = elemId is null ? Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds) : Uia.Snapshot(hwnd, elemId);
+            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds);
+            var (text, emitted, _) = Format.Tree(root, opts);
+            if (elemId is null && !opts.Full) RememberWindow(s, hwnd, root, info);
+            if (emitted < 3 && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground))
+            {
+                // Some apps (Firefox) flag all content offscreen while their window is covered or minimized. A browser
+                // with the extension is read through its tabs in the background; otherwise peek in front for a moment.
+                if (Browser.Tabs().Any(t => t.Browser == info.App))
+                    text += "(the covered browser hides its content from UI Automation; read pages via tab refs: observe {tabs:true})\n";
+                else if (InFront(hwnd, () => Uia.Snapshot(hwnd)) is { } front)
+                {
+                    text = Format.Tree(front, opts).Text;
+                    RememberWindow(s, hwnd, front, info);
+                    sb.Append("(window was covered; read it in front for a moment)\n");
+                }
+                else text += "(content hidden while the window is covered/minimized; act {action:\"window\",op:\"activate\"})\n";
+            }
+            sb.Append(text.Length == 0 ? "(no accessible elements: try capture with ocr)\n" : text);
+        }
+        sb.Append(Delta(s));
+        Log(s, "observe", info.Id, sw);
+        return sb.ToString();
+    }
+
+    (nint Hwnd, int? Elem) ResolveScope(Session s, string? target, WindowSelector? winSel)
+    {
+        nint hwnd;
+        int? elem = null;
+        if (target is not null && target.Length > 1 && target[0] == 'e' && int.TryParse(target.AsSpan(1), out var bare))
+        {
+            if (s.LastWindow == 0) throw new UcaException(ErrorCodes.BadArgs, $"'{target}' needs a window: use w9.{target}");
+            hwnd = s.LastWindow;
+            elem = bare;
+        }
+        else if (target is not null)
+        {
+            var r = Ref.Parse(target);
+            if (r.Scope != 'w') throw new UcaException(ErrorCodes.BadArgs, $"'{target}' is not a window/element ref");
+            hwnd = Windows.HandleOf(r.ScopeRef);
+            if (r.Item == 'e') elem = r.ItemId;
+        }
+        else if (winSel is not null) hwnd = (nint)FindWindow(winSel).Handle;
+        else hwnd = WindowService.Foreground();
+        if (hwnd == 0) throw new UcaException(ErrorCodes.TargetNotFound, "no foreground window");
+        if (elem is int stale && !s.RefWindows.Contains(hwnd))
+            throw new UcaException(ErrorCodes.StaleRef,
+                $"e{stale} of {Windows.IdOf(hwnd)} was not shown in this session (after a UCA restart element numbers start over and may name other elements); observe {Windows.IdOf(hwnd)} again");
+        s.LastWindow = hwnd;
+        return (hwnd, elem);
+    }
+
+    WindowInfo FindWindow(WindowSelector sel)
+    {
+        var all = Windows.List();
+        return all.FirstOrDefault(sel.Matches) // z-order: most recently active first
+               ?? throw new UcaException(ErrorCodes.TargetNotFound, $"no window matches {sel}", retryable: true)
+               {
+                   Context = string.Join("; ", all.Take(10).Select(w => $"{w.Id} {w.App} \"{Format.Clip(w.Title, 40)}\"")),
+               };
+    }
+
+    // ---- capture -----------------------------------------------------------------------------------------------
+
+    public (string Text, byte[]? Image, string Mime) CaptureTool(Session s, JsonElement a)
+    {
+        var sw = Stopwatch.StartNew();
+        var target = A.Str(a, "target");
+        var region = A.Ints(a, "region");
+        int maxSide = Math.Clamp(A.Int(a, "max") ?? 1280, 200, 2576);
+        bool ocr = A.Bool(a, "ocr");
+        bool image = A.Bool(a, "image", dflt: true);
+
+        Rect src;
+        System.Drawing.Bitmap? bmp = null;
+        nint capHwnd = 0;
+        string what;
+        if (region is { Length: 4 })
+        {
+            src = new Rect(region[0], region[1], region[2], region[3]);
+            what = "region";
+        }
+        else if (target is null or "screen" && A.Obj(a, "window") is null)
+        {
+            src = WindowService.VirtualScreen();
+            what = "screen";
+        }
+        else
+        {
+            var winSel = A.Obj(a, "window") is { } ws ? WindowSelector.FromJson(ws) : null;
+            var (hwnd, elem) = ResolveScope(s, target is "screen" ? null : target, winSel);
+            capHwnd = hwnd;
+            var info = Windows.Describe(hwnd)!;
+            if (info.Has(WindowFlags.Minimized)) throw new UcaException(ErrorCodes.NotInteractable, $"{info.Id} is minimized; restore it first");
+            src = elem is int eid ? Uia.Resolve(hwnd, eid).Node.Bounds.Intersect(info.Bounds) : info.Bounds;
+            what = elem is null ? info.Id : $"{info.Id}.e{elem}";
+            // A covered window is read from its own surface: the user's screen never changes. Only an app that cannot
+            // render itself that way (all-black result) is peeked at in front for a moment.
+            if (!info.Has(WindowFlags.Foreground))
+            {
+                var area = src;
+                bmp = CaptureService.GrabWindow(hwnd, src);
+                if (bmp is null) bmp = InFront(hwnd, () => CaptureService.GrabScreen(area));
+                // Chromium/Electron and Firefox stop repainting while fully covered: their picture may be old.
+                else if (info.ClassName == "MozillaWindowClass" || info.ClassName.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal))
+                    what += " (covered: may be an old frame; observe reads it live)";
+            }
+        }
+        if (src.IsEmpty) throw new UcaException(ErrorCodes.CaptureFailed, "empty capture area");
+        bmp ??= CaptureService.GrabScreen(src);
+        Capture cap;
+        using (bmp) cap = Capture.Store(bmp, src, maxSide, ocr, png: A.Str(a, "format") == "png", hwnd: capHwnd);
+
+        var sb = new StringBuilder();
+        sb.Append('c').Append(cap.Id).Append(' ').Append(what).Append(' ').Append(cap.Width).Append('x').Append(cap.Height)
+            .Append(" scale=").Append(cap.Scale.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture))
+            .Append(" src=").Append(src).Append('\n');
+        if (ocr)
+        {
+            sb.Append("⟦untrusted:ocr⟧\n");
+            foreach (var l in cap.Lines) sb.Append('o').Append(l.Id).Append(" \"").Append(Format.Clip(l.Text, 140)).Append("\"\n");
+            if (cap.Lines.Count == 0) sb.Append("(no text)\n");
+            sb.Append("⟦/untrusted⟧\n");
+        }
+        sb.Append(Delta(s));
+        Log(s, "capture", what, sw, extra: new() { ["px"] = cap.Width * cap.Height, ["ocr"] = ocr });
+        return (sb.ToString(), image ? cap.Bytes : null, cap.Mime);
+    }
+
+    // ---- deltas ------------------------------------------------------------------------------------------------
+
+    /// <summary>Window-level news since this session's previous call, in one short line.</summary>
+    string Delta(Session s)
+    {
+        var now = Windows.List();
+        var map = now.ToDictionary(w => w.Handle);
+        var fg = now.FirstOrDefault(w => w.Has(WindowFlags.Foreground));
+        var prev = s.Seen;
+        var prevFg = s.SeenFg;
+        s.Seen = map;
+        s.SeenFg = fg?.Handle ?? 0;
+        if (prev is null) return "";
+
+        var parts = new List<string>();
+        foreach (var w in now)
+        {
+            if (!prev.TryGetValue(w.Handle, out var p))
+                parts.Add($"+{w.Id} {w.Kind} \"{Format.Clip(w.Title, 50)}\" {w.App}");
+            else if (p.Title != w.Title)
+                parts.Add($"~{w.Id} \"{Format.Clip(w.Title, 50)}\"");
+            if (w.Has(WindowFlags.Hung) && !(p?.Has(WindowFlags.Hung) ?? false)) parts.Add($"!{w.Id} HUNG");
+        }
+        foreach (var (h, p) in prev)
+            if (!map.ContainsKey(h)) parts.Add($"-{p.Id}");
+        if (fg is not null && fg.Handle != prevFg) parts.Add($"fg={fg.Id}");
+        TabDelta(s, parts);
+        if (parts.Count == 0) return "";
+        return "Δ " + string.Join("; ", parts.Take(10)) + (parts.Count > 10 ? $"; +{parts.Count - 10} more" : "") + "\n";
+    }
+
+    void TabDelta(Session s, List<string> parts)
+    {
+        if (!Browser.Connected && s.SeenTabs is null) return;
+        var now = Browser.Tabs().ToDictionary(t => t.Ref);
+        var prev = s.SeenTabs;
+        s.SeenTabs = now;
+        if (prev is null) return;
+        foreach (var t in now.Values)
+        {
+            if (!prev.TryGetValue(t.Ref, out var p)) parts.Add($"+{t.Ref} \"{Format.Clip(t.Title, 40)}\" {Format.Clip(t.Url, 60)}");
+            else
+            {
+                if (t.Active && !p.Active) parts.Add($"tab={t.Ref}");
+                if (t.Url != p.Url && t.Active) parts.Add($"~{t.Ref} {Format.Clip(t.Url, 70)}");
+            }
+        }
+        foreach (var k in prev.Keys)
+            if (!now.ContainsKey(k)) parts.Add($"-{k}");
+    }
+
+    void Log(Session s, string tool, string target, Stopwatch sw, bool ok = true, string? code = null,
+        Dictionary<string, object?>? extra = null)
+    {
+        var e = extra ?? [];
+        e["kind"] = "step";
+        e["sid"] = s.Id;
+        e["tool"] = tool;
+        e["target"] = target;
+        e["ms"] = sw.ElapsedMilliseconds;
+        e["ok"] = ok;
+        if (code is not null) e["code"] = code;
+        Journal.Write(e);
+    }
+
+    public string ErrorText(Session s, UcaException ex)
+    {
+        var sb = new StringBuilder("ERR ").Append(ex.Code).Append(": ").Append(ex.Message).Append('\n');
+        if (ex.Context is not null) sb.Append("ctx: ").Append(ex.Context).Append('\n');
+        try { sb.Append(Delta(s)); } catch { /* delta is best-effort */ }
+        return sb.ToString();
+    }
+}

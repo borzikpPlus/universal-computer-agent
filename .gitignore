@@ -1,0 +1,10 @@
+bin/
+obj/
+.vs/
+*.user
+node_modules/
+extension/dist/
+bench/out/
+*.xpi
+.amo-keys
+.playwright-mcp/
