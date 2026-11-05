@@ -85,6 +85,18 @@ internal static class Native
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageNameW(nint h, uint flags, StringBuilder sb, ref uint size);
     [DllImport("advapi32.dll")] public static extern bool OpenProcessToken(nint process, uint access, out nint token);
     [DllImport("advapi32.dll")] public static extern bool GetTokenInformation(nint token, int cls, out int info, int len, out int retLen);
+    [DllImport("advapi32.dll")] public static extern bool GetTokenInformation(nint token, int cls, nint info, int len, out int retLen);
+    [DllImport("kernel32.dll")] public static extern nint GetCurrentProcess();
+    [DllImport("kernel32.dll")] public static extern bool K32GetProcessMemoryInfo(nint h, out PROCESS_MEMORY_COUNTERS_EX counters, int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_MEMORY_COUNTERS_EX
+    {
+        public int cb;
+        public int PageFaultCount;
+        public nuint PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage,
+            QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage;
+    }
 
     public const int GWL_STYLE = -16, GWL_EXSTYLE = -20;
     public const long WS_POPUP = 0x80000000L, WS_CAPTION = 0x00C00000L, WS_DISABLED = 0x08000000L;
@@ -101,7 +113,7 @@ internal static class Native
     public const nint HWND_TOPMOST = -1, HWND_NOTOPMOST = -2;
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     public const uint TOKEN_QUERY = 0x8;
-    public const int TokenElevation = 20;
+    public const int TokenElevation = 20, TokenUser = 1;
     public const int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77, SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79;
     public const uint PW_RENDERFULLCONTENT = 2;
 

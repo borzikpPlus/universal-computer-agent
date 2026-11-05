@@ -120,6 +120,7 @@ public sealed partial class Agent : IDisposable
 
     public void Dispose()
     {
+        StopSampler();
         ReleaseBurst(Burst.State, notify: false); // a session may still be mid-burst while the daemon shuts down
         Policy.Dispose();
         Ui.Dispose();

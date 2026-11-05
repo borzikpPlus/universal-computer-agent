@@ -112,6 +112,7 @@ static class Daemon
         using var cts = new CancellationTokenSource();
         using var agent = new Agent(Paths.Data);
         agent.RecoverBurst(); // only the mutex owner: nobody else can be mid-burst now
+        agent.StartSampler(); // the daemon's own cost: one sampler per resident process, not per stdio test server
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
             if (e.ExceptionObject is Exception ex) Log.Error(ex, "unhandled");

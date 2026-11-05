@@ -48,6 +48,20 @@ public sealed class UiThread : IDisposable
     /// <summary>Taskbar flashes seen so far (any window's): a refused focus request shows as one. Read as a difference.</summary>
     public int Flashes => Volatile.Read(ref _flashes);
 
+    // Callback counters for the resource sampler. Written only by this thread (plain increments keep the hooks cheap),
+    // read from the sampler's thread: a value one callback behind is fine.
+    long _mouseCalls, _kbdCalls;
+    readonly long[] _winEventCalls = new long[WinEventKinds.Count];
+    /// <summary>Low-level hook callbacks so far (every call, also the ones UCA ignores).</summary>
+    public (long Mouse, long Keyboard) HookCalls => (Volatile.Read(ref _mouseCalls), Volatile.Read(ref _kbdCalls));
+    /// <summary>WinEvent callbacks so far per <see cref="WinEventKinds"/> slot, before any filtering.</summary>
+    public long[] WinEventCalls()
+    {
+        var a = new long[_winEventCalls.Length];
+        for (int i = 0; i < a.Length; i++) a[i] = Volatile.Read(ref _winEventCalls[i]);
+        return a;
+    }
+
     public UiThread(PhysicalInputMonitor monitor, string stateDir, string journalDir)
     {
         _monitor = monitor;
@@ -170,6 +184,7 @@ public sealed class UiThread : IDisposable
 
     unsafe nint MouseHook(int code, nint wParam, nint lParam)
     {
+        _mouseCalls++;
         if (code >= 0)
         {
             var s = (MSLLHOOKSTRUCT*)lParam;
@@ -197,6 +212,7 @@ public sealed class UiThread : IDisposable
 
     unsafe nint KeyboardHook(int code, nint wParam, nint lParam)
     {
+        _kbdCalls++;
         if (code >= 0)
         {
             var s = (KBDLLHOOKSTRUCT*)lParam;
@@ -220,6 +236,7 @@ public sealed class UiThread : IDisposable
     }
     void OnWinEvent(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {
+        _winEventCalls[WinEventKinds.Slot(ev)]++;
         if (ev >= EVENT_OBJECT_CREATE)
         {
             if (idObject != 0 || idChild != 0 || hwnd == 0) return; // window objects only

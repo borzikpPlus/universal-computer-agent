@@ -29,8 +29,13 @@ static class McpTools
         Agent.BeginCallLedger();
         var gap = s.Gaps.Begin(Environment.TickCount64);
         CallToolResult result;
+        agent.CallStarted();
         try { result = await CallCore(agent, s, server, p, args, ct); }
-        finally { s.Gaps.End(Environment.TickCount64); }
+        finally
+        {
+            s.Gaps.End(Environment.TickCount64);
+            agent.CallEnded();
+        }
         try
         {
             var e = CallEntry(s, server, p.Name, args, result, sw.ElapsedMilliseconds);

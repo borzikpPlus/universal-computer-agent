@@ -94,8 +94,15 @@ public sealed class UiaService
         return PollPlan.DelayMs(budget, Environment.TickCount64, lastCheck, typedThere ? lastKeyTick : null);
     }
 
+    /// <summary>Raised with the window and its owner pid before every metered read: the host samples an app before UCA first reads it.</summary>
+    public Action<nint, long>? Touching { get; set; }
+
     /// <summary>Charges the enclosing read to the window's process when disposed: <c>using var meter = Meter(hwnd);</c></summary>
-    Metered Meter(nint hwnd) => new(this, hwnd, Stopwatch.GetTimestamp());
+    Metered Meter(nint hwnd)
+    {
+        Touching?.Invoke(hwnd, Owner(hwnd));
+        return new(this, hwnd, Stopwatch.GetTimestamp());
+    }
 
     readonly struct Metered(UiaService uia, nint hwnd, long start) : IDisposable
     {
