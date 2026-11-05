@@ -135,9 +135,10 @@ public sealed partial class Agent : IDisposable
 
         if (target is null or "desktop" && winSel is null && query is null)
         {
-            // all:true also lists windows hidden to the tray. Internal for now: the schema entry waits for the tool-text owner.
+            // all:true also lists windows hidden to the tray, including app windows never seen visible (an app started
+            // straight to the tray). Internal for now: the schema entry waits for the tool-text owner.
             bool all = A.Bool(a, "all");
-            var list = Windows.List(all, hidden: all);
+            var list = Windows.List(hidden: all, unseen: all);
             sb.Append(Format.Monitors(Windows.Displays.Current().Monitors));
             foreach (var win in list) sb.Append(Format.Window(win)).Append('\n');
             if (list.Count == 0) sb.Append("no windows\n");
@@ -201,7 +202,8 @@ public sealed partial class Agent : IDisposable
                 else note = "(content hidden while the window is covered/minimized; act {action:\"window\",op:\"activate\"})\n";
             }
             if (text.Length > 0) sb.Append(Format.Untrusted("ui", text));
-            sb.Append(note ?? (text.Length == 0 ? "(no accessible elements: try capture with ocr)\n" : ""));
+            // capture refuses hidden windows: no OCR hint for them.
+            sb.Append(note ?? (text.Length == 0 ? info.Has(WindowFlags.Hidden) ? "(no accessible elements)\n" : "(no accessible elements: try capture with ocr)\n" : ""));
         }
         sb.Append(Delta(s));
         Log(s, "observe", info.Id, sw);
@@ -356,7 +358,7 @@ public sealed partial class Agent : IDisposable
     {
         var now = Windows.List(hidden: true); // a window hidden to the tray is news ("w5 hidden"), not gone
         var map = now.ToDictionary(w => w.Handle);
-        var fg = now.FirstOrDefault(w => w.Has(WindowFlags.Foreground));
+        var fg = now.FirstOrDefault(w => w.Has(WindowFlags.Foreground) && !w.Has(WindowFlags.Hidden));
         // Parallel calls of one session: each piece of news goes to exactly one of them.
         lock (s.DeltaLock)
         {

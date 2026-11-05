@@ -11,8 +11,9 @@ public sealed class WindowService
 {
     readonly Lock _idLock = new();
     // Started = the process start time (0 if unreadable): with HWND and PID it tells a long-lived (hidden) window from
-    // a new one that got the same handle value and PID after a restart.
-    readonly Dictionary<nint, (int Id, uint Pid, long Started)> _ids = [];
+    // a new one that got the same handle value and PID after a restart. Seen = listed while visible at least once: only
+    // such windows are tracked once hidden (an observe all:true listing of a never-seen window adds to that answer only).
+    readonly Dictionary<nint, (int Id, uint Pid, long Started, bool Seen)> _ids = [];
     readonly Dictionary<int, nint> _handles = [];
     int _nextId = 1;
     // Keyed by (PID, start time): a PID reused by a new process must not inherit the old one's name or elevation.
@@ -22,15 +23,21 @@ public sealed class WindowService
     public string IdOf(nint hwnd)
     {
         GetWindowThreadProcessId(hwnd, out uint pid);
+        long started = StartTime(pid);
+        bool visible = IsWindowVisible(hwnd);
         lock (_idLock)
         {
             if (_ids.TryGetValue(hwnd, out var e))
             {
-                if (e.Pid == pid) return "w" + e.Id;
-                _handles.Remove(e.Id); // the handle value was reused by another process: the old wN is gone for good
+                if (TrayWindows.SameWindow(e.Pid, e.Started, pid, started))
+                {
+                    if (visible && !e.Seen) { _ids[hwnd] = e with { Seen = true }; ScheduleSave(); }
+                    return "w" + e.Id;
+                }
+                _handles.Remove(e.Id); // the handle value (and maybe the PID) was reused by a new window: the old wN is gone for good
             }
             int id = _nextId++;
-            _ids[hwnd] = (id, pid, StartTime(pid));
+            _ids[hwnd] = (id, pid, started, visible);
             _handles[id] = hwnd;
             ScheduleSave();
             return "w" + id;
@@ -61,9 +68,9 @@ public sealed class WindowService
                     if (!IsWindow(h)) continue;
                     GetWindowThreadProcessId(h, out uint pid);
                     if (pid != (uint)x[1]) continue; // handle reused by another process: a different window
-                    long started = x.Length >= 4 ? x[3] : 0, now = StartTime(pid);
-                    if (started != 0 && now != 0 && started != now) continue; // the PID was reused too
-                    _ids[h] = ((int)x[2], pid, now);
+                    long now = StartTime(pid);
+                    if (!TrayWindows.Restorable(x, pid, now, out bool seen)) continue; // the PID was reused too
+                    _ids[h] = ((int)x[2], pid, now, seen);
                     _handles[(int)x[2]] = h;
                 }
             }
@@ -82,7 +89,7 @@ public sealed class WindowService
     {
         IdState st;
         lock (_idLock)
-            st = new IdState(_nextId, _ids.Where(kv => IsWindow(kv.Key)).Select(kv => new long[] { kv.Key, kv.Value.Pid, kv.Value.Id, kv.Value.Started }).ToList());
+            st = new IdState(_nextId, _ids.Where(kv => IsWindow(kv.Key)).Select(kv => new long[] { kv.Key, kv.Value.Pid, kv.Value.Id, kv.Value.Started, kv.Value.Seen ? 1 : 0 }).ToList());
         try { File.WriteAllText(_stateFile!, System.Text.Json.JsonSerializer.Serialize(st)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // a timer thread: never crash the daemon
     }
@@ -105,7 +112,7 @@ public sealed class WindowService
         GetWindowThreadProcessId(h, out uint now);
         if (now != pid) throw new UcaException(ErrorCodes.StaleRef, $"window {r.ScopeRef} is closed (its handle now belongs to another app); call observe");
         // A ref kept while its window is hidden may be used much later: the PID may have been reused as well.
-        if (started != 0 && StartTime(pid) is var t && t != 0 && t != started)
+        if (started != 0 && !TrayWindows.SameWindow(pid, started, now, StartTime(now)))
             throw new UcaException(ErrorCodes.StaleRef, $"window {r.ScopeRef} is closed (its app restarted); call observe");
         return h;
     }
@@ -129,10 +136,10 @@ public sealed class WindowService
 
     static Rect ToRect(RECT r) => new(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
 
-    /// <param name="all">Also windows that are not listed by default (tool windows, untitled, and with
-    /// <paramref name="hidden"/>, app windows that were never seen visible).</param>
+    /// <param name="all">Also visible windows that are not listed by default (tool windows, untitled, tiny).</param>
     /// <param name="hidden">Also windows hidden to the tray that are tracked (<see cref="TrayWindows.Tracked"/>).</param>
-    public List<WindowInfo> List(bool all = false, bool hidden = false)
+    /// <param name="unseen">With <paramref name="hidden"/>: also hidden app windows never seen visible (observe all:true).</param>
+    public List<WindowInfo> List(bool all = false, bool hidden = false, bool unseen = false)
     {
         var handles = new List<nint>(128);
         EnumWindows((h, _) => { handles.Add(h); return true; }, 0);
@@ -142,7 +149,7 @@ public sealed class WindowService
         foreach (var h in handles)
         {
             (DesktopPlace Place, int Desk) place = default;
-            if (IsWindowVisible(h) ? !IsCandidate(h, all, out place) : !hidden || !HiddenCandidate(h, all)) continue;
+            if (IsWindowVisible(h) ? !IsCandidate(h, all, out place) : !hidden || !HiddenCandidate(h, unseen)) continue;
             var info = Describe(h, fgRoot, monitors, place);
             if (info is not null) result.Add(info);
         }
@@ -166,9 +173,16 @@ public sealed class WindowService
     {
         GetWindowThreadProcessId(h, out uint pid);
         if (pid == _ownPid) return false;
+        // Known = its wN was minted or used while it was visible (an all:true listing alone does not count).
         bool known;
-        lock (_idLock) known = _ids.TryGetValue(h, out var e) && e.Pid == pid;
+        uint ePid = 0;
+        long eStarted = 0;
+        lock (_idLock)
+            if (known = _ids.TryGetValue(h, out var e) && e.Seen) (ePid, eStarted) = (e.Pid, e.Started);
+        known = known && ePid == pid; // the cheap check first: no process handle for a reused window handle
         if (!known && !all) return false; // the cheap exit: hundreds of hidden windows, a few known ones
+        // Same handle and PID after an app restart: a new window, tracked only once it is seen visible.
+        known = known && TrayWindows.SameWindow(ePid, eStarted, pid, StartTime(pid));
         long style = GetWindowLongPtrW(h, GWL_STYLE), ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         return TrayWindows.Tracked(known, all, GetWindow(h, GW_OWNER) != 0, GetWindowTextLengthW(h) > 0, (ex & WS_EX_TOOLWINDOW) != 0,
             (style & (WS_CAPTION | WS_MINIMIZEBOX)) != 0 || (ex & WS_EX_APPWINDOW) != 0, ClassName(h));

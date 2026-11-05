@@ -35,7 +35,8 @@ public sealed partial class Agent
         var sb = new StringBuilder();
         if (s.Seen is { } seen)
         {
-            foreach (var w in Windows.List().Where(w => !seen.ContainsKey(w.Handle) && w.Kind is "dialog" or "app" && !w.Has(WindowFlags.Elevated)).Take(2))
+            // New to this session, or shown from the tray (w5 hidden -> shown): its elements are the evidence either way.
+            foreach (var w in Windows.List().Where(w => !(seen.TryGetValue(w.Handle, out var p) && !p.Has(WindowFlags.Hidden)) && w.Kind is "dialog" or "app" && !w.Has(WindowFlags.Elevated)).Take(2))
             {
                 var root = Uia.SnapshotSettled((nint)w.Handle, w.ClassName, w.Bounds);
                 RememberWindow(s, (nint)w.Handle, root, w);

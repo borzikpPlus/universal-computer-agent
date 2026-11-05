@@ -186,6 +186,7 @@ public sealed partial class Agent
             throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} {info.App} runs as administrator; UCA cannot control it (by design)");
         NotOwnWindow(info);
         if (action != "read") { VirtualDesktops.RefuseAct(info); TrayWindows.RefuseAct(info); } // plan read steps resolve through here too
+        else TrayWindows.RefuseRead(info);
 
         if (query is not null)
         {
@@ -782,9 +783,10 @@ public sealed partial class Agent
                 hwnd = (nint)w.Handle;
             }
             else hwnd = s.LastWindow != 0 ? s.LastWindow : WindowService.Foreground();
+            TrayWindows.RefuseRead(Windows.Describe(hwnd)); // a hidden Electron/Qt tree is not trusted: no match
             return Uia.Find(hwnd, sel, limit: 1).Count;
         }
-        catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound) { return 0; }
+        catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound or ErrorCodes.WindowHidden) { return 0; }
     }
 
     bool RefAlive(Session s, string r)

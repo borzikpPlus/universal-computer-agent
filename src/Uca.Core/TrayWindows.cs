@@ -7,7 +7,7 @@ namespace Uca.Core;
 public static class TrayWindows
 {
     /// <summary>Whether an invisible top-level window is tracked (listed with the Hidden flag).</summary>
-    /// <param name="known">It already has a wN (it was seen while visible, or listed by observe all:true).</param>
+    /// <param name="known">It already has a wN that was minted or used while the window was visible.</param>
     /// <param name="all">observe all:true: also app windows never seen visible (an app started straight to the tray).</param>
     /// <param name="appStyle">Caption, minimize box or WS_EX_APPWINDOW: a main window, not a hidden helper window.</param>
     /// <remarks>Only unowned, titled, non-tool windows: menus, popups and tooltips that apps hide instead of destroying
@@ -17,6 +17,19 @@ public static class TrayWindows
         if (owned || !titled || toolWindow || className is "#32768" or "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
             return false;
         return known || (all && appStyle);
+    }
+
+    /// <summary>Whether a wN entry still names the window that now has its handle: Windows reuses handle values and
+    /// PIDs, so after an app restart the same pair can name a new window. A start time of 0 is unreadable: not compared.</summary>
+    public static bool SameWindow(uint entryPid, long entryStarted, uint pid, long started) =>
+        entryPid == pid && (entryStarted == 0 || started == 0 || entryStarted == started);
+
+    /// <summary>A saved window-ids.json row {handle, pid, id[, started[, seen]]}: whether it still names the window
+    /// that has its handle now. Rows without the seen field come from builds that minted ids for visible windows only.</summary>
+    public static bool Restorable(long[] row, uint pid, long started, out bool seen)
+    {
+        seen = row.Length < 5 || row[4] != 0;
+        return row.Length >= 3 && SameWindow((uint)row[1], row.Length >= 4 ? row[3] : 0, pid, started);
     }
 
     static bool IsQt(string cls) => cls.StartsWith("Qt", StringComparison.Ordinal) && cls.Contains("QWindow", StringComparison.Ordinal);
@@ -33,6 +46,14 @@ public static class TrayWindows
         // Electron/Chromium: whether a hidden renderer still answers truthfully is not verified yet (spike S16).
         if (IsChromium(className)) return (false, "(hidden to tray: not read until the user opens it)\n");
         return (true, "(hidden to tray: read-only; UCA never shows it)\n");
+    }
+
+    /// <summary>Reads outside observe (act read, wait/exists conditions) follow <see cref="ReadPlan"/> too.</summary>
+    public static void RefuseRead(WindowInfo? w)
+    {
+        if (w is not null && w.Has(WindowFlags.Hidden) && !ReadPlan(w.ClassName, w.App).Read)
+            throw new UcaException(ErrorCodes.WindowHidden,
+                $"{w.Id} {w.App} is hidden to the tray and not readable until the user opens it");
     }
 
     /// <summary>Every act needs the window on screen and showing it would interrupt the user: refused.</summary>
@@ -70,7 +91,8 @@ public static class WindowDelta
         }
         foreach (var (h, p) in prev)
             if (!map.Contains(h)) parts.Add($"-{p.Id}");
-        if (fg is not null && fg.Handle != prevFg) parts.Add($"fg={fg.Id}");
+        // A window hiding itself can hold the foreground for a moment: not news, it is not on screen.
+        if (fg is not null && !fg.Has(WindowFlags.Hidden) && fg.Handle != prevFg) parts.Add($"fg={fg.Id}");
         return parts;
     }
 }
