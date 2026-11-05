@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using Uca.Core;
 using static Uca.Windows.Native;
@@ -101,16 +102,36 @@ public sealed class WindowService
         return h;
     }
 
+    /// <summary>Monitors and the display-configuration version that capture refs are stamped with.</summary>
+    public Displays Displays { get; } = new(EnumerateMonitors);
+
+    static List<RawMonitor> EnumerateMonitors()
+    {
+        var list = new List<RawMonitor>(4);
+        EnumDisplayMonitors(0, 0, (hm, _, _, _) =>
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            if (!GetMonitorInfoW(hm, ref mi)) return true;
+            int dpi = GetDpiForMonitor(hm, MDT_EFFECTIVE_DPI, out uint dx, out _) == 0 ? (int)dx : 96;
+            list.Add(new RawMonitor(ToRect(mi.rcMonitor), ToRect(mi.rcWork), dpi, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0));
+            return true;
+        }, 0);
+        return list;
+    }
+
+    static Rect ToRect(RECT r) => new(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+
     public List<WindowInfo> List(bool all = false)
     {
         var handles = new List<nint>(128);
         EnumWindows((h, _) => { handles.Add(h); return true; }, 0);
         var fgRoot = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        var monitors = Displays.Current().Monitors;
         var result = new List<WindowInfo>(32);
         foreach (var h in handles)
         {
             if (!IsCandidate(h, all)) continue;
-            var info = Describe(h, fgRoot);
+            var info = Describe(h, fgRoot, monitors);
             if (info is not null) result.Add(info);
         }
         return result;
@@ -134,7 +155,7 @@ public sealed class WindowService
         return true;
     }
 
-    public WindowInfo? Describe(nint h, nint fgRoot = 0)
+    public WindowInfo? Describe(nint h, nint fgRoot = 0, IReadOnlyList<MonitorInfo>? monitors = null)
     {
         if (!IsWindow(h)) return null;
         GetWindowThreadProcessId(h, out uint pid);
@@ -160,8 +181,12 @@ public sealed class WindowService
         if (IsHungAppWindow(h)) flags |= WindowFlags.Hung;
         if (elevated) flags |= WindowFlags.Elevated;
         if ((ex & WS_EX_TOPMOST) != 0) flags |= WindowFlags.Topmost;
-        return new WindowInfo(IdOf(h), h, (int)pid, app, WindowText(h), cls, kind, Bounds(h),
-            owner != 0 && IsWindowVisible(owner) ? IdOf(owner) : null, flags);
+        var bounds = Bounds(h);
+        // Labelled only with 2+ monitors: a single-monitor desktop reads exactly as before.
+        monitors ??= Displays.Current().Monitors;
+        int monitor = monitors.Count >= 2 && (flags & WindowFlags.Minimized) == 0 ? Displays.MonitorOf(monitors, bounds)?.Number ?? 0 : 0;
+        return new WindowInfo(IdOf(h), h, (int)pid, app, WindowText(h), cls, kind, bounds,
+            owner != 0 && IsWindowVisible(owner) ? IdOf(owner) : null, flags, monitor);
     }
 
     public static Rect Bounds(nint h)

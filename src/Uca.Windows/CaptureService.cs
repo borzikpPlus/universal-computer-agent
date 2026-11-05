@@ -24,6 +24,8 @@ public sealed class Capture
     public required int Height { get; init; }
     /// <summary>The window captured (0 = screen/region): points on the image belong to it even if it is covered.</summary>
     public nint Hwnd { get; init; }
+    /// <summary>Display-configuration version it was taken under: after a monitor, scaling or dock change its points are refused.</summary>
+    public int Display { get; init; }
     public List<OcrLine> Lines { get; set; } = [];
 
     public (int X, int Y) ToScreen(int ix, int iy) =>
@@ -104,7 +106,7 @@ public sealed class CaptureService
     static readonly ImageCodecInfo JpegCodec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
 
     /// <summary>Downscales to maxSide and encodes. JPEG by default: ~10x smaller than PNG, same image-token cost.</summary>
-    public Capture Store(Bitmap src, Rect source, int maxSide, bool ocr, bool png = false, nint hwnd = 0)
+    public Capture Store(Bitmap src, Rect source, int maxSide, bool ocr, bool png = false, nint hwnd = 0, int display = 0)
     {
         double scale = Math.Min(1.0, (double)maxSide / Math.Max(src.Width, src.Height));
         int w = Math.Max(1, (int)(src.Width * scale)), h = Math.Max(1, (int)(src.Height * scale));
@@ -131,7 +133,7 @@ public sealed class CaptureService
         Capture cap;
         lock (_lock)
         {
-            cap = new Capture { Id = _next++, Hwnd = hwnd, Source = source, Scale = scale, Bytes = bytes, Mime = png ? "image/png" : "image/jpeg", Width = w, Height = h };
+            cap = new Capture { Id = _next++, Hwnd = hwnd, Display = display, Source = source, Scale = scale, Bytes = bytes, Mime = png ? "image/png" : "image/jpeg", Width = w, Height = h };
             _captures[cap.Id] = cap;
             if (_captures.Count > 60) _captures.Remove(_captures.Keys.Min());
         }

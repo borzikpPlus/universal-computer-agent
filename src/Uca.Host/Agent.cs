@@ -63,6 +63,8 @@ public sealed record Target(nint Hwnd, WindowInfo? Window, UiaService.Entry? Ele
     public ElementNode? AtPoint { get; init; }
     /// <summary>OCR text at Point (c7.oN targets): also judged by the risk check.</summary>
     public string? PointText { get; init; }
+    /// <summary>Display-configuration version Point was computed under: checked again right before the click.</summary>
+    public int? Display { get; init; }
 }
 
 /// <summary>Wires the backends together; one instance per daemon, shared by all sessions.</summary>
@@ -87,6 +89,8 @@ public sealed partial class Agent : IDisposable
         Journal = new Journal(Path.Combine(dataDir, "journal"));
         Ui = new UiThread(Monitor, dataDir, Journal.Directory);
         Ui.WinEvent += State.OnWinEvent;
+        // Monitor plugged, resolution or dock changed: points from earlier captures no longer map to the screen.
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (_, _) => Windows.Displays.Invalidate();
         Browser.Changed += State.Bump;
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
@@ -116,6 +120,7 @@ public sealed partial class Agent : IDisposable
         if (target is null or "desktop" && winSel is null && query is null)
         {
             var list = Windows.List();
+            sb.Append(Format.Monitors(Windows.Displays.Current().Monitors));
             foreach (var win in list) sb.Append(Format.Window(win)).Append('\n');
             if (list.Count == 0) sb.Append("no windows\n");
             Delta(s); // the list itself is the news
@@ -217,6 +222,8 @@ public sealed partial class Agent : IDisposable
         bool ocr = A.Bool(a, "ocr");
         bool image = A.Bool(a, "image", dflt: true);
 
+        // Stamped before the grab: a display change during it makes the capture stale, never silently valid.
+        var (monitors, display) = Windows.Displays.Current();
         Rect src;
         System.Drawing.Bitmap? bmp = null;
         nint capHwnd = 0;
@@ -231,6 +238,11 @@ public sealed partial class Agent : IDisposable
         {
             src = WindowService.VirtualScreen();
             what = "screen";
+            if (monitors.Count >= 2 && Displays.CaptureMonitor(monitors, LiveBounds(s.LastWindow), LiveBounds(WindowService.Foreground())) is { } m)
+            {
+                src = m.Bounds;
+                what = $"screen m{m.Number} of {monitors.Count}";
+            }
         }
         else
         {
@@ -256,7 +268,7 @@ public sealed partial class Agent : IDisposable
         if (src.IsEmpty) throw new UcaException(ErrorCodes.CaptureFailed, "empty capture area");
         bmp ??= CaptureService.GrabScreen(src);
         Capture cap;
-        using (bmp) cap = Capture.Store(bmp, src, maxSide, ocr, png: A.Str(a, "format") == "png", hwnd: capHwnd);
+        using (bmp) cap = Capture.Store(bmp, src, maxSide, ocr, png: A.Str(a, "format") == "png", hwnd: capHwnd, display: display);
 
         var sb = new StringBuilder();
         sb.Append('c').Append(cap.Id).Append(' ').Append(what).Append(' ').Append(cap.Width).Append('x').Append(cap.Height)
@@ -273,6 +285,8 @@ public sealed partial class Agent : IDisposable
         Log(s, "capture", what, sw, extra: new() { ["px"] = cap.Width * cap.Height, ["ocr"] = ocr });
         return (sb.ToString(), image ? cap.Bytes : null, cap.Mime);
     }
+
+    Rect? LiveBounds(nint h) => h != 0 && Windows.Describe(h) is { } w && !w.Has(WindowFlags.Minimized) ? w.Bounds : null;
 
     // ---- deltas ------------------------------------------------------------------------------------------------
 

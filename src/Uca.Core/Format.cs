@@ -49,6 +49,7 @@ public static class Format
         sb.Append(w.Id).Append(' ').Append(w.Kind).Append(" \"").Append(Clip(w.Title, 90)).Append("\" ").Append(w.App);
         if (w.Has(WindowFlags.Minimized)) sb.Append(" min");
         else sb.Append(' ').Append(w.Bounds);
+        if (w.Monitor > 0) sb.Append(" m").Append(w.Monitor);
         if (w.OwnerId is not null) sb.Append(" owner=").Append(w.OwnerId);
         if (w.Has(WindowFlags.Foreground)) sb.Append(" fg");
         if (w.Has(WindowFlags.Maximized)) sb.Append(" max");
@@ -56,6 +57,20 @@ public static class Format
         if (w.Has(WindowFlags.Hung)) sb.Append(" HUNG");
         if (w.Has(WindowFlags.Elevated)) sb.Append(" admin(no-access)");
         if (w.Has(WindowFlags.Topmost)) sb.Append(" top");
+        return sb.ToString();
+    }
+
+    /// <summary>Monitor header for the window list: empty with a single monitor (output unchanged).</summary>
+    public static string Monitors(IReadOnlyList<MonitorInfo> monitors)
+    {
+        if (monitors.Count < 2) return "";
+        var sb = new StringBuilder();
+        foreach (var m in monitors)
+        {
+            sb.Append('m').Append(m.Number).Append(' ').Append(m.Bounds).Append(' ').Append(m.Dpi).Append("dpi");
+            if (m.Primary) sb.Append(" primary");
+            sb.Append('\n');
+        }
         return sb.ToString();
     }
 
