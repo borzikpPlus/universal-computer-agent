@@ -140,21 +140,47 @@ public static class BinStore
 
     public static string Prev(string bin) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(bin)) + ".prev";
 
+    /// <summary>Written beside bin.prev once the snapshot is complete: an interrupted one is a mix of two versions.</summary>
+    public static string PrevComplete(string bin) => Prev(bin) + ".complete";
+
     /// <summary>
     /// Whether installing from src onto bin should first keep bin as bin.prev: not when src is bin (nothing changes)
-    /// or bin.prev itself (the snapshot would overwrite the very files being installed), nor when bin is empty.
+    /// or bin.prev itself (the snapshot would overwrite the very files being installed), nor when bin is empty, nor
+    /// when bin already holds this build (a reinstall would overwrite the real previous version with it).
     /// </summary>
     public static bool ShouldKeepPrevious(string src, string bin) =>
-        !Same(src, bin) && !Same(src, Prev(bin)) && File.Exists(Path.Combine(bin, Exe));
+        !Same(src, bin) && !Same(src, Prev(bin)) && File.Exists(Path.Combine(bin, Exe)) && !Holds(bin, src);
 
-    public static void KeepPrevious(string bin) => Mirror(bin, Prev(bin), prune: true);
+    public static void KeepPrevious(string bin)
+    {
+        var done = PrevComplete(bin);
+        File.Delete(done);
+        Mirror(bin, Prev(bin), prune: true);
+        File.WriteAllText(done, DateTime.Now.ToString("O"));
+    }
 
-    /// <summary>False, with nothing touched, when there is no previous version to go back to.</summary>
+    /// <summary>False, with nothing touched, when there is no complete previous version to go back to.</summary>
     public static bool Rollback(string bin)
     {
         var prev = Prev(bin);
-        if (!File.Exists(Path.Combine(prev, Exe))) return false;
+        if (!File.Exists(PrevComplete(bin)) || !File.Exists(Path.Combine(prev, Exe))) return false;
         Mirror(prev, bin, prune: true);
+        return true;
+    }
+
+    /// <summary>
+    /// Whether every file of src is already in bin, same size and last-write time (File.Copy keeps the time): the
+    /// same build installed again.
+    /// </summary>
+    static bool Holds(string bin, string src)
+    {
+        foreach (var f in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(src, f);
+            if (Path.GetFileName(rel).Contains(Aside)) continue;
+            FileInfo a = new(f), b = new(Path.Combine(bin, rel));
+            if (!b.Exists || a.Length != b.Length || a.LastWriteTimeUtc != b.LastWriteTimeUtc) return false;
+        }
         return true;
     }
 

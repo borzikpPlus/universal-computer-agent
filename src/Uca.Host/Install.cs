@@ -45,14 +45,20 @@ static class Install
             else if (!inPlace)
             {
                 // The version being replaced worked well enough to be installed: keep it for `install --rollback`.
-                if (kept = BinStore.ShouldKeepPrevious(src, bin)) BinStore.KeepPrevious(bin);
+                if (BinStore.ShouldKeepPrevious(src, bin))
+                    try { BinStore.KeepPrevious(bin); kept = true; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // The snapshot is a safety net, not the install: go ahead without it.
+                        Console.WriteLine($"warning: previous version not kept ({ex.Message}); `install --rollback` may have nothing to restore");
+                    }
                 BinStore.Mirror(src, bin, prune: false);
             }
         }
         finally { File.Delete(Paths.UpdatingFlag); }
         if (rollback && !restored)
         {
-            Console.WriteLine($"nothing to roll back to: {BinStore.Prev(bin)} has no {BinStore.Exe}");
+            Console.WriteLine($"nothing to roll back to: no complete previous version in {BinStore.Prev(bin)}");
             Pause(own);
             return 1;
         }

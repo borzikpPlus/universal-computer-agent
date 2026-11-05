@@ -97,6 +97,12 @@ public sealed class InputService(PhysicalInputMonitor monitor)
     public void Release(ushort vk)
     {
         if (vk == VkLeftButton) { Send([Mouse(MOUSEEVENTF_LEFTUP)]); Burst?.KeyUp(vk); }
+        else if (vk is 0x12 or 0xA4 or 0xA5)
+        {
+            // A lone Alt-up opens the focused app's menu bar: a key in between (0xFF, mapped to nothing) prevents it.
+            Send([Key(0xFF, up: false), Key(0xFF, up: true), Key(vk, up: true, IsExtended(vk))]);
+            Burst?.KeyUp(vk);
+        }
         else KeyDownUp(vk, down: false);
     }
 

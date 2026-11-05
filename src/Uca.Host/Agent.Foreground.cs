@@ -146,7 +146,7 @@ public sealed partial class Agent
     {
         if (Windows.Describe(h) is not { } w || w.Has(WindowFlags.Topmost)) return false;
         Burst.Pin(h, w.Pid);
-        if (Windows.PinOnTop(h)) return true;
+        if (Windows.PinOnTop(h, w)) return true;
         Burst.Unpin(h);
         return false;
     }
@@ -163,6 +163,7 @@ public sealed partial class Agent
     /// </summary>
     public void RecoverBurst()
     {
+        if (_burstFile is null) return;
         var left = BurstRecord.Load(_burstFile);
         if (left.IsEmpty) return;
         Host.Log.Write($"recovering after a crash mid-burst: {left.Serialize().ReplaceLineEndings("; ")}");

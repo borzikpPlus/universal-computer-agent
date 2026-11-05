@@ -78,7 +78,7 @@ static class Program
     /// <summary>Self-contained server on stdio (tests, or when the daemon split is unwanted).</summary>
     static int RunStdio()
     {
-        using var agent = new Agent(Paths.Data);
+        using var agent = new Agent(Paths.Data, burstOnDisk: false);
         var session = new Session();
         var transport = new StdioServerTransport("uca", NullLoggerFactory.Instance);
         var server = McpServer.Create(transport, McpTools.Options(agent, session), NullLoggerFactory.Instance);

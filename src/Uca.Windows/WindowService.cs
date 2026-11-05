@@ -273,9 +273,9 @@ public sealed class WindowService
     /// Keeps the user's window above everything while another window takes keyboard focus behind it. Only ordinary
     /// app windows that are not topmost already; false = not pinned (the caller then has nothing to undo).
     /// </summary>
-    public bool PinOnTop(nint h)
+    public bool PinOnTop(nint h, WindowInfo w)
     {
-        if (Describe(h) is not { Kind: "app" or "dialog" } w || w.ClassName is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
+        if (w is not { Kind: "app" or "dialog" } || w.ClassName is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
             || w.Has(WindowFlags.Topmost) || w.Has(WindowFlags.Minimized) || w.Has(WindowFlags.Elevated)) return false;
         return SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }

@@ -237,7 +237,34 @@ public class BinStoreTests : TempDirTest
         Assert.False(BinStore.Rollback(Bin));
         Put(Path.Combine(BinStore.Prev(Bin), "half.dll"), "no exe here"); // an interrupted snapshot is no version either
         Assert.False(BinStore.Rollback(Bin));
+        Version(BinStore.Prev(Bin), "0"); // nor one cut off after the exe was copied: no completion mark
+        Assert.False(BinStore.Rollback(Bin));
         Assert.Equal(before, Snapshot(Bin));
+    }
+
+    [Fact]
+    public void ReinstallingTheSameBuildKeepsTheRealPreviousVersion()
+    {
+        Version(Bin, "1");
+        var v1 = Snapshot(Bin);
+        Version(Build, "2");
+        foreach (var _ in new[] { 1, 2 }) // install v2, then install v2 again
+        {
+            if (BinStore.ShouldKeepPrevious(Build, Bin)) BinStore.KeepPrevious(Bin);
+            BinStore.Mirror(Build, Bin, prune: false);
+        }
+        Assert.False(BinStore.ShouldKeepPrevious(Build, Bin));
+        Assert.True(BinStore.Rollback(Bin));
+        Assert.Equal(v1, Snapshot(Bin));
+    }
+
+    [Fact]
+    public void ARebuildIsANewVersionEvenWithTheSameSizes()
+    {
+        Version(Bin, "1");
+        Version(Build, "1");
+        File.SetLastWriteTimeUtc(Path.Combine(Build, BinStore.Exe), DateTime.UtcNow.AddMinutes(1));
+        Assert.True(BinStore.ShouldKeepPrevious(Build, Bin));
     }
 
     [Fact]
@@ -248,6 +275,7 @@ public class BinStoreTests : TempDirTest
         Assert.False(BinStore.ShouldKeepPrevious(Bin, Bin));
         Assert.False(BinStore.ShouldKeepPrevious(Bin + Path.DirectorySeparatorChar, Bin));
         Assert.False(BinStore.ShouldKeepPrevious(BinStore.Prev(Bin), Bin)); // would overwrite the files being installed
+        Version(Build, "22"); // another length: file times written moments apart can be equal
         Assert.True(BinStore.ShouldKeepPrevious(Build, Bin));
     }
 
