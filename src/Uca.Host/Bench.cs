@@ -56,14 +56,14 @@ static class Bench
                 int lost = fullLines.Keys.Count(k => !visLines.ContainsKey(k));
                 var findSel = new Selector { Role = "button" };
                 var find = Time(5, () => uia.Find(h, findSel, limit: 500));
-                sb.Append(inv, $"| {app} | {UiaService.Count(root!)} | {full.P50:0} | {bounded.P50:0} | {UiaService.Count(vis!)} | {lines} | {lost} | {text.Length} | {text.Length / 3.5:0} | {find.P50:0} |\n");
+                sb.Append(inv, $"| {app} | {UiaService.Count(root!)} | {full.P50:0} | {bounded.P50:0} | {UiaService.Count(vis!)} | {lines} | {lost} | {text.Length} | {Tokens.Estimate(text)} | {find.P50:0} |\n");
             }
             catch (Exception ex)
             {
                 sb.Append($"| {app} | error: {ex.GetType().Name} {Format.Clip(ex.Message, 60)} |||||||||\n");
             }
         }
-        sb.Append("\n~tokens = chars/3.5 (rough estimate for mixed ru/en text).\n\n");
+        sb.Append("\n~tokens = per-script estimate (Tokens.Estimate: Latin, Cyrillic, symbols).\n\n");
 
         // 3. Capture
         sb.Append("## Capture\n");
