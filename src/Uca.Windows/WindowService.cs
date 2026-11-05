@@ -10,7 +10,9 @@ namespace Uca.Windows;
 public sealed class WindowService
 {
     readonly Lock _idLock = new();
-    readonly Dictionary<nint, (int Id, uint Pid)> _ids = [];
+    // Started = the process start time (0 if unreadable): with HWND and PID it tells a long-lived (hidden) window from
+    // a new one that got the same handle value and PID after a restart.
+    readonly Dictionary<nint, (int Id, uint Pid, long Started)> _ids = [];
     readonly Dictionary<int, nint> _handles = [];
     int _nextId = 1;
     // Keyed by (PID, start time): a PID reused by a new process must not inherit the old one's name or elevation.
@@ -28,7 +30,7 @@ public sealed class WindowService
                 _handles.Remove(e.Id); // the handle value was reused by another process: the old wN is gone for good
             }
             int id = _nextId++;
-            _ids[hwnd] = (id, pid);
+            _ids[hwnd] = (id, pid, StartTime(pid));
             _handles[id] = hwnd;
             ScheduleSave();
             return "w" + id;
@@ -59,7 +61,9 @@ public sealed class WindowService
                     if (!IsWindow(h)) continue;
                     GetWindowThreadProcessId(h, out uint pid);
                     if (pid != (uint)x[1]) continue; // handle reused by another process: a different window
-                    _ids[h] = ((int)x[2], pid);
+                    long started = x.Length >= 4 ? x[3] : 0, now = StartTime(pid);
+                    if (started != 0 && now != 0 && started != now) continue; // the PID was reused too
+                    _ids[h] = ((int)x[2], pid, now);
                     _handles[(int)x[2]] = h;
                 }
             }
@@ -78,7 +82,7 @@ public sealed class WindowService
     {
         IdState st;
         lock (_idLock)
-            st = new IdState(_nextId, _ids.Where(kv => IsWindow(kv.Key)).Select(kv => new long[] { kv.Key, kv.Value.Pid, kv.Value.Id }).ToList());
+            st = new IdState(_nextId, _ids.Where(kv => IsWindow(kv.Key)).Select(kv => new long[] { kv.Key, kv.Value.Pid, kv.Value.Id, kv.Value.Started }).ToList());
         try { File.WriteAllText(_stateFile!, System.Text.Json.JsonSerializer.Serialize(st)); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // a timer thread: never crash the daemon
     }
@@ -89,16 +93,20 @@ public sealed class WindowService
         if (r.Scope != 'w') throw new UcaException(ErrorCodes.BadArgs, $"'{windowRef}' is not a window ref");
         nint h;
         uint pid;
+        long started;
         lock (_idLock)
         {
             if (!_handles.TryGetValue(r.ScopeId, out h) || !_ids.TryGetValue(h, out var e) || e.Id != r.ScopeId)
                 throw new UcaException(ErrorCodes.StaleRef, $"unknown window {r.ScopeRef}; call observe");
-            pid = e.Pid;
+            (pid, started) = (e.Pid, e.Started);
         }
         if (!IsWindow(h)) throw new UcaException(ErrorCodes.StaleRef, $"window {r.ScopeRef} is closed");
         // Windows reuses handle values: after the window closed, the same number may name another app's window.
         GetWindowThreadProcessId(h, out uint now);
         if (now != pid) throw new UcaException(ErrorCodes.StaleRef, $"window {r.ScopeRef} is closed (its handle now belongs to another app); call observe");
+        // A ref kept while its window is hidden may be used much later: the PID may have been reused as well.
+        if (started != 0 && StartTime(pid) is var t && t != 0 && t != started)
+            throw new UcaException(ErrorCodes.StaleRef, $"window {r.ScopeRef} is closed (its app restarted); call observe");
         return h;
     }
 
@@ -121,7 +129,10 @@ public sealed class WindowService
 
     static Rect ToRect(RECT r) => new(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
 
-    public List<WindowInfo> List(bool all = false)
+    /// <param name="all">Also windows that are not listed by default (tool windows, untitled, and with
+    /// <paramref name="hidden"/>, app windows that were never seen visible).</param>
+    /// <param name="hidden">Also windows hidden to the tray that are tracked (<see cref="TrayWindows.Tracked"/>).</param>
+    public List<WindowInfo> List(bool all = false, bool hidden = false)
     {
         var handles = new List<nint>(128);
         EnumWindows((h, _) => { handles.Add(h); return true; }, 0);
@@ -130,7 +141,8 @@ public sealed class WindowService
         var result = new List<WindowInfo>(32);
         foreach (var h in handles)
         {
-            if (!IsCandidate(h, all, out var place)) continue;
+            (DesktopPlace Place, int Desk) place = default;
+            if (IsWindowVisible(h) ? !IsCandidate(h, all, out place) : !hidden || !HiddenCandidate(h, all)) continue;
             var info = Describe(h, fgRoot, monitors, place);
             if (info is not null) result.Add(info);
         }
@@ -148,6 +160,26 @@ public sealed class WindowService
         // Asked last and once: for a shell-cloaked window it calls into Explorer.
         place = VirtualDesktopProbe.Place(h);
         return place.Place != DesktopPlace.Hidden;
+    }
+
+    bool HiddenCandidate(nint h, bool all)
+    {
+        GetWindowThreadProcessId(h, out uint pid);
+        if (pid == _ownPid) return false;
+        bool known;
+        lock (_idLock) known = _ids.TryGetValue(h, out var e) && e.Pid == pid;
+        if (!known && !all) return false; // the cheap exit: hundreds of hidden windows, a few known ones
+        long style = GetWindowLongPtrW(h, GWL_STYLE), ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        return TrayWindows.Tracked(known, all, GetWindow(h, GW_OWNER) != 0, GetWindowTextLengthW(h) > 0, (ex & WS_EX_TOOLWINDOW) != 0,
+            (style & (WS_CAPTION | WS_MINIMIZEBOX)) != 0 || (ex & WS_EX_APPWINDOW) != 0, ClassName(h));
+    }
+
+    static long StartTime(uint pid)
+    {
+        var h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == 0) return 0;
+        try { return GetProcessTimes(h, out long started, out _, out _, out _) ? started : 0; }
+        finally { CloseHandle(h); }
     }
 
     bool Listable(nint h)
@@ -189,12 +221,15 @@ public sealed class WindowService
         if (IsHungAppWindow(h)) flags |= WindowFlags.Hung;
         if (elevated) flags |= WindowFlags.Elevated;
         if ((ex & WS_EX_TOPMOST) != 0) flags |= WindowFlags.Topmost;
-        var (place, desk) = known ?? VirtualDesktopProbe.Place(h);
+        bool hidden = !IsWindowVisible(h);
+        if (hidden) flags |= WindowFlags.Hidden;
+        // A hidden window is on no desktop: no cloak to ask Explorer about.
+        var (place, desk) = known ?? (hidden ? (DesktopPlace.Current, 0) : VirtualDesktopProbe.Place(h));
         if (place == DesktopPlace.Other) flags |= WindowFlags.OtherDesktop;
         var bounds = Bounds(h);
         // Labelled only with 2+ monitors: a single-monitor desktop reads exactly as before.
         monitors ??= Displays.Current().Monitors;
-        int monitor = monitors.Count >= 2 && (flags & WindowFlags.Minimized) == 0 ? Displays.MonitorOf(monitors, bounds)?.Number ?? 0 : 0;
+        int monitor = monitors.Count >= 2 && (flags & (WindowFlags.Minimized | WindowFlags.Hidden)) == 0 ? Displays.MonitorOf(monitors, bounds)?.Number ?? 0 : 0;
         return new WindowInfo(IdOf(h), h, (int)pid, app, WindowText(h), cls, kind, bounds,
             owner != 0 && IsWindowVisible(owner) ? IdOf(owner) : null, flags, monitor) { Desktop = desk };
     }

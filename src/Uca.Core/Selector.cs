@@ -112,6 +112,8 @@ public sealed class WindowSelector
     public string? Title { get; init; }
     public string? TitleContains { get; init; }
     public string? Class { get; init; }
+    /// <summary>Also match windows hidden to the tray; without it they match nothing (as before they were tracked).</summary>
+    public bool Hidden { get; init; }
 
     public static WindowSelector? FromJson(JsonElement e)
     {
@@ -123,6 +125,7 @@ public sealed class WindowSelector
             Title = S("title"),
             TitleContains = S("title~"),
             Class = S("class"),
+            Hidden = e.TryGetProperty("hidden", out var hv) && hv.ValueKind == JsonValueKind.True,
         };
         return ws.Process is null && ws.Title is null && ws.TitleContains is null && ws.Class is null ? null : ws;
     }
@@ -131,9 +134,10 @@ public sealed class WindowSelector
         (Process is null || string.Equals(w.App, Process, StringComparison.OrdinalIgnoreCase)) &&
         (Title is null || string.Equals(w.Title, Title, StringComparison.OrdinalIgnoreCase)) &&
         (TitleContains is null || w.Title.Contains(TitleContains, StringComparison.OrdinalIgnoreCase)) &&
-        (Class is null || string.Equals(w.ClassName, Class, StringComparison.OrdinalIgnoreCase));
+        (Class is null || string.Equals(w.ClassName, Class, StringComparison.OrdinalIgnoreCase)) &&
+        (Hidden || !w.Has(WindowFlags.Hidden));
 
     public override string ToString() =>
-        "{" + string.Join(",", new[] { ("process", Process), ("title", Title), ("title~", TitleContains), ("class", Class) }
+        "{" + string.Join(",", new[] { ("process", Process), ("title", Title), ("title~", TitleContains), ("class", Class), ("hidden", Hidden ? "true" : null) }
             .Where(p => p.Item2 is not null).Select(p => $"{p.Item1}:{p.Item2}")) + "}";
 }

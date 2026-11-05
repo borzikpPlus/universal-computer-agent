@@ -11,6 +11,7 @@ public static class ErrorCodes
     public const string AppHung = "APP_HUNG";
     public const string ElevatedTarget = "ELEVATED_TARGET";
     public const string OtherDesktop = "OTHER_DESKTOP";
+    public const string WindowHidden = "WINDOW_HIDDEN";
     public const string Timeout = "TIMEOUT";
     public const string Cancelled = "CANCELLED";
     public const string UserActive = "USER_ACTIVE";

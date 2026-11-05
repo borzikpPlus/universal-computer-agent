@@ -87,7 +87,7 @@ internal static class Native
     [DllImport("advapi32.dll")] public static extern bool GetTokenInformation(nint token, int cls, out int info, int len, out int retLen);
 
     public const int GWL_STYLE = -16, GWL_EXSTYLE = -20;
-    public const long WS_POPUP = 0x80000000L, WS_CAPTION = 0x00C00000L, WS_DISABLED = 0x08000000L;
+    public const long WS_POPUP = 0x80000000L, WS_CAPTION = 0x00C00000L, WS_MINIMIZEBOX = 0x00020000L, WS_DISABLED = 0x08000000L;
     public const long WS_EX_TOOLWINDOW = 0x80, WS_EX_TOPMOST = 0x8, WS_EX_NOACTIVATE = 0x08000000L, WS_EX_APPWINDOW = 0x40000;
     public const uint GW_OWNER = 4, GW_HWNDPREV = 3;
     public const uint GA_ROOT = 2, GA_ROOTOWNER = 3;
