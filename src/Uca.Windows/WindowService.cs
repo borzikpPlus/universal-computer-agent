@@ -208,6 +208,23 @@ public sealed class WindowService
     /// <summary>Where the window is right now; null when it is gone or minimized (nothing of it can be clicked).</summary>
     public static Rect? LiveBounds(nint h) => IsWindow(h) && !IsIconic(h) ? Bounds(h) : null;
 
+    /// <summary>Restored rect of a (minimized) window in screen coordinates; null when the placement cannot be read.</summary>
+    public Rect? RestoredBounds(nint h)
+    {
+        var wp = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
+        if (!GetWindowPlacement(h, ref wp)) return null;
+        var r = ToRect(wp.rcNormalPosition);
+        return r.IsEmpty ? null : QuietRead.FromWorkspace(r, Displays.Current().Monitors);
+    }
+
+    /// <summary>A UWP frame still hosts its CoreWindow; Windows detaches it while the app is suspended (minimized).</summary>
+    public static bool HostsCoreWindow(nint frame)
+    {
+        bool found = false;
+        EnumChildWindows(frame, (c, _) => !(found = ClassName(c) == "Windows.UI.Core.CoreWindow"), 0);
+        return found;
+    }
+
     /// <summary>UWP apps live inside ApplicationFrameHost; report the real app (calculatorapp, systemsettings…).</summary>
     string? HostedAppName(nint frame)
     {

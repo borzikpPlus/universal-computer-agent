@@ -3,15 +3,15 @@
   "fixtures": {
     "canvas-sparse": 74,
     "electron-partial": 37,
-    "firefox-covered": 17,
+    "firefox-covered": 35,
     "ide-3k": 1278,
-    "minimized-chromium": 38,
-    "minimized-qt": 7,
-    "minimized-win32": 11,
+    "minimized-chromium": 221,
+    "minimized-qt": 517,
+    "minimized-win32": 88,
     "owner-drawn": 56,
     "qt-chat": 576,
     "qt-hidden": 12,
     "terminal": 103,
-    "uwp-minimized": 8
+    "uwp-minimized": 18
   }
 }

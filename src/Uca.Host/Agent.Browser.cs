@@ -60,7 +60,14 @@ public sealed partial class Agent
     {
         var target = A.Str(a, "target");
         if (IsTabRef(target, out var r)) return await ObserveTab(s, r, a, ct);
-        var text = await Task.Run(() => Observe(s, a), ct);
+        string? page = null;
+        var text = await Task.Run(() => Observe(s, a, out page), ct);
+        if (page is not null)
+        {
+            // A covered Firefox hides its content from UI Automation: its page answers through the bridge instead.
+            try { text += await ObserveTab(s, Ref.Parse(page), a, ct); }
+            catch (UcaException) { /* the note already points at tab refs */ }
+        }
         if (target is null or "desktop" && A.Obj(a, "window") is null && A.Obj(a, "query") is null && Browser.Connected)
             text += TabsSection(A.Bool(a, "tabs"));
         return text;

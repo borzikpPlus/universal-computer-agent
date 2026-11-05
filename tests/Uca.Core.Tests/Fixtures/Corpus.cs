@@ -5,13 +5,47 @@ namespace Uca.Core.Tests;
 /// <summary>One synthetic window as observe would see it: framework-shaped tree, generated text only.</summary>
 public sealed record Fixture(string Name, WindowInfo Window, ElementNode Root)
 {
-    /// <summary>What a default observe of the window costs: window line plus the interactive tree (see Agent.Observe).</summary>
-    public string Render(TreeOptions? o = null) =>
-        Format.Window(Window) + "\n" + Format.Tree(Root, o ?? new TreeOptions(Viewport: Window.Bounds)).Text;
+    /// <summary>Minimized: the restored rect GetWindowPlacement reports (screen coordinates).</summary>
+    public Rect? Restored { get; init; }
+    /// <summary>UWP frame whose CoreWindow Windows detached while the app is suspended.</summary>
+    public bool Suspended { get; init; }
+
+    /// <summary>
+    /// What a default observe of the window costs: window line plus the interactive tree, read the way Agent.Observe
+    /// reads it (<see cref="QuietRead"/>: viewport and label of a minimized window, note of a covered one).
+    /// </summary>
+    public string Render(TreeOptions? o = null)
+    {
+        var read = QuietRead.Read(Window, new FixtureReader(this));
+        var body = QuietRead.Render(Window, read, o ?? new TreeOptions(), bridge: false, lastSeen: null);
+        return Format.Window(Window) + "\n" + (body.Hidden ? body.Text : read.Note + body.Tree);
+    }
 
     public int NodeCount => 1 + Root.Descendants().Count();
 
     public override string ToString() => Name;
+}
+
+/// <summary>The platform side of a fixture: counts the UI Automation calls a read makes.</summary>
+public sealed class FixtureReader(Fixture f) : IQuietReader
+{
+    public int UiaCalls { get; private set; }
+    public Rect? Viewport { get; private set; }
+    public bool HostsCoreWindow() => !f.Suspended; // a Win32 child-window lookup, not UIA
+    public Rect? RestoredBounds() => f.Restored;
+
+    public IReadOnlyList<Rect> RootRects()
+    {
+        UiaCalls++;
+        return [f.Root.Bounds, .. f.Root.Children.Select(c => c.Bounds)];
+    }
+
+    public ElementNode Snapshot(Rect? viewport)
+    {
+        UiaCalls++;
+        Viewport = viewport;
+        return f.Root;
+    }
 }
 
 /// <summary>
@@ -168,7 +202,7 @@ public static class Corpus
                 menus.Select((m, i) => N("menuitem", m, new(-31992 + i * 50, -31969, 48, 20), ElementFlags.CanExpand | ElementFlags.Collapsed))),
             N("doc", "Text editor", new(-31992, -31949, 944, 560), Field, value: "draft line one\ndraft line two"),
             N("status", "", new(-31992, -31389, 944, 22), kids: [T("Ln 1, Col 1", new(-31700, -31389, 100, 22)), T("UTF-8", new(-31500, -31389, 60, 22))]),
-        ]));
+        ])) with { Restored = new(300, 200, 960, 640) };
     }
 
     /// <summary>Qt iconic window: the window rect says -32000, its elements still report the restored position (C2).</summary>
@@ -182,7 +216,7 @@ public static class Corpus
             N("list", "Messages", new(600, 180, 1000, 905), kids: Messages(30, 620, 1085)),
             N("edit", "Write a message…", new(640, 1100, 800, 50), Field),
             B("Send", new(1500, 1100, 40, 40)),
-        ]));
+        ])) with { Restored = new(100, 100, 1500, 1125) };
     }
 
     /// <summary>Chromium iconic window: elements collapse to the screen origin, some with zero size (C2).</summary>
@@ -198,7 +232,7 @@ public static class Corpus
                 N("doc", "Dashboard", new(0, 0, 1280, 800), ElementFlags.ReadOnly, kids:
                     Enumerable.Range(0, 24).Select(i => i % 2 == 0 ? B($"Widget {i}", new(0, 0, 200, 120)) : T($"Metric {i}: 0.{i}", new(0, 0, 200, 24)))),
             ]),
-        ]));
+        ])) with { Restored = new(200, 150, 1280, 800) };
     }
 
     /// <summary>Minimized UWP: the frame survives, the suspended CoreWindow exposes nothing.</summary>
@@ -209,7 +243,7 @@ public static class Corpus
         [
             N("titlebar", "Converter", MinRect, kids: [B("Minimize", MinRect), B("Maximize", MinRect), B("Close", MinRect)]),
             N("pane", "Converter", MinRect, cls: "Windows.UI.Core.CoreWindow"),
-        ]));
+        ])) with { Suspended = true };
     }
 
     /// <summary>Qt window hidden to the tray: addressable, but the root has no children (C3).</summary>

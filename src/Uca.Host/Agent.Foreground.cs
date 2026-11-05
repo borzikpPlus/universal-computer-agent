@@ -204,24 +204,4 @@ public sealed partial class Agent
             await Task.Delay(100, ct);
         }
     }
-
-    /// <summary>
-    /// Read-only peek at a covered window (some apps render nothing while covered): brief burst, user's window put back.
-    /// Returns null when it could not be done quickly without disturbing the user.
-    /// </summary>
-    T? InFront<T>(nint hwnd, Func<T> read) where T : class
-    {
-        if (Ui.ControlDisabled || Windows.Describe(hwnd)?.Has(WindowFlags.OtherDesktop) == true || !_lease.Wait(2000)) return null;
-        try
-        {
-            return Foreground(() =>
-            {
-                Windows.Activate(hwnd, Input);
-                Thread.Sleep(150);
-                return read();
-            }, CancellationToken.None, waitIdleMs: 3000).GetAwaiter().GetResult();
-        }
-        catch (UcaException) { return null; }
-        finally { _lease.Release(); }
-    }
 }

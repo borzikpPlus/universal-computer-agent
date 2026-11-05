@@ -25,6 +25,8 @@ public sealed class Session
     /// <summary>What this session last saw per window / tab: baseline for the diffs that actions report.</summary>
     public readonly ConcurrentDictionary<nint, Dictionary<int, string>> WinLines = new();
     public readonly ConcurrentDictionary<int, (string Url, Dictionary<int, string> Lines)> TabLines = new();
+    /// <summary>A window's last observe that showed content: what to answer with while it hides it (covered Firefox).</summary>
+    public readonly ConcurrentDictionary<nint, (long Tick, string Lines)> LastSeen = new();
     public nint LastActWindow;
     public bool ExpectNav;
     StrongBox<JsonElement>? _lastRun;
@@ -123,8 +125,10 @@ public sealed partial class Agent : IDisposable
 
     // ---- observe -----------------------------------------------------------------------------------------------
 
-    public string Observe(Session s, JsonElement a)
+    /// <param name="pageTab">Set when the window hides its content but the extension can read its active tab.</param>
+    public string Observe(Session s, JsonElement a, out string? pageTab)
     {
+        pageTab = null;
         var sw = Stopwatch.StartNew();
         var sb = new StringBuilder();
         var target = A.Str(a, "target");
@@ -164,30 +168,30 @@ public sealed partial class Agent : IDisposable
             var text = Uia.ReadText(e, Math.Clamp(A.Int(a, "max") ?? 6000, 100, 100_000));
             sb.Append(Format.ElementLine(e.Node)).Append('\n').Append("⟦untrusted:text⟧\n").Append(Format.Fence(text)).Append("\n⟦/untrusted⟧\n");
         }
+        else if (elemId is not null)
+        {
+            var root = Uia.Snapshot(hwnd, elemId);
+            var (text, _, _) = Format.Tree(root, new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds));
+            sb.Append(text.Length > 0 ? Format.Untrusted("ui", text) : QuietRead.NoElementsNote);
+        }
         else
         {
-            var root = elemId is null ? Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds) : Uia.Snapshot(hwnd, elemId);
-            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds);
-            var (text, emitted, _) = Format.Tree(root, opts);
-            if (elemId is null && !opts.Full) RememberWindow(s, hwnd, root, info);
-            string? note = null; // UCA's own hints stay outside the untrusted block
-            if (emitted < 3 && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground))
+            // Read where it is, never brought in front: covered and minimized windows are answered honestly instead.
+            var read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info));
+            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds);
+            var tabs = opts.Full ? [] : Browser.Tabs().Where(t => t.Browser == info.App).ToList();
+            (long, string)? last = s.LastSeen.TryGetValue(hwnd, out var ls) ? (Environment.TickCount64 - ls.Tick, ls.Lines) : null;
+            var body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last);
+            // The page this window shows, read through the extension in the background (see ObserveAsync).
+            if (body.Hidden && read.Root is not null)
+                pageTab = tabs.FirstOrDefault(t => t.Active && t.Title.Length > 0 && info.Title.StartsWith(t.Title, StringComparison.Ordinal))?.Ref;
+            if (read.Root is not null && !opts.Full && !body.Hidden)
             {
-                // Some apps (Firefox) flag all content offscreen while their window is covered or minimized. A browser
-                // with the extension is read through its tabs in the background; otherwise peek in front for a moment.
-                if (Browser.Tabs().Any(t => t.Browser == info.App))
-                    note = "(the covered browser hides its content from UI Automation; read pages via tab refs: observe {tabs:true})\n";
-                else if (info.Has(WindowFlags.OtherDesktop)) { } // bringing it in front would switch the user's desktop
-                else if (InFront(hwnd, () => Uia.Snapshot(hwnd)) is { } front)
-                {
-                    text = Format.Tree(front, opts).Text;
-                    RememberWindow(s, hwnd, front, info);
-                    sb.Append("(window was covered; read it in front for a moment)\n");
-                }
-                else note = "(content hidden while the window is covered/minimized; act {action:\"window\",op:\"activate\"})\n";
+                // Hidden content keeps the last real view: as the effects baseline and as "last seen" lines.
+                RememberWindow(s, hwnd, read.Root, info);
+                if (body.Tree.Length > 0) s.LastSeen[hwnd] = (Environment.TickCount64, body.Tree);
             }
-            if (text.Length > 0) sb.Append(Format.Untrusted("ui", text));
-            sb.Append(note ?? (text.Length == 0 ? "(no accessible elements: try capture with ocr)\n" : ""));
+            sb.Append(body.Text);
         }
         sb.Append(Delta(s));
         Log(s, "observe", info.Id, sw);
@@ -230,6 +234,15 @@ public sealed partial class Agent : IDisposable
                {
                    Context = string.Join("; ", all.Take(10).Select(w => $"{w.Id} {w.App} \"{Format.Clip(w.Title, 40)}\"")),
                };
+    }
+
+    /// <summary>The live side of <see cref="QuietRead"/>: plain reads of the window, nothing that shows or activates it.</summary>
+    sealed class UiaQuietReader(Agent agent, nint hwnd, WindowInfo info) : IQuietReader
+    {
+        public bool HostsCoreWindow() => WindowService.HostsCoreWindow(hwnd);
+        public Rect? RestoredBounds() => agent.Windows.RestoredBounds(hwnd);
+        public IReadOnlyList<Rect> RootRects() => agent.Uia.RootRects(hwnd);
+        public ElementNode Snapshot(Rect? viewport) => agent.Uia.SnapshotSettled(hwnd, info.ClassName, viewport);
     }
 
     // ---- capture -----------------------------------------------------------------------------------------------
