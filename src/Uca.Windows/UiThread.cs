@@ -149,16 +149,36 @@ public sealed class UiThread : IDisposable
     // While the agent needs the real cursor/keyboard for a moment, the user's physical input is held back instead of
     // colliding with ours, then replayed where they were working. ShieldState decides; the hooks below only act on it.
 
-    readonly ShieldState _shield = new();
+    // UCA_SHIELD_FOREIGN (default off) also holds unmarked injected input: flipped only after a consented OSK check.
+    readonly ShieldState _shield = new() { HoldForeign = ShieldState.ForeignFromEnv(Environment.GetEnvironmentVariable("UCA_SHIELD_FOREIGN")) };
 
-    /// <param name="keysOnly">Hold only the keyboard (background actions: the cursor is not ours, keys might land in the wrong window).</param>
-    public void ShieldBegin(int maxMs, bool keysOnly = false) => _shield.Begin(maxMs, keysOnly ? ShieldMode.KeysOnly : ShieldMode.All);
+    /// <param name="leaseMs">Held this long without a heartbeat (see <see cref="ShieldState.Heartbeat"/>).</param>
+    public void ShieldBegin(int leaseMs, ShieldMode mode) => _shield.Begin(leaseMs, mode);
+
+    /// <summary>The burst made progress: extends the shield (capped); the ms left, long.MaxValue without one.</summary>
+    public long ShieldHeartbeat() => _shield.Heartbeat();
+
+    /// <summary>Holds more from now on (a keyboard burst needs the real mouse); true if the mode changed.</summary>
+    public bool ShieldEscalate(ShieldMode mode) => _shield.Escalate(mode);
+
+    /// <summary>The user's own click went through live during the current shield.</summary>
+    public bool ShieldUserClicked => _shield.UserClicked;
+
+    /// <summary>The user's own mouse input went through live during the current shield.</summary>
+    public bool ShieldUserMovedMouse => _shield.UserMovedMouse;
 
     /// <summary>Ends the shield: the user's held-back input (to replay), whether they pressed Esc, what overflowed.</summary>
     public ShieldResult ShieldEnd() => _shield.End();
 
     static InputOrigin OriginOf(bool injected, nint extraInfo) =>
         !injected ? InputOrigin.Physical : extraInfo == UcaInputMarker ? InputOrigin.UcaMarked : InputOrigin.ForeignInjected;
+
+    /// <summary>
+    /// Unmarked input during UCA's own pattern call is the provider's (in-process UIA/MSAA proxies): never held as the
+    /// user's, even with UCA_SHIELD_FOREIGN, or it would be replayed into the user's window.
+    /// </summary>
+    static InputOrigin ShieldOrigin(InputOrigin origin, InputActivity activity) =>
+        activity == InputActivity.Unattributed ? InputOrigin.UcaMarked : origin;
 
     // ---- Presence: what the user holds, which window is theirs, whose injected input it is ---------------------
 
@@ -216,7 +236,8 @@ public sealed class UiThread : IDisposable
             var origin = OriginOf((s->flags & LLMHF_INJECTED) != 0, s->dwExtraInfo);
             var activity = ActivityOf(origin);
             if (activity == InputActivity.User) NoteHeldMouse(msg, s);
-            if (_shield.OnMouse(origin, (uint)msg, s->pt.X, s->pt.Y, s->mouseData) is ShieldDecision.Hold or ShieldDecision.Swallow) return 1;
+            var decision = _shield.OnMouse(ShieldOrigin(origin, activity), (uint)msg, s->pt.X, s->pt.Y, s->mouseData);
+            if (decision is ShieldDecision.Hold or ShieldDecision.Swallow) return 1;
             if (activity == InputActivity.User)
             {
                 if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN) NoteUserClick(s);
@@ -233,8 +254,13 @@ public sealed class UiThread : IDisposable
                 else if (msg is WM_MOUSEWHEEL or WM_MOUSEHWHEEL or WM_XBUTTONDOWN) _monitor.MarkInput();
                 else if (msg == WM_MOUSEMOVE)
                 {
-                    // Ignore sensor jitter: only a real movement counts as the user taking over.
-                    if (_lastX != int.MinValue && Math.Abs(s->pt.X - _lastX) + Math.Abs(s->pt.Y - _lastY) > 6) _monitor.MarkInput();
+                    // Ignore sensor jitter: only a real movement counts as the user taking over. Under a live-cursor
+                    // shield it is the user's own cursor: they are around, but the keyboard burst goes on.
+                    if (_lastX != int.MinValue && Math.Abs(s->pt.X - _lastX) + Math.Abs(s->pt.Y - _lastY) > 6)
+                    {
+                        if (decision == ShieldDecision.Live) _monitor.MarkPresence();
+                        else _monitor.MarkInput();
+                    }
                     _lastX = s->pt.X; _lastY = s->pt.Y;
                 }
             }
@@ -252,7 +278,7 @@ public sealed class UiThread : IDisposable
             var activity = ActivityOf(origin);
             bool down = m is WM_KEYDOWN or WM_SYSKEYDOWN;
             if (activity == InputActivity.User) Held.OnKey(s->vkCode, down); // a key the shield holds back is still down
-            switch (_shield.OnKey(origin, (uint)m, s->vkCode, s->scanCode, s->flags))
+            switch (_shield.OnKey(ShieldOrigin(origin, activity), (uint)m, s->vkCode, s->scanCode, s->flags))
             {
                 case ShieldDecision.Hold or ShieldDecision.Swallow:
                     return 1;

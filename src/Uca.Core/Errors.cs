@@ -16,6 +16,8 @@ public static class ErrorCodes
     public const string UserActive = "USER_ACTIVE";
     public const string UserBusy = "USER_BUSY";
     public const string PausedByUser = "PAUSED_BY_USER";
+    /// <summary>A burst reached the shield's hard cap: stopped before its input could mix with the user's.</summary>
+    public const string ShieldExpired = "SHIELD_EXPIRED";
     public const string Disabled = "DISABLED";
     public const string ConfirmationDenied = "CONFIRMATION_DENIED";
     public const string ConfirmationTimeout = "CONFIRMATION_TIMEOUT";

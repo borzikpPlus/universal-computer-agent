@@ -12,6 +12,7 @@ namespace Uca.Host;
 public sealed partial class Agent
 {
     nint _pinned; // the user's window held on top during a keyboard burst
+    (int X, int Y) _cursorBack; // where the burst puts the cursor back: the user's, as it was when it became ours
     nint _userWindow; // foreground when the current act/run began
     long _actionStart;
     /// <summary>The user pressed Esc during a burst of the current act/run: the rest of a plan must not run.</summary>
@@ -70,7 +71,7 @@ public sealed partial class Agent
     {
         var user = UserWindow();
         bool pinned = user != 0 && Pin(user);
-        Ui.ShieldBegin(3000, keysOnly: true);
+        Ui.ShieldBegin(3000, ShieldMode.Keys);
         Ui.PatternCallBegin();
         try { return body(); }
         finally
@@ -80,7 +81,8 @@ public sealed partial class Agent
             if (Ui.TakeUnattributed() is var n and > 0) Journal.Write(new() { ["kind"] = "unattributed", ["events"] = n, ["during"] = "pattern" });
             // Some providers activate a moment after returning: watch briefly before letting the user's keys through.
             for (int i = 0; i < 4 && WindowService.Foreground() == user; i++) Thread.Sleep(20);
-            if (user != 0 && WindowService.Foreground() != user) GiveBack(user, 0);
+            // The mouse stays live here: a window the user clicked meanwhile is their choice, not the provider's grab.
+            if (user != 0 && WindowService.Foreground() != user && !Ui.ShieldUserClicked) GiveBack(user, 0);
             if (pinned) Unpin(user);
             // Invisible to the user and their Esc reaches their own app: it closes their popup, it does not stop UCA.
             EndShield(user, honourEsc: false);
@@ -110,8 +112,10 @@ public sealed partial class Agent
         if (_userStopped) throw new UcaException(ErrorCodes.PausedByUser, "the user pressed Esc; action not started. Wait for the user or ask them.");
         bool restore = !keepFocus; // the user may be watching without touching anything: always give their window back
         var prevFg = UserWindow();
-        var prevCursor = InputService.Cursor();
-        Ui.ShieldBegin(shieldMs);
+        var trackedBefore = Ui.Focus.UserWindow;
+        _cursorBack = InputService.Cursor();
+        // A keyboard burst leaves the cursor live (nothing of ours moves it), unless focus follows the mouse.
+        Ui.ShieldBegin(shieldMs, ShieldState.ForBurst(keyboard, WindowService.ActiveWindowTracking()));
         try
         {
             Input.BeginAction();
@@ -122,13 +126,19 @@ public sealed partial class Agent
         {
             try
             {
-                if (restore && prevFg != 0) GiveBack(prevFg, 350);
+                Ui.ShieldHeartbeat(); // the wrap-up below still needs the user's input held (within the cap)
+                // Restored only if the user did not pick a window themselves meanwhile: a live click (after the shield
+                // expired), or a click or switch gesture that the tracker adopted. Keys of theirs that went through live
+                // do not count: those belong in their window, so it is given back.
+                bool userChose = Ui.ShieldUserClicked || Ui.Focus.UserWindow != trackedBefore;
+                if (restore && prevFg != 0 && !userChose) GiveBack(prevFg, 350);
             }
             finally
             {
                 if (_pinned != 0) Unpin(_pinned); // after its focus is back, so it never drops below the target
                 _pinned = 0;
-                InputService.SetCursor(prevCursor);
+                // Their own cursor (moved live in a keyboard burst, or after the shield expired) stays where they put it.
+                if (!Ui.ShieldUserMovedMouse) InputService.SetCursor(_cursorBack);
                 EndShield(prevFg);
             }
         }
@@ -141,6 +151,8 @@ public sealed partial class Agent
     /// <summary>Real mouse input inside a keyboard burst: the target must really be in front under the cursor.</summary>
     void BeforeMouse(nint hwnd)
     {
+        // The cursor becomes ours: the user's moves are held from here on, and it goes back to where they had it now.
+        if (Ui.ShieldEscalate(ShieldMode.Full)) _cursorBack = InputService.Cursor();
         if (_pinned == 0) return;
         Unpin(_pinned);
         _pinned = 0;

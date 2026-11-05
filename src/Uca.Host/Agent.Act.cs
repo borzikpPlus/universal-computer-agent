@@ -457,7 +457,8 @@ public sealed partial class Agent
                 {
                     idleMs = Environment.TickCount64 - Monitor.LastInputTick;
                     var sw = Stopwatch.StartNew();
-                    var w = Windows.Launch(plan, A.Int(a, "timeoutMs") ?? 15000);
+                    // The wait keeps the shield up, but stops while enough of it is left to give the user's window back.
+                    var w = Windows.Launch(plan, A.Int(a, "timeoutMs") ?? 15000, () => Input.Beat() > ShieldState.WrapUpMs);
                     ms = sw.ElapsedMilliseconds;
                     tookFocus = w is not null && WindowService.Foreground() == (nint)w.Handle;
                     return w;

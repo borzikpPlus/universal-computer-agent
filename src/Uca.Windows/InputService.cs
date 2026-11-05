@@ -7,14 +7,21 @@ namespace Uca.Windows;
 /// <summary>Tracks real (non-injected) user input seen by the low-level hooks.</summary>
 public sealed class PhysicalInputMonitor
 {
-    long _last = -1_000_000, _lastClick = -1_000_000;
+    long _last = -1_000_000, _lastClick = -1_000_000, _lastTakeover = -1_000_000;
 
     public long LastInputTick => Volatile.Read(ref _last);
     public long LastClickTick => Volatile.Read(ref _lastClick);
     public bool ActiveWithin(int ms) => Environment.TickCount64 - LastInputTick < ms;
-    public bool Since(long tick) => LastInputTick > tick;
+    /// <summary>The user took over since tick (input that aborts a running action; their live cursor does not).</summary>
+    public bool Since(long tick) => Volatile.Read(ref _lastTakeover) > tick;
 
-    internal void MarkInput() => Volatile.Write(ref _last, Environment.TickCount64);
+    internal void MarkInput()
+    {
+        MarkPresence();
+        Volatile.Write(ref _lastTakeover, Environment.TickCount64);
+    }
+    /// <summary>The user is around (counts for idle), without aborting the action under way.</summary>
+    internal void MarkPresence() => Volatile.Write(ref _last, Environment.TickCount64);
     internal void MarkClick() { MarkInput(); Volatile.Write(ref _lastClick, Environment.TickCount64); }
 }
 
@@ -28,10 +35,23 @@ public sealed class InputService(PhysicalInputMonitor monitor)
     public void BeginAction() => _actionStart = Environment.TickCount64;
     public void EndAction() => _actionStart = long.MaxValue;
 
+    /// <summary>
+    /// The burst's shield heartbeat (set by the host): extends the shield while the burst makes progress and returns
+    /// the ms it has left (long.MaxValue without a shield).
+    /// </summary>
+    public Func<long>? Heartbeat { get; set; }
+
+    /// <summary>Progress without input (a launch waiting for its window, a paste being read): keeps the shield up.</summary>
+    public long Beat() => Heartbeat?.Invoke() ?? long.MaxValue;
+
     public void CheckUser()
     {
         if (monitor.Since(_actionStart))
             throw new UcaException(ErrorCodes.PausedByUser, "user touched mouse/keyboard; action aborted. Wait for the user or ask them.");
+        // Sent now, our input could land after the shield expired, interleaved with the user's own going through live.
+        if (Beat() < ShieldState.AbortBelowMs)
+            throw new UcaException(ErrorCodes.ShieldExpired,
+                $"this step held the user's keyboard/mouse for the {ShieldState.HardCapMs / 1000}s maximum and was stopped part way; check what it did, then do the rest in shorter steps");
     }
 
     static void Send(INPUT[] inputs)

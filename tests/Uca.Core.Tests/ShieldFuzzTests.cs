@@ -13,9 +13,10 @@ public class ShieldFuzzTests
     static readonly uint[] Vks = [0x41, 0x42, 0x0D, 0x10, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0x1B];
     static readonly (uint Down, uint Up)[] Buttons = [(LButtonDown, LButtonUp), (RButtonDown, RButtonUp), (MButtonDown, MButtonUp)];
 
-    sealed class Session(Random rnd)
+    /// <param name="foreign">UCA_SHIELD_FOREIGN: unmarked injected input is then the user's, held and replayed like physical.</param>
+    sealed class Session(Random rnd, bool foreign)
     {
-        public readonly ShieldRig R = new();
+        public readonly ShieldRig R = new(foreign);
         readonly bool[] _phys = new bool[256], _sys = new bool[256], _physBtn = new bool[3], _sysBtn = new bool[3];
         readonly List<RawInput> _holds = [];
         int _dropped;
@@ -39,27 +40,27 @@ public class ShieldFuzzTests
         {
             switch (d)
             {
-                case ShieldDecision.Pass or ShieldDecision.Abort: See(e); break;
+                case ShieldDecision.Pass or ShieldDecision.Live or ShieldDecision.Abort: See(e); break;
                 case ShieldDecision.Hold: _holds.Add(e); break;
                 case ShieldDecision.Swallow when e.Msg != MouseMove: _dropped++; break;
             }
             Assert.True(_active || d == ShieldDecision.Pass, $"{d} without a shield");
         }
 
-        void Key(uint vk, bool down)
+        void Key(uint vk, bool down, InputOrigin o = InputOrigin.Physical)
         {
             _phys[vk] = down;
             uint msg = IsAlt(vk) || (vk == 0x1B && (_phys[0x12] || _phys[0xA4])) ? (down ? SysKeyDown : SysKeyUp) : (down ? KeyDown : KeyUp);
             var e = new RawInput(true, msg, vk, vk + 0x100, 0, 0, 0, 0);
-            Apply(e, R.S.OnKey(InputOrigin.Physical, msg, vk, vk + 0x100, 0));
+            Apply(e, R.S.OnKey(o, msg, vk, vk + 0x100, 0));
         }
 
-        void Button(int b, bool down)
+        void Button(int b, bool down, InputOrigin o = InputOrigin.Physical)
         {
             _physBtn[b] = down;
             uint msg = down ? Buttons[b].Down : Buttons[b].Up;
             int x = rnd.Next(-1000, 3000), y = rnd.Next(0, 2000);
-            Apply(new RawInput(false, msg, 0, 0, 0, x, y, 0), R.S.OnMouse(InputOrigin.Physical, msg, x, y, 0));
+            Apply(new RawInput(false, msg, 0, 0, 0, x, y, 0), R.S.OnMouse(o, msg, x, y, 0));
         }
 
         void Other()
@@ -71,6 +72,13 @@ public class ShieldFuzzTests
         void Injected()
         {
             var o = rnd.Next(2) == 0 ? InputOrigin.UcaMarked : InputOrigin.ForeignInjected;
+            if (o == InputOrigin.ForeignInjected && foreign)
+            {
+                // An on-screen keyboard's keys, a remote tool's clicks: the user's, mixed in with their physical input.
+                if (rnd.Next(2) == 0) { var vk = Vks[rnd.Next(Vks.Length)]; Key(vk, !_phys[vk], o); }
+                else { var b = rnd.Next(3); Button(b, !_physBtn[b], o); }
+                return;
+            }
             var d = rnd.Next(2) == 0
                 ? R.S.OnKey(o, rnd.Next(2) == 0 ? KeyDown : KeyUp, Vks[rnd.Next(Vks.Length)], 0, 0)
                 : R.S.OnMouse(o, Buttons[rnd.Next(3)].Down, 0, 0, 0);
@@ -94,7 +102,7 @@ public class ShieldFuzzTests
 
         public void Begin()
         {
-            R.S.Begin(rnd.Next(50, 3001), rnd.Next(3) == 0 ? ShieldMode.KeysOnly : ShieldMode.All);
+            R.S.Begin(rnd.Next(50, 3001), (ShieldMode)rnd.Next(3));
             _active = true;
         }
 
@@ -128,7 +136,9 @@ public class ShieldFuzzTests
                 case < 63: Other(); break;
                 case < 68: Injected(); break;
                 case < 82: if (_active) End(); else Begin(); break;
-                case < 99: R.Now += rnd.Next(0, 2000); break;
+                case < 95: R.Now += rnd.Next(0, 2000); break;
+                case < 97: Assert.True(R.S.Heartbeat() is >= 0 and <= ShieldState.HardCapMs || !_active); break; // the agent's progress
+                case < 99: R.S.Escalate((ShieldMode)rnd.Next(3)); break; // a keyboard burst needs the mouse after all
                 default: Flood(); break;
             }
         }
@@ -150,13 +160,15 @@ public class ShieldFuzzTests
         }
     }
 
-    [Fact]
-    public void TenThousandRandomSessionsLeaveNothingDown()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TenThousandRandomSessionsLeaveNothingDown(bool foreign)
     {
         var rnd = new Random(20261105);
         for (int i = 0; i < 10_000; i++)
         {
-            var s = new Session(rnd);
+            var s = new Session(rnd, foreign);
             int steps = rnd.Next(1, 80);
             for (int k = 0; k < steps; k++) s.Step();
             s.Finish();

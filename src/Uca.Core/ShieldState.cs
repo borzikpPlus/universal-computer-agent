@@ -24,16 +24,22 @@ public enum InputOrigin : byte
     Physical,
     /// <summary>Injected by UCA (carries its dwExtraInfo marker).</summary>
     UcaMarked,
-    /// <summary>Injected by anyone else, including UCA's replay of held input.</summary>
+    /// <summary>Injected without UCA's marker: on-screen keyboard, voice typing, remote tools (UCA's replay is marked).</summary>
     ForeignInjected,
 }
 
+/// <summary>How much of the user's input a shield holds, weakest first (<see cref="ShieldState.Escalate"/> only goes up).</summary>
 public enum ShieldMode : byte
 {
-    /// <summary>Hold keys and mouse buttons: the agent drives the real cursor.</summary>
-    All,
     /// <summary>Hold only the keyboard (background actions: the cursor is not ours, keys might land in the wrong window).</summary>
-    KeysOnly,
+    Keys,
+    /// <summary>
+    /// Keyboard bursts: hold keys, mouse buttons and the wheel, but leave the cursor live (nothing of ours moves it).
+    /// A click would land in the user's pinned window mid-burst, and a wheel may follow the focus into the agent's target.
+    /// </summary>
+    KeysAndButtons,
+    /// <summary>Hold keys, buttons and the wheel, swallow moves: the agent drives the real cursor.</summary>
+    Full,
 }
 
 /// <summary>What the hook does with one event.</summary>
@@ -45,6 +51,11 @@ public enum ShieldDecision : byte
     Hold,
     /// <summary>Block it and forget it (mouse moves; events beyond <see cref="ShieldState.MaxHeld"/>, counted as dropped).</summary>
     Swallow,
+    /// <summary>
+    /// Let it through as the user's own while the shield goes on (moves under <see cref="ShieldMode.KeysAndButtons"/>):
+    /// it shows the user is there, but does not abort the agent's action.
+    /// </summary>
+    Live,
     /// <summary>Esc: let it through; the shield is over and the agent's action is aborted.</summary>
     Abort,
     /// <summary>Ctrl+Alt+Esc while Ctrl and Alt were held back: block it; the caller switches control off.</summary>
@@ -59,13 +70,21 @@ public readonly record struct ShieldResult(List<RawInput> Held, int Synthesized,
 /// <summary>
 /// The input shield's decisions, without the hooks. While the agent needs the real cursor/keyboard for a moment, the
 /// user's physical input is held back instead of colliding with ours, then replayed where they were working. The
-/// deadline is checked on every event, so the shield expires on its own even if the agent hangs; Esc ends it at once
-/// and aborts the agent's action. Only physical input is ever held; injected input (UCA's own, others') passes.
-/// OnKey/OnMouse run inside the low-level hooks: they never allocate and never block for long.
+/// deadline is checked on every event, so the shield expires on its own even if the agent hangs; the agent's progress
+/// extends it (<see cref="Heartbeat"/>), never beyond <see cref="HardCapMs"/>. Esc ends it at once and aborts the
+/// agent's action. Physical input is held; unmarked injected input (on-screen keyboard, remote tools) only with
+/// <see cref="HoldForeign"/>; UCA's marked input always passes. OnKey/OnMouse run inside the low-level hooks: they
+/// never allocate and never block for long.
 /// </summary>
 public sealed class ShieldState(Func<long>? clock = null)
 {
     public const int MaxHeld = 2000;
+    /// <summary>No shield lasts longer, heartbeats or not: the user's input is theirs again after this.</summary>
+    public const int HardCapMs = 8000;
+    /// <summary>Input the agent would still send with less than this left could outlive the shield: it aborts instead.</summary>
+    public const int AbortBelowMs = 50;
+    /// <summary>What a burst's wrap-up (focus given back, at most 1.5 s, then the replay) needs of the shield.</summary>
+    public const int WrapUpMs = 2000;
     /// <summary>Mouse buttons tracked: L, R, M, X1, X2 (the back/forward side buttons).</summary>
     public const int Buttons = 5;
     const uint VkEsc = 0x1B;
@@ -80,25 +99,104 @@ public sealed class ShieldState(Func<long>? clock = null)
     // (Msg 0 = none; kept whole so the replayed release has the right scan code, extended flag and position.)
     readonly RawInput[] _keyUpDropped = new RawInput[256];
     readonly RawInput[] _buttonUpDropped = new RawInput[Buttons];
-    long _until;
-    bool _aborted, _keysOnly, _open;
+    long _until, _capAt;
+    int _leaseMs;
+    volatile ShieldMode _mode;
+    bool _aborted, _open, _clicked, _movedMouse;
     int _dropped;
 
     bool Shielding => _clock() < Volatile.Read(ref _until);
 
-    public void Begin(int maxMs, ShieldMode mode = ShieldMode.All)
+    /// <summary>
+    /// UCA_SHIELD_FOREIGN: hold and replay unmarked injected input too, in order with the physical, as the user's own.
+    /// Off by default: an on-screen keyboard's keys then reach the agent's target during a burst.
+    /// </summary>
+    public bool HoldForeign { get; init; }
+
+    /// <summary>The UCA_SHIELD_FOREIGN value: on for 1, true, on, yes.</summary>
+    public static bool ForeignFromEnv(string? value) =>
+        value?.Trim().ToLowerInvariant() is "1" or "true" or "on" or "yes";
+
+    /// <summary>
+    /// The mode of a foreground burst. A keyboard burst leaves the cursor live, unless the focus follows the mouse
+    /// (SPI_GETACTIVEWINDOWTRACKING): a live move would then activate whatever window it crosses.
+    /// </summary>
+    public static ShieldMode ForBurst(bool keyboard, bool activeWindowTracking) =>
+        keyboard && !activeWindowTracking ? ShieldMode.KeysAndButtons : ShieldMode.Full;
+
+    /// <param name="leaseMs">How long the shield holds without a <see cref="Heartbeat"/> (at most <see cref="HardCapMs"/>).</param>
+    public void Begin(int leaseMs, ShieldMode mode = ShieldMode.Full)
     {
+        long now = _clock();
         lock (_lock)
         {
             _buf.Clear();
             _aborted = false;
-            _keysOnly = mode == ShieldMode.KeysOnly;
+            _mode = mode;
             _open = true;
+            _clicked = _movedMouse = false;
             _dropped = 0;
+            _leaseMs = Math.Clamp(leaseMs, 0, HardCapMs);
+            _capAt = now + HardCapMs;
             Array.Clear(_keyUpDropped);
             Array.Clear(_buttonUpDropped);
         }
-        Volatile.Write(ref _until, _clock() + maxMs);
+        Volatile.Write(ref _until, now + _leaseMs);
+    }
+
+    /// <summary>
+    /// The agent made progress: the shield holds another lease from now, never past <see cref="HardCapMs"/> after
+    /// Begin. Returns the ms left: long.MaxValue without a shield, 0 once it expired or Esc ended it (it stays over:
+    /// the user's input has gone through live since).
+    /// </summary>
+    public long Heartbeat()
+    {
+        lock (_lock)
+        {
+            if (!_open) return long.MaxValue;
+            long now = _clock(), until = Volatile.Read(ref _until);
+            if (now >= until) return 0;
+            until = Math.Min(Math.Max(until, now + _leaseMs), _capAt);
+            Volatile.Write(ref _until, until);
+            return until - now;
+        }
+    }
+
+    /// <summary>
+    /// Holds more from now on (a keyboard burst needs the real mouse after all). Returns whether the mode changed; the
+    /// cursor was the user's until here, so their earlier live moves no longer count (<see cref="UserMovedMouse"/>).
+    /// </summary>
+    public bool Escalate(ShieldMode mode)
+    {
+        lock (_lock)
+        {
+            if (!_open || mode <= _mode) return false;
+            _mode = mode;
+            _movedMouse = false;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// A press of the user's mouse button went through live during this shield (a background action's shield, or after
+    /// it expired): they picked a window themselves, so giving the old one back would fight them.
+    /// </summary>
+    public bool UserClicked => Volatile.Read(ref _clicked);
+
+    /// <summary>A mouse event of the user's went through live during this shield: the cursor is where they put it.</summary>
+    public bool UserMovedMouse => Volatile.Read(ref _movedMouse);
+
+    bool IsUsers(InputOrigin o) => o == InputOrigin.Physical || (o == InputOrigin.ForeignInjected && HoldForeign);
+
+    /// <summary>Notes a mouse event of the user's that goes through live while the shield is open.</summary>
+    ShieldDecision LiveMouse(ShieldDecision d, bool press)
+    {
+        if (Volatile.Read(ref _open))
+        {
+            Volatile.Write(ref _movedMouse, true);
+            if (press) Volatile.Write(ref _clicked, true);
+        }
+        return d;
     }
 
     /// <summary>
@@ -161,7 +259,7 @@ public sealed class ShieldState(Func<long>? clock = null)
 
     public ShieldDecision OnKey(InputOrigin origin, uint msg, uint vk, uint scan, uint flags)
     {
-        if (origin != InputOrigin.Physical) return ShieldDecision.Pass;
+        if (!IsUsers(origin)) return ShieldDecision.Pass;
         bool down = msg is InputMsg.KeyDown or InputMsg.SysKeyDown;
         _keyDown[vk & 0xFF] = down;
         if (!Shielding) return ShieldDecision.Pass;
@@ -178,12 +276,16 @@ public sealed class ShieldState(Func<long>? clock = null)
 
     public ShieldDecision OnMouse(InputOrigin origin, uint msg, int x, int y, uint mouseData)
     {
-        if (origin != InputOrigin.Physical) return ShieldDecision.Pass;
+        if (!IsUsers(origin)) return ShieldDecision.Pass;
         var (b, down) = ButtonOf(msg, mouseData);
         if (b >= 0) lock (_lock) _buttonDown[b] = down;
-        if (!Shielding || _keysOnly) return ShieldDecision.Pass;
-        if (msg == InputMsg.MouseMove) return ShieldDecision.Swallow; // the cursor goes back to where the user left it anyway
-        return Hold(new RawInput(false, msg, 0, 0, 0, x, y, mouseData), b >= 0 && !down, b, keyboard: false);
+        bool press = b >= 0 && down;
+        var mode = _mode;
+        if (!Shielding || mode == ShieldMode.Keys) return LiveMouse(ShieldDecision.Pass, press);
+        if (msg == InputMsg.MouseMove) // under Full the cursor goes back to where the user left it anyway
+            return mode == ShieldMode.Full ? ShieldDecision.Swallow : LiveMouse(ShieldDecision.Live, press: false);
+        var d = Hold(new RawInput(false, msg, 0, 0, 0, x, y, mouseData), b >= 0 && !down, b, keyboard: false);
+        return d == ShieldDecision.Pass ? LiveMouse(d, press) : d;
     }
 
     /// <summary>Holds the event if the shield is still open; Pass = let it through (End already took the buffer).</summary>

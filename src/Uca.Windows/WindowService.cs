@@ -321,6 +321,12 @@ public sealed class WindowService
     /// <summary>The live SPI_GETFOREGROUNDLOCKTIMEOUT (ms), or -1: how long user input blocks other apps' focus grabs.</summary>
     public static long ForegroundLockTimeout() => SystemParametersInfoW(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, out var ms, 0) ? ms : -1;
 
+    /// <summary>
+    /// The live SPI_GETACTIVEWINDOWTRACKING (focus follows the mouse). Unknown counts as on: a live cursor would then
+    /// activate the windows it crosses, so the safe answer is to hold it.
+    /// </summary>
+    public static bool ActiveWindowTracking() => !SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, out var on, 0) || on != 0;
+
     public static Rect VirtualScreen() => new(GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
         GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
 
@@ -449,9 +455,9 @@ public sealed class WindowService
 
     /// <summary>
     /// Starts a resolved plan, then waits for a new (or newly focused) top-level window. Returns null if nothing showed
-    /// up within the timeout.
+    /// up within the timeout, or once <paramref name="keepWaiting"/> says the burst's shield cannot hold any longer.
     /// </summary>
-    public WindowInfo? Launch(LaunchPlan plan, int timeoutMs)
+    public WindowInfo? Launch(LaunchPlan plan, int timeoutMs, Func<bool>? keepWaiting = null)
     {
         var before = new HashSet<long>(List().Select(w => w.Handle));
         var fgBefore = GetForegroundWindow();
@@ -463,7 +469,7 @@ public sealed class WindowService
 
         var sw = Stopwatch.StartNew();
         WindowInfo? fallback = null;
-        while (sw.ElapsedMilliseconds < timeoutMs)
+        while (sw.ElapsedMilliseconds < timeoutMs && keepWaiting?.Invoke() != false)
         {
             Thread.Sleep(50);
             var now = List();

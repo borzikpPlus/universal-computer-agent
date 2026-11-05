@@ -99,6 +99,7 @@ public sealed partial class Agent : IDisposable
         Browser.Persist(Path.Combine(dataDir, "tab-next.txt"));
         Journal = new Journal(Path.Combine(dataDir, "journal"));
         Ui = new UiThread(Monitor, dataDir, Journal.Directory);
+        Input.Heartbeat = Ui.ShieldHeartbeat; // every input step of a burst extends its shield (up to the hard cap)
         Ui.WinEvent += State.OnWinEvent;
         // Monitor plugged, resolution changed (WM_DISPLAYCHANGE): points from earlier captures no longer map to the screen.
         Ui.DisplayChanged += Windows.Displays.Invalidate;
