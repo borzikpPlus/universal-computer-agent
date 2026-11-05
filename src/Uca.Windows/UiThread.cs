@@ -296,9 +296,9 @@ public sealed class UiThread : IDisposable
             // The call was cancelled (client gave up): the question is void, close it as a refusal.
             var reg = ct.Register(() => Post(() => { if (!dlg.IsDisposed) dlg.Cancel(); }));
             dlg.FormClosed += (_, _) => { reg.Dispose(); tcs.TrySetResult(dlg.Result); };
+            // Shown without taking focus: what the user is typing keeps going to their own window, not into the dialog.
             dlg.Show();
-            if (!IsWindowVisible(dlg.Handle)) ShowWindow(dlg.Handle, SW_SHOW); // never let a start-hidden hint swallow it
-            dlg.Activate();
+            if (!IsWindowVisible(dlg.Handle)) ShowWindow(dlg.Handle, SW_SHOWNOACTIVATE); // never let a start-hidden hint swallow it
             // The user may be looking elsewhere (or away): sound, flashing taskbar button and a tray notification.
             SystemSounds.Exclamation.Play();
             Flash(dlg.Handle);
@@ -317,9 +317,26 @@ public sealed class UiThread : IDisposable
         Rectangle _allow, _deny;
         int _detailsHeight;
         long _shownTick = long.MaxValue;
-        // A click already on its way when the dialog popped up under the cursor must not approve it.
-        const int ArmMs = 700;
         public bool? Result { get; private set; }
+
+        protected override bool ShowWithoutActivation => true;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle = (int)ConfirmGate.ExStyle(cp.ExStyle);
+                return cp;
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            // Clicking "Разрешить" must not pull focus from the user's window either: the click is delivered, no activation.
+            if (m.Msg == ConfirmGate.WmMouseActivate) { m.Result = ConfirmGate.MaNoActivate; return; }
+            base.WndProc(ref m);
+        }
 
         public ConfirmForm(string headline, string details, TimeSpan timeout, UiThread ui, PhysicalInputMonitor monitor)
         {
@@ -328,8 +345,7 @@ public sealed class UiThread : IDisposable
             Text = "UCA — подтвердите действие";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = MinimizeBox = false;
-            TopMost = true;
-            ShowInTaskbar = true;
+            ShowInTaskbar = true; // topmost: see CreateParams
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.None; // sizes are scaled by hand from DeviceDpi
             // Tall enough for everything the user is approving (long code, multi-line text), within the screen.
@@ -400,10 +416,7 @@ public sealed class UiThread : IDisposable
             // Physical click only: the LL hook must have seen a non-injected button press on this very spot, pressed
             // after the dialog had been on screen for a moment (not a click the user had already started elsewhere).
             var (px, py) = _ui.LastPhysicalClick;
-            var screenAllow = RectangleToScreen(_allow);
-            long pressed = _monitor.LastClickTick;
-            bool physical = Environment.TickCount64 - pressed < 1500 && pressed - _shownTick >= ArmMs && screenAllow.Contains(px, py);
-            if (!physical) return;
+            if (!ConfirmGate.IsPhysicalApproval(Environment.TickCount64, _monitor.LastClickTick, _shownTick, RectangleToScreen(_allow).Contains(px, py))) return;
             Result = true;
             Close();
         }

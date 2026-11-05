@@ -644,7 +644,7 @@ t3 firefox "Inbox" https://mail.example.com/ v=320
  "context": "w9 dialog \"Export\" … (5 ближайших интерактивных элементов)"}
 ```
 
-**Коды ошибок:** `TARGET_NOT_FOUND`, `AMBIGUOUS_TARGET`, `STALE_REF`, `NOT_INTERACTABLE`, `FOCUS_LOST`, `APP_HUNG`, `ELEVATED_TARGET`, `OTHER_DESKTOP`, `TIMEOUT`, `CANCELLED`, `PAUSED_BY_USER`, `CONFIRMATION_DENIED`, `CONFIRMATION_TIMEOUT`, `POLICY_BLOCKED`, `BROWSER_NOT_CONNECTED`, `CAPTURE_FAILED`, `LIMIT_EXCEEDED`, `INTERNAL`.
+**Коды ошибок:** `TARGET_NOT_FOUND`, `AMBIGUOUS_TARGET`, `STALE_REF`, `NOT_INTERACTABLE`, `FOCUS_LOST`, `APP_HUNG`, `ELEVATED_TARGET`, `OTHER_DESKTOP`, `TIMEOUT`, `CANCELLED`, `PAUSED_BY_USER`, `CONFIRMATION_DENIED`, `CONFIRMATION_TIMEOUT`, `CONFIRMATION_STALE` (разрешено, но окно, страница или цель сменились до действия: ничего не сделано; observe и повторить), `POLICY_BLOCKED`, `BROWSER_NOT_CONNECTED`, `CAPTURE_FAILED`, `LIMIT_EXCEEDED`, `INTERNAL`.
 
 **При неудаче шага** в ответ сразу кладётся минимальный контекст текущего состояния, чтобы Claude не делал лишний `observe`.
 

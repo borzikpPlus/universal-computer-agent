@@ -19,11 +19,17 @@ public sealed partial class Agent
     /// Site shown in a browser window that is driven through UI Automation (w-refs), so Enter in web.whatsapp.com is
     /// judged like Enter in WhatsApp. Known only with the extension: the active tab whose title starts the window title.
     /// </summary>
-    string? HostOfWindow(WindowInfo? w)
+    string? HostOfWindow(WindowInfo? w) => TabOfWindow(w) is { } tab ? HostOf(tab.Url) : null;
+
+    /// <summary>The active tab shown in a browser window (its address goes into the confirmation dialog).</summary>
+    TabInfo? TabOfWindow(WindowInfo? w)
     {
         if (w is null || !Browser.Connected) return null;
-        var tab = Browser.Tabs().FirstOrDefault(t => t.Active && t.Browser == w.App && t.Title.Length > 0 && w.Title.StartsWith(t.Title, StringComparison.Ordinal));
-        return tab is null ? null : HostOf(tab.Url);
+        var active = Browser.Tabs().Where(t => t.Active && t.Browser == w.App && t.Title.Length > 0).ToList();
+        // Then without the unread counter: "(2) WhatsApp" in the window while the pushed tab list still says "(1) WhatsApp".
+        return active.FirstOrDefault(t => w.Title.StartsWith(t.Title, StringComparison.Ordinal))
+               ?? active.FirstOrDefault(t => ConfirmContext.Title(t.Title) is { Length: > 0 } tt
+                                             && ConfirmContext.Title(w.Title).StartsWith(tt, StringComparison.Ordinal));
     }
 
     /// <summary>Element refs of a page the session has not read since it was reloaded or left are refused, not reused.</summary>
@@ -132,33 +138,47 @@ public sealed partial class Agent
                 };
             elem = ids[Math.Clamp(nth ?? 0, 0, ids.Count - 1)];
         }
-        string? role = null, name = null;
-        bool pwd = false;
-        if (elem is int id)
+        async Task<(string? Role, string? Name, bool Pwd)> Describe()
         {
-            var info = await Browser.Page(r.ScopeId, "describe", new { id }, ct);
-            CheckDoc(s, r.ScopeId, info);
-            (role, name, pwd) = (A.Str(info, "role"), A.Str(info, "name"), A.Bool(info, "pwd"));
-            if (pwd) s.Secret = true;
-        }
-        else if (action == "key")
-        {
+            if (elem is int id)
+            {
+                var info = await Browser.Page(r.ScopeId, "describe", new { id }, ct);
+                CheckDoc(s, r.ScopeId, info);
+                return (A.Str(info, "role"), A.Str(info, "name"), A.Bool(info, "pwd"));
+            }
+            if (action != "key") return default;
             // Keys without an element go to what the page has focused (a "focus" act may have put it on "Buy now").
             // An older extension without this op: unknown, judged by the keys alone.
             try
             {
                 var f = await Browser.Page(r.ScopeId, "focused", new { }, ct);
-                (role, name) = (A.Str(f, "role"), A.Str(f, "name"));
+                return (A.Str(f, "role"), A.Str(f, "name"), false);
             }
-            catch (UcaException) { }
+            catch (UcaException) { return default; }
         }
+        var (role, name, pwd) = await Describe();
+        if (pwd) s.Secret = true;
 
         var ctx = new ActionContext
         {
             Action = action, App = tab.Browser, WindowTitle = tab.Title, Host = HostOf(tab.Url),
             Role = role, Name = name, Keys = A.Str(a, "keys"), Text = A.Str(a, "text") ?? A.Str(a, "value"), Op = A.Str(a, "op"), TargetIsPassword = pwd,
         };
-        var risk = await Confirm(ctx, elem is null ? tab.Ref : $"{tab.Ref}.e{elem} {role} \"{Format.Clip(name, 40)}\"", null, ct);
+        var risk = await Confirm(ctx, elem is null ? tab.Ref : $"{tab.Ref}.e{elem} {role} \"{Format.Clip(name, 40)}\"", null, ct, tab.Url);
+        if (_approved is { } ok)
+        {
+            // The user may have taken minutes: the tab, its page and the element are read again and must be the approved
+            // ones. Now for the page (DOM) paths, and again inside a burst after its idle wait (ForegroundAsync).
+            async Task RecheckTab()
+            {
+                var nowTab = Browser.Tab(r.ScopeId);
+                var (role2, name2, pwd2) = await Describe();
+                var now = ok with { App = nowTab.Browser, WindowTitle = nowTab.Title, Host = HostOf(nowTab.Url), Role = role2, Name = name2, TargetIsPassword = pwd2 };
+                ThrowIfStale(ConfirmContext.Stale(ok, now, tab.Url, nowTab.Url), tab.Ref);
+            }
+            await RecheckTab();
+            _recheck = RecheckTab;
+        }
         var method = A.Str(a, "method") ?? "auto";
 
         switch (action)
@@ -210,7 +230,17 @@ public sealed partial class Agent
                     if (await BringBrowserWindow(tab) is not { } bw || WindowService.Foreground() != (nint)bw.Handle)
                         throw new UcaException(ErrorCodes.FocusLost, $"could not bring the {tab.Browser} window of {tab.Ref} to the front; nothing was typed", retryable: true);
                     if (elem is int kid) await Browser.Page(r.ScopeId, "act", new { id = kid, action = "focus" }, ct);
-                    if (risk == Risk.R3) { Input.Keys(chords); return; }
+                    if (risk == Risk.R3)
+                    {
+                        // Approved on what the page had focused: activating the tab may have moved it (unreadable: changed).
+                        if (_approved is { } fok && elem is null)
+                        {
+                            var (fr, fn, fp) = await Describe();
+                            ThrowIfStale(ConfirmContext.Stale(fok, fok with { Role = fr, Name = fn, TargetIsPassword = fp }), tab.Ref);
+                        }
+                        Input.Keys(chords);
+                        return;
+                    }
                     // Tab/arrows (or a first Enter) move the page's focus: judge every later Enter/Space on what it reached.
                     var batch = new List<KeyChord>();
                     foreach (var c in chords)

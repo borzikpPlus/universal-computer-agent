@@ -38,6 +38,7 @@ public sealed partial class Agent
         string? app = null;
         var risk = Risk.R1;
         Ui.SetBusy(true);
+        (_approved, _approvedOnFocus, _recheck) = (null, false, null);
         try
         {
             var target = A.Str(a, "target");
@@ -64,6 +65,11 @@ public sealed partial class Agent
                     $"{action} on a bare window would press its centre unjudged; use an element ref (observe {t.Window?.Id}) or at:[x,y]");
             // A drag that ends on the element it started from is a press+release on it: judge it as a click.
             risk = await Gate(s, action == "drag" && DragEndsOnSource(a, t) ? "click" : action, a, t, ct);
+            if (_approved is { } ok)
+            {
+                Recheck(ok, t); // the background (pattern) paths act right away
+                _recheck = () => { Recheck(ok, t); return Task.CompletedTask; }; // a burst first waits for the user to go idle
+            }
             var (via, extra) = await Perform(s, action, a, t, risk, ct);
             if (_userStopped) extra += " (the user pressed Esc during this step: stop and ask them)";
             if (A.Obj(a, "expect") is { } exp)
@@ -84,6 +90,7 @@ public sealed partial class Agent
         }
         finally
         {
+            _recheck = null;
             Input.EndAction();
             Ui.SetBusy(false);
             if (!leaseHeld)
@@ -286,7 +293,56 @@ public sealed partial class Agent
             ByPoint = t.Element is null && t.Point is not null,
         };
         if (ctx.TargetIsPassword && action is "type" or "set_value") s.Secret = true;
-        return await Confirm(ctx, t.Label, focused?.Value, ct);
+        var risk = await Confirm(ctx, t.Label, focused?.Value, ct, TabOfWindow(t.Window)?.Url);
+        _approvedOnFocus = _approved is not null && focused is not null && t.Point is null; // a point names its own target
+        return risk;
+    }
+
+    /// <summary>The context the user approved in the dialog during the current act (null: none was shown). One act runs at a time (_lease).</summary>
+    ActionContext? _approved;
+    string? _approvedUrl;
+    /// <summary>The approval named the element that had the focus: the burst checks it still has it (GuardFocus).</summary>
+    bool _approvedOnFocus;
+    /// <summary>
+    /// The re-check of an approved act, run again by ForegroundAsync after its wait for the user to go idle (up to 90 s,
+    /// and the approving click itself is activity): the chat or tab may have been switched meanwhile.
+    /// </summary>
+    Func<Task>? _recheck;
+
+    /// <summary>
+    /// Right before Perform, after a dialog: the window, its page and the element are read again and must still be
+    /// what the user approved. A new message may have switched the chat while they decided; then nothing is done.
+    /// </summary>
+    void Recheck(ActionContext ok, Target t)
+    {
+        if (t.Launch is not null || t.Hwnd == 0) return; // a launch runs the very plan the dialog showed: nothing on screen to re-read
+        var where = t.Window?.Id ?? t.Label;
+        if (Windows.Describe(t.Hwnd) is not { } w) { ThrowIfStale("the window closed", where); return; }
+        var tab = TabOfWindow(w);
+        var now = ok with { App = w.App, WindowTitle = w.Title, Host = tab is null ? null : HostOf(tab.Url) };
+        if (t.Element is { } e)
+        {
+            var n = Uia.Resolve(t.Hwnd, e.Node.Id).Node; // refreshes the cached name; an element that is gone is STALE_REF
+            now = now with { Role = n.Role, Name = n.Name, TargetIsPassword = n.Has(ElementFlags.Password) };
+        }
+        else if (t.Point is { } p && t.AtPoint is not null)
+        {
+            // Asked the same way as the gate did (PointTarget); OCR text comes from the capture and cannot be re-read.
+            var n = Uia.ElementAtIn(t.Hwnd, p.X, p.Y, x => ClicksInBackground(x) || IsField(x))?.Node;
+            now = now with
+            {
+                Role = n?.Role, Name = string.Join(' ', new[] { n?.Name, t.PointText }.Where(x => !string.IsNullOrWhiteSpace(x))),
+                TargetIsPassword = n?.Has(ElementFlags.Password) ?? false,
+            };
+        }
+        ThrowIfStale(ConfirmContext.Stale(ok, now, _approvedUrl, tab?.Url), where);
+    }
+
+    static void ThrowIfStale(string? why, string where)
+    {
+        if (why is null) return;
+        throw new UcaException(ErrorCodes.ConfirmationStale,
+            $"approved, but in {where} {why} while the user was deciding; nothing was done. Observe again, then repeat the action to ask the user anew");
     }
 
     /// <summary>
@@ -297,7 +353,18 @@ public sealed partial class Agent
     /// <param name="focusMoved">Earlier keys (Tab, arrows) moved the focus: even a targeted element no longer has it.</param>
     void GuardFocus(Session s, Target t, string action, string? keys, string? text, Risk approved, bool focusMoved = false)
     {
-        if (t.Element is not null && !focusMoved || approved == Risk.R3) return;
+        if (approved == Risk.R3)
+        {
+            // Approved on the element that had the focus then: it must still have it, or the keys go somewhere unseen.
+            // An unreadable focus counts as changed.
+            if (_approved is { } ok && _approvedOnFocus && !focusMoved)
+                ThrowIfStale(Uia.FocusedElement(out _) is { } now
+                        ? ConfirmContext.Stale(ok, ok with { Role = now.Role, Name = now.Name, TargetIsPassword = now.Has(ElementFlags.Password) })
+                        : "the focused element could not be read",
+                    t.Window?.Id ?? t.Label);
+            return;
+        }
+        if (t.Element is not null && !focusMoved) return;
         if (Uia.FocusedElement(out _) is not { } f) return;
         var ctx = new ActionContext
         {
@@ -329,7 +396,8 @@ public sealed partial class Agent
     /// app/site (journaled); otherwise it blocks until the user physically clicks "Разрешить" (5 min, then refusal).
     /// A cancelled call closes its dialog as a refusal.
     /// </summary>
-    async Task<Risk> Confirm(ActionContext ctx, string label, string? fieldValue, CancellationToken ct)
+    /// <param name="url">The page shown, when known: its address goes into the dialog and is compared again before acting.</param>
+    async Task<Risk> Confirm(ActionContext ctx, string label, string? fieldValue, CancellationToken ct, string? url = null)
     {
         var verdict = RiskClassifier.Classify(ctx);
         var (risk, reason) = (verdict.Risk, verdict.Reason);
@@ -338,8 +406,9 @@ public sealed partial class Agent
 
         var details = new StringBuilder();
         if (ctx.Launch is not null) details.Append("Запуск: ").Append(Format.Clip(ctx.Launch, 120)).Append('\n');
-        else details.Append("Приложение: ").Append(ctx.App).Append(" — «").Append(Format.Clip(ctx.WindowTitle, 60)).Append("»\n");
+        else details.Append("Приложение: ").Append(ctx.App).Append(" — «").Append(Format.Clip(ctx.WindowTitle, 100)).Append("»\n");
         if (ctx.Host is not null) details.Append("Сайт: ").Append(ctx.Host).Append('\n');
+        if (ConfirmContext.Address(url) is { } addr) details.Append("Адрес: ").Append(Format.Clip(addr, 120)).Append('\n');
         details.Append("Цель: ").Append(label).Append('\n');
         details.Append("Почему спрашиваю: ").Append(reason).Append('\n');
         if (ctx.Text is { Length: > 0 } txt)
@@ -351,10 +420,15 @@ public sealed partial class Agent
         }
         if (ctx.Keys is not null) details.Append("Клавиши: ").Append(ctx.Keys).Append('\n');
         if (fieldValue is { Length: > 0 } fv) details.Append("В поле сейчас: «").Append(Format.ClipBlock(fv, 300, 6)).Append("»\n");
+        if (ctx.Launch is null)
+            details.Append(ConfirmContext.TitleIsJustTheApp(ctx.WindowTitle, ctx.App)
+                ? "Открытый чат UCA не видит в заголовке окна и не сверит: проверьте получателя сами.\n"
+                : "Перед действием UCA сверит окно и цель ещё раз: если они сменятся, ничего не будет сделано.\n");
 
         var answer = await Ui.ConfirmAsync($"Агент хочет выполнить: {ctx.Action} {Format.Clip(ctx.Name ?? ctx.Keys ?? ctx.Launch ?? "", 40)}",
             details.ToString(), TimeSpan.FromMinutes(5), ct);
         ct.ThrowIfCancellationRequested(); // closed because the call was cancelled: not the user's "no"
+        if (answer == true) (_approved, _approvedUrl) = (ctx, url);
         return answer switch
         {
             true => Risk.R3,

@@ -18,6 +18,8 @@ public static class ErrorCodes
     public const string Disabled = "DISABLED";
     public const string ConfirmationDenied = "CONFIRMATION_DENIED";
     public const string ConfirmationTimeout = "CONFIRMATION_TIMEOUT";
+    /// <summary>Approved, but the window, page or element changed before the action ran: nothing was done.</summary>
+    public const string ConfirmationStale = "CONFIRMATION_STALE";
     public const string PolicyBlocked = "POLICY_BLOCKED";
     public const string Busy = "BUSY";
     public const string CaptureFailed = "CAPTURE_FAILED";
