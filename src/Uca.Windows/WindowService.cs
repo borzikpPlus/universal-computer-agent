@@ -236,6 +236,9 @@ public sealed class WindowService
 
     public static nint Foreground() => GetAncestor(GetForegroundWindow(), GA_ROOT);
 
+    /// <summary>The live SPI_GETFOREGROUNDLOCKTIMEOUT (ms), or -1: how long user input blocks other apps' focus grabs.</summary>
+    public static long ForegroundLockTimeout() => SystemParametersInfoW(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, out var ms, 0) ? ms : -1;
+
     public static Rect VirtualScreen() => new(GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
         GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
 
@@ -356,50 +359,25 @@ public sealed class WindowService
     }
 
     /// <summary>
-    /// Launches by path, PATH command, Start-menu display name or AUMID, then waits for a new (or newly
-    /// focused) top-level window. Returns null if nothing showed up within the timeout.
+    /// What launching <paramref name="app"/> will start (path, PATH command, Start-menu display name or AUMID). Called
+    /// outside bursts: the Start-menu enumeration can take seconds, and the risk gate must judge this same plan.
     /// </summary>
-    public WindowInfo? Launch(string app, string? args, int timeoutMs)
+    public LaunchPlan ResolveLaunch(string app, string? args) =>
+        LaunchResolver.Resolve(app, args, () => InstalledApps(), ResolveOnPath, p => File.Exists(p) ? Path.GetFullPath(p) : null);
+
+    /// <summary>
+    /// Starts a resolved plan, then waits for a new (or newly focused) top-level window. Returns null if nothing showed
+    /// up within the timeout.
+    /// </summary>
+    public WindowInfo? Launch(LaunchPlan plan, int timeoutMs)
     {
         var before = new HashSet<long>(List().Select(w => w.Handle));
         var fgBefore = GetForegroundWindow();
-        string? expectedName = null;
-
-        if (File.Exists(app) || app.Contains('\\') || app.Contains('/'))
-        {
-            Process.Start(new ProcessStartInfo(app, args ?? "") { UseShellExecute = true });
-            expectedName = Path.GetFileNameWithoutExtension(app).ToLowerInvariant();
-        }
-        else if (app.Contains('!'))
-        {
-            Process.Start(new ProcessStartInfo("explorer.exe", $"shell:AppsFolder\\{app}") { UseShellExecute = true });
-        }
+        var expectedName = plan.App;
+        if (plan.AppsFolder)
+            Process.Start(new ProcessStartInfo("explorer.exe", $"shell:AppsFolder\\{plan.Target}") { UseShellExecute = true });
         else
-        {
-            var apps = InstalledApps();
-            var hit = apps.FirstOrDefault(a => a.Name.Equals(app, StringComparison.OrdinalIgnoreCase));
-            if (hit.Name is null && ResolveOnPath(app) is null)
-            {
-                var partial = apps.Where(a => a.Name.Contains(app, StringComparison.OrdinalIgnoreCase)).ToList();
-                if (partial.Count == 1) hit = partial[0];
-                else if (partial.Count > 1 && ResolveOnPath(app) is null)
-                    throw new UcaException(ErrorCodes.AmbiguousTarget, $"'{app}' matches several apps")
-                    {
-                        Context = string.Join("; ", partial.Take(8).Select(a => a.Name)),
-                    };
-            }
-            if (hit.Name is not null && args is null)
-            {
-                Process.Start(new ProcessStartInfo("explorer.exe", $"shell:AppsFolder\\{hit.Path}") { UseShellExecute = true });
-                expectedName = Path.GetFileNameWithoutExtension(hit.Path).ToLowerInvariant();
-            }
-            else
-            {
-                var exe = ResolveOnPath(app) ?? app;
-                Process.Start(new ProcessStartInfo(exe, args ?? "") { UseShellExecute = true });
-                expectedName = Path.GetFileNameWithoutExtension(exe).ToLowerInvariant();
-            }
-        }
+            Process.Start(new ProcessStartInfo(plan.Target, plan.Args ?? "") { UseShellExecute = true });
 
         var sw = Stopwatch.StartNew();
         WindowInfo? fallback = null;
@@ -408,7 +386,7 @@ public sealed class WindowService
             Thread.Sleep(50);
             var now = List();
             var fresh = now.Where(w => !before.Contains(w.Handle)).ToList();
-            var best = fresh.FirstOrDefault(w => expectedName is not null && w.App == expectedName) ?? fresh.FirstOrDefault(w => w.Kind == "app");
+            var best = fresh.FirstOrDefault(w => w.App == expectedName) ?? fresh.FirstOrDefault(w => w.Kind == "app");
             if (best is not null) return WaitTitled(best);
             var fg = GetForegroundWindow();
             if (fg != fgBefore && fg != 0)

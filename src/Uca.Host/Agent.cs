@@ -63,6 +63,8 @@ public sealed record Target(nint Hwnd, WindowInfo? Window, UiaService.Entry? Ele
     public ElementNode? AtPoint { get; init; }
     /// <summary>OCR text at Point (c7.oN targets): also judged by the risk check.</summary>
     public string? PointText { get; init; }
+    /// <summary>launch: what will start, resolved once so the gate judges what the burst runs.</summary>
+    public LaunchPlan? Launch { get; init; }
 }
 
 /// <summary>Wires the backends together; one instance per daemon, shared by all sessions.</summary>
@@ -92,6 +94,8 @@ public sealed partial class Agent : IDisposable
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
         Policy = new PolicyStore(Ui, Journal);
         Policy.Start();
+        // Prewarm the Start-menu list off every burst and gate: enumerating shell:AppsFolder can take seconds.
+        ThreadPool.QueueUserWorkItem(_ => Windows.InstalledApps());
     }
 
     public void Dispose()

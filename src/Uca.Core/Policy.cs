@@ -224,7 +224,8 @@ public static partial class RiskClassifier
     /// <summary>
     /// Starting a program, with a file to open or a web page, is everyday work. What runs arbitrary code is not: a shell,
     /// interpreter or installer given arguments, a script/installer/shortcut file, a non-web link (its handler does what
-    /// the link says). <see cref="ActionContext.Launch"/> is the resolved path when the app was found on PATH.
+    /// the link says). <see cref="ActionContext.Launch"/> is what <see cref="LaunchResolver"/> resolved: the file, link, PATH
+    /// command or Start-menu entry target that really starts.
     /// </summary>
     static Verdict Launch(ActionContext c)
     {

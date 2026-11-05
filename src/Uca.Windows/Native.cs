@@ -63,6 +63,8 @@ internal static class Native
     [StructLayout(LayoutKind.Sequential)]
     public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
     [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+    public const uint SPI_GETFOREGROUNDLOCKTIMEOUT = 0x2000;
+    [DllImport("user32.dll")] public static extern bool SystemParametersInfoW(uint action, uint param, out uint value, uint winIni);
 
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(nint hwnd, int attr, out RECT value, int size);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(nint hwnd, int attr, out int value, int size);
