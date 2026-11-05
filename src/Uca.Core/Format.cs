@@ -69,7 +69,8 @@ public static class Format
     {
         var sb = new StringBuilder();
         sb.Append(w.Id).Append(' ').Append(w.Kind).Append(" \"").Append(Clip(w.Title, 90)).Append("\" ").Append(w.App);
-        if (w.Has(WindowFlags.Minimized)) sb.Append(" min");
+        if (w.Has(WindowFlags.Hidden)) sb.Append(" hidden"); // its rect is not on screen
+        else if (w.Has(WindowFlags.Minimized)) sb.Append(" min");
         else sb.Append(' ').Append(w.Bounds);
         if (w.Monitor > 0) sb.Append(" m").Append(w.Monitor);
         if (w.OwnerId is not null) sb.Append(" owner=").Append(w.OwnerId);

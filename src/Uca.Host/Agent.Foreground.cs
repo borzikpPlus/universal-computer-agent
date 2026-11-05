@@ -214,7 +214,8 @@ public sealed partial class Agent
     /// </summary>
     T? InFront<T>(nint hwnd, Func<T> read) where T : class
     {
-        if (Ui.ControlDisabled || Windows.Describe(hwnd)?.Has(WindowFlags.OtherDesktop) == true || !_lease.Wait(2000)) return null;
+        // A window hidden to the tray would be shown by bringing it in front, which UCA never does.
+        if (Ui.ControlDisabled || Windows.Describe(hwnd) is { } dw && (dw.Has(WindowFlags.OtherDesktop) || dw.Has(WindowFlags.Hidden)) || !_lease.Wait(2000)) return null;
         try
         {
             return Foreground(() =>

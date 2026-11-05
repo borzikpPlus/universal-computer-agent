@@ -82,6 +82,8 @@ public enum WindowFlags
     Elevated = 1 << 5,
     Topmost = 1 << 6,
     OtherDesktop = 1 << 7,
+    /// <summary>Hidden to the tray (SW_HIDE): keeps its wN, read-only, never shown by UCA.</summary>
+    Hidden = 1 << 8,
 }
 
 /// <param name="Monitor">Its display's number (m2); 0 with a single monitor, so that output stays unchanged.</param>

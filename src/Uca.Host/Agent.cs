@@ -135,7 +135,10 @@ public sealed partial class Agent : IDisposable
 
         if (target is null or "desktop" && winSel is null && query is null)
         {
-            var list = Windows.List();
+            // all:true also lists windows hidden to the tray, including app windows never seen visible (an app started
+            // straight to the tray). Internal for now: the schema entry waits for the tool-text owner.
+            bool all = A.Bool(a, "all");
+            var list = Windows.List(hidden: all, unseen: all);
             sb.Append(Format.Monitors(Windows.Displays.Current().Monitors));
             foreach (var win in list) sb.Append(Format.Window(win)).Append('\n');
             if (list.Count == 0) sb.Append("no windows\n");
@@ -151,6 +154,17 @@ public sealed partial class Agent : IDisposable
         if (info.Has(WindowFlags.Elevated))
             throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} runs as administrator; UCA cannot read or control it");
         if (info.Has(WindowFlags.OtherDesktop)) sb.Append(VirtualDesktops.ReadNote(info.ClassName));
+        if (info.Has(WindowFlags.Hidden))
+        {
+            var (read, hiddenNote) = TrayWindows.ReadPlan(info.ClassName, info.App);
+            sb.Append(hiddenNote);
+            if (!read)
+            {
+                sb.Append(Delta(s));
+                Log(s, "observe", info.Id, sw);
+                return sb.ToString();
+            }
+        }
 
         if (query is not null)
         {
@@ -178,6 +192,7 @@ public sealed partial class Agent : IDisposable
                 if (Browser.Tabs().Any(t => t.Browser == info.App))
                     note = "(the covered browser hides its content from UI Automation; read pages via tab refs: observe {tabs:true})\n";
                 else if (info.Has(WindowFlags.OtherDesktop)) { } // bringing it in front would switch the user's desktop
+                else if (info.Has(WindowFlags.Hidden)) { } // never shown: it would pop up in front of the user
                 else if (InFront(hwnd, () => Uia.Snapshot(hwnd)) is { } front)
                 {
                     text = Format.Tree(front, opts).Text;
@@ -187,7 +202,8 @@ public sealed partial class Agent : IDisposable
                 else note = "(content hidden while the window is covered/minimized; act {action:\"window\",op:\"activate\"})\n";
             }
             if (text.Length > 0) sb.Append(Format.Untrusted("ui", text));
-            sb.Append(note ?? (text.Length == 0 ? "(no accessible elements: try capture with ocr)\n" : ""));
+            // capture refuses hidden windows: no OCR hint for them.
+            sb.Append(note ?? (text.Length == 0 ? info.Has(WindowFlags.Hidden) ? "(no accessible elements)\n" : "(no accessible elements: try capture with ocr)\n" : ""));
         }
         sb.Append(Delta(s));
         Log(s, "observe", info.Id, sw);
@@ -237,13 +253,17 @@ public sealed partial class Agent : IDisposable
 
     WindowInfo FindWindow(WindowSelector sel)
     {
-        var all = Windows.List();
-        // z-order: most recently active first; the user's desktop before the others (those are only readable)
-        return all.FirstOrDefault(w => sel.Matches(w) && !w.Has(WindowFlags.OtherDesktop)) ?? all.FirstOrDefault(sel.Matches)
-               ?? throw new UcaException(ErrorCodes.TargetNotFound, $"no window matches {sel}", retryable: true)
-               {
-                   Context = string.Join("; ", all.Take(10).Select(w => $"{w.Id} {w.App} \"{Format.Clip(w.Title, 40)}\"")),
-               };
+        var all = Windows.List(hidden: true);
+        // z-order: most recently active first; the user's desktop before the others, hidden ones last (both only readable)
+        if (all.Where(sel.Matches).OrderBy(w => w.Has(WindowFlags.Hidden) ? 2 : w.Has(WindowFlags.OtherDesktop) ? 1 : 0).FirstOrDefault() is { } hit)
+            return hit;
+        // Hidden to the tray is not "no window": say which one is there, read-only.
+        var tray = all.FirstOrDefault(w => w.Has(WindowFlags.Hidden) && sel.Matches(w with { Flags = w.Flags & ~WindowFlags.Hidden }));
+        throw new UcaException(ErrorCodes.TargetNotFound,
+            $"no window matches {sel}" + (tray is null ? "" : $"; {tray.Id} {tray.App} matches but is hidden to the tray (read-only: observe {tray.Id})"), retryable: true)
+        {
+            Context = string.Join("; ", all.Where(w => !w.Has(WindowFlags.Hidden)).Take(10).Select(w => $"{w.Id} {w.App} \"{Format.Clip(w.Title, 40)}\"")),
+        };
     }
 
     // ---- capture -----------------------------------------------------------------------------------------------
@@ -286,6 +306,7 @@ public sealed partial class Agent : IDisposable
             var (hwnd, elem) = ResolveScope(s, target is "screen" ? null : target, winSel);
             win = Windows.Describe(hwnd)!;
             if (win.Has(WindowFlags.Minimized)) throw new UcaException(ErrorCodes.NotInteractable, $"{win.Id} is minimized; restore it first");
+            if (win.Has(WindowFlags.Hidden)) throw new UcaException(ErrorCodes.WindowHidden, $"{win.Id} is hidden to the tray: nothing of it is on screen");
             src = elem is int eid ? Uia.Resolve(hwnd, eid).Node.Bounds.Intersect(win.Bounds) : win.Bounds;
             what = elem is null ? win.Id : $"{win.Id}.e{elem}";
         }
@@ -349,9 +370,9 @@ public sealed partial class Agent : IDisposable
     /// <summary>Window-level news since this session's previous call, in one short line.</summary>
     string Delta(Session s)
     {
-        var now = Windows.List();
+        var now = Windows.List(hidden: true); // a window hidden to the tray is news ("w5 hidden"), not gone
         var map = now.ToDictionary(w => w.Handle);
-        var fg = now.FirstOrDefault(w => w.Has(WindowFlags.Foreground));
+        var fg = now.FirstOrDefault(w => w.Has(WindowFlags.Foreground) && !w.Has(WindowFlags.Hidden));
         // Parallel calls of one session: each piece of news goes to exactly one of them.
         lock (s.DeltaLock)
         {
@@ -361,18 +382,7 @@ public sealed partial class Agent : IDisposable
             s.SeenFg = fg?.Handle ?? 0;
             if (prev is null) return "";
 
-            var parts = new List<string>();
-            foreach (var w in now)
-            {
-                if (!prev.TryGetValue(w.Handle, out var p))
-                    parts.Add($"+{w.Id} {w.Kind} \"{Format.Clip(w.Title, 50)}\" {w.App}");
-                else if (p.Title != w.Title)
-                    parts.Add($"~{w.Id} \"{Format.Clip(w.Title, 50)}\"");
-                if (w.Has(WindowFlags.Hung) && !(p?.Has(WindowFlags.Hung) ?? false)) parts.Add($"!{w.Id} HUNG");
-            }
-            foreach (var (h, p) in prev)
-                if (!map.ContainsKey(h)) parts.Add($"-{p.Id}");
-            if (fg is not null && fg.Handle != prevFg) parts.Add($"fg={fg.Id}");
+            var parts = WindowDelta.Parts(prev, now, prevFg, fg);
             TabDelta(s, parts);
             if (parts.Count == 0) return "";
             return "Δ " + string.Join("; ", parts.Take(10)) + (parts.Count > 10 ? $"; +{parts.Count - 10} more" : "") + "\n";

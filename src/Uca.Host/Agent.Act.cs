@@ -170,7 +170,7 @@ public sealed partial class Agent
             var hw = cap.Hwnd != 0 ? cap.Hwnd : WindowService.WindowAt(p.X, p.Y);
             var hwInfo = Windows.Describe(hw);
             NotOwnWindow(hwInfo);
-            if (action != "read") VirtualDesktops.RefuseAct(hwInfo);
+            if (action != "read") { VirtualDesktops.RefuseAct(hwInfo); TrayWindows.RefuseAct(hwInfo); }
             return PointTarget(action, a, hw, hwInfo, p, $"{target}@({p.X},{p.Y})") with { PointText = ocrText, Display = cap.Display, Anchor = anchor };
         }
 
@@ -192,7 +192,8 @@ public sealed partial class Agent
         if (info.Has(WindowFlags.Elevated))
             throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} {info.App} runs as administrator; UCA cannot control it (by design)");
         NotOwnWindow(info);
-        if (action != "read") VirtualDesktops.RefuseAct(info); // plan read steps resolve through here too
+        if (action != "read") { VirtualDesktops.RefuseAct(info); TrayWindows.RefuseAct(info); } // plan read steps resolve through here too
+        else TrayWindows.RefuseRead(info);
 
         if (query is not null)
         {
@@ -774,6 +775,7 @@ public sealed partial class Agent
             var h = Windows.HandleOf(r.ScopeRef);
             // On another desktop its screen spot shows one of the user's own windows: the drop would land there.
             VirtualDesktops.RefuseAct(Windows.Describe(h));
+            TrayWindows.RefuseAct(Windows.Describe(h));
             var e = Uia.Resolve(h, r.ItemId);
             return e.Node.Bounds.Center;
         }
@@ -826,13 +828,13 @@ public sealed partial class Agent
         if (A.Get(c, "all") is { ValueKind: JsonValueKind.Array } all) return all.EnumerateArray().All(x => Eval(s, x));
         if (A.Obj(c, "not") is { } not) return !Eval(s, not);
         if (A.Obj(c, "window") is { } ws && !c.TryGetProperty("role", out _) && WindowSelector.FromJson(ws) is { } wsel && c.EnumerateObject().Count() == 1)
-            return Windows.List().Any(wsel.Matches);
+            return Windows.List(hidden: wsel.Hidden).Any(wsel.Matches);
         if (A.Obj(c, "fg") is { } fgs && WindowSelector.FromJson(fgs) is { } fsel)
             return Windows.Describe(WindowService.Foreground()) is { } fw && fsel.Matches(fw);
         if (A.Get(c, "gone") is { } gone)
         {
             if (gone.ValueKind == JsonValueKind.String) return !RefAlive(s, gone.GetString()!);
-            if (WindowSelector.FromJson(gone) is { } gsel) return !Windows.List().Any(gsel.Matches);
+            if (WindowSelector.FromJson(gone) is { } gsel) return !Windows.List(hidden: gsel.Hidden).Any(gsel.Matches);
         }
         if (A.Obj(c, "exists") is { } ex) return FindIn(s, ex, Selector.FromJson(ex)) > 0;
         if (A.Str(c, "text") is { } text) return FindIn(s, c, new Selector { NameContains = text }) > 0;
@@ -850,14 +852,15 @@ public sealed partial class Agent
             if (winRef is not null) hwnd = Windows.HandleOf(winRef);
             else if (winObj is { } wo && WindowSelector.FromJson(wo) is { } wsel)
             {
-                var w = Windows.List().FirstOrDefault(wsel.Matches);
+                var w = Windows.List(hidden: wsel.Hidden).FirstOrDefault(wsel.Matches);
                 if (w is null) return 0;
                 hwnd = (nint)w.Handle;
             }
             else hwnd = SessionWindow(s);
+            TrayWindows.RefuseRead(Windows.Describe(hwnd)); // a hidden Electron/Qt tree is not trusted: no match
             return Uia.Find(hwnd, sel, limit: 1).Count;
         }
-        catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound) { return 0; }
+        catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound or ErrorCodes.WindowHidden) { return 0; }
     }
 
     bool RefAlive(Session s, string r)
