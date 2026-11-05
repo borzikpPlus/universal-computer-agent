@@ -293,6 +293,9 @@ public sealed class UiThread : IDisposable
         _tray?.ShowBalloonTip(2000, "UCA", disabled ? "Управление компьютером отключено" : "Управление компьютером включено", ToolTipIcon.Info);
     }
 
+    /// <summary>One tray notification (no window, no focus change).</summary>
+    public void Notify(string title, string text) => Post(() => _tray?.ShowBalloonTip(10000, title, text, ToolTipIcon.Warning));
+
     /// <summary>Orange icon while the agent drives input.</summary>
     public void SetBusy(bool busy)
     {

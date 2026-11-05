@@ -78,7 +78,27 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         u = new InputUnion { mi = new MOUSEINPUT { dx = dx, dy = dy, mouseData = unchecked((uint)data), dwFlags = flags, dwExtraInfo = UcaInputMarker } },
     };
 
-    public void KeyDownUp(ushort vk, bool down) => Send([Key(vk, !down, IsExtended(vk))]);
+    /// <summary>The burst-in-progress record: a key or button held between two SendInput calls is noted there.</summary>
+    public BurstRecord? Burst { get; set; }
+
+    public const ushort VkLeftButton = 0x01;
+
+    public void KeyDownUp(ushort vk, bool down)
+    {
+        // Noted before the press and cleared only after the release went through: a crash in between is then undone.
+        if (down) Burst?.KeyDown(vk);
+        Send([Key(vk, !down, IsExtended(vk))]);
+        if (!down) Burst?.KeyUp(vk);
+    }
+
+    public static bool IsDown(ushort vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    /// <summary>Releases a key or the left button that a burst left down (crash recovery).</summary>
+    public void Release(ushort vk)
+    {
+        if (vk == VkLeftButton) { Send([Mouse(MOUSEEVENTF_LEFTUP)]); Burst?.KeyUp(vk); }
+        else KeyDownUp(vk, down: false);
+    }
 
     public void Keys(IReadOnlyList<KeyChord> chords)
     {
@@ -216,6 +236,7 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         CheckUser();
         Move(x1, y1);
         Thread.Sleep(30);
+        Burst?.KeyDown(VkLeftButton);
         Send([Mouse(MOUSEEVENTF_LEFTDOWN)]);
         try
         {
@@ -231,7 +252,7 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         finally
         {
             // Even if a move failed midway (secure desktop, UIPI), the button must not stay down.
-            try { Send([Mouse(MOUSEEVENTF_LEFTUP)]); } catch (UcaException) { }
+            try { Send([Mouse(MOUSEEVENTF_LEFTUP)]); Burst?.KeyUp(VkLeftButton); } catch (UcaException) { }
         }
     }
 

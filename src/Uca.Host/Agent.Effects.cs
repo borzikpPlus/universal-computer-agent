@@ -21,22 +21,13 @@ public sealed partial class Agent
         s.RefWindows.TryAdd(hwnd, 0);
     }
 
-    async Task<string> Effects(Session s, CancellationToken ct)
-    {
-        try
-        {
-            if (s.LastActTab != 0) return await TabEffects(s, s.LastActTab, ct);
-            return await Task.Run(() => WindowEffects(s, s.LastActWindow), ct);
-        }
-        catch (UcaException) { return ""; } // best effort: the action itself already succeeded
-        catch (OperationCanceledException) { return ""; }
-        catch (Exception ex)
-        {
-            // Never turn a done action (a sent message) into an error the model would "fix" by doing it again.
-            Host.Log.Error(ex, "effects");
-            return "";
-        }
-    }
+    /// <summary>Best effort: the action itself already succeeded, so a failure here reads "effects unavailable".</summary>
+    Task<string> Effects(Session s, CancellationToken ct) => Evidence.Safe(async () =>
+        s.LastActTab != 0 ? await TabEffects(s, s.LastActTab, ct) : await Task.Run(() => WindowEffects(s, s.LastActWindow), ct),
+        ex => Host.Log.Error(ex, "effects"));
+
+    /// <summary>Delta after an action: evidence too, never an error for a done action.</summary>
+    string SafeDelta(Session s) => Evidence.Safe(() => Delta(s), ex => Host.Log.Error(ex, "delta"));
 
     string WindowEffects(Session s, nint hwnd)
     {

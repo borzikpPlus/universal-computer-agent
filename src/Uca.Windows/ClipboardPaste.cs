@@ -26,9 +26,11 @@ public static class ClipboardPaste
             var d = new DataObject();
             d.SetText(text.Replace("\r\n", "\n").Replace("\n", "\r\n"), TextDataFormat.UnicodeText);
             MarkPrivate(d);
+            // Noted first: if UCA dies before the restore below, the restarted daemon tells the user their clipboard is gone.
+            input.Burst?.ClipboardSwapped(true);
             Clipboard.SetDataObject(d, copy: true, retryTimes: 10, retryDelay: 30);
         });
-        if (!ours || !readable) return false;
+        if (!ours || !readable) { input.Burst?.ClipboardSwapped(false); return false; }
         try
         {
             input.Keys(KeySyntax.Parse("Ctrl+V"));
@@ -41,7 +43,7 @@ public static class ClipboardPaste
         finally
         {
             // Best effort: the text is already pasted, so a busy clipboard here must not turn the paste into an error.
-            Sta(_ =>
+            if (Sta(_ =>
             {
                 if (saved is { } s && s.GetFormats(false).Length > 0)
                 {
@@ -49,7 +51,7 @@ public static class ClipboardPaste
                     Clipboard.SetDataObject(s, copy: true, retryTimes: 10, retryDelay: 30);
                 }
                 else Clipboard.Clear(); // it was empty before
-            });
+            })) input.Burst?.ClipboardSwapped(false);
         }
         return true;
     }
