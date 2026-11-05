@@ -84,6 +84,15 @@ public sealed class KeyedExecutor
     /// <summary>True on a worker whose current call passed its deadline: long walks stop early to free the thread.</summary>
     public static bool CurrentExpired => t_item?.Expired == true;
 
+    /// <summary>True when called from one of this executor's workers (a nested call runs inline).</summary>
+    public bool OnWorker => t_item?.Owner == this;
+
+    /// <summary>Our calls running in <paramref name="process"/> now, and whether a hung call quarantines it.</summary>
+    public (int Running, bool Quarantined) Load(long process)
+    {
+        lock (_gate) return (_lanes.Values.Count(l => l.Running?.Key.Process == process), _quarantine.ContainsKey(process));
+    }
+
     public ExecutorStats Stats
     {
         get

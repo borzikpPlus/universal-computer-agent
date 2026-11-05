@@ -46,6 +46,7 @@ public sealed class UiaService
         _uia = new CUIAutomation8();
         if (_uia is IUIAutomation2 u2)
         {
+            // Process-wide for every read (C12): no shorter "probe" instance; UiaExecutor tells hung from busy instead.
             u2.ConnectionTimeout = 2000;
             u2.TransactionTimeout = 3000;
         }

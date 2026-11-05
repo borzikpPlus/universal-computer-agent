@@ -9,6 +9,7 @@ public static class ErrorCodes
     public const string NotInteractable = "NOT_INTERACTABLE";
     public const string FocusLost = "FOCUS_LOST";
     public const string AppHung = "APP_HUNG";
+    public const string AppBusy = "APP_BUSY";
     public const string ElevatedTarget = "ELEVATED_TARGET";
     public const string OtherDesktop = "OTHER_DESKTOP";
     public const string Timeout = "TIMEOUT";
