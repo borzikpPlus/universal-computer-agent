@@ -48,8 +48,9 @@ public sealed partial class Agent
             {
                 var root = Uia.SnapshotSettled((nint)w.Handle, w.ClassName, w.Bounds);
                 RememberWindow(s, (nint)w.Handle, root, w);
-                sb.Append(Format.Window(w)).Append(" (new)\n")
-                  .Append(Format.Tree(root, new TreeOptions(MaxItems: NewWindowLines, Viewport: w.Bounds)).Text);
+                sb.Append(Format.Window(w)).Append(" (new)\n");
+                if (Format.Tree(root, new TreeOptions(MaxItems: NewWindowLines, Viewport: w.Bounds)).Text is { Length: > 0 } tree)
+                    sb.Append(Format.Untrusted("ui", tree));
                 if ((nint)w.Handle == hwnd) hwnd = 0;
             }
         }
@@ -59,7 +60,7 @@ public sealed partial class Agent
             var after = Format.LinesById(Format.Tree(root, CacheOptions(info)).Text);
             s.WinLines[hwnd] = after;
             var d = Format.Diff(before, after, EffectLines);
-            if (d.Length > 0) sb.Append(info.Id).Append(" changed:\n").Append(d);
+            if (d.Length > 0) sb.Append(info.Id).Append(" changed:\n").Append(Format.Untrusted("ui", d));
         }
         return sb.ToString();
     }
