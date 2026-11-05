@@ -78,6 +78,8 @@ public static partial class RiskClassifier
         "bash", "wsl", "sh", "python", "pythonw", "py", "node", "reg", "schtasks", "sc", "netsh", "bcdedit", "certutil",
         "bitsadmin", "winget", "choco", "scoop", "taskkill", "shutdown", "diskpart", "cipher", "wmic", "msbuild",
         "installutil", "forfiles", "robocopy", "curl", "wget",
+        // Hosts that start another command line (wt, conhost, pcalua) or run code/hooks/builds (dotnet, git).
+        "wt", "windowsterminal", "openconsole", "conhost", "pcalua", "dotnet", "git", "git-bash", "git-cmd",
     };
 
     // Started directly, these run code or change the system: scripts, installers, shortcuts to anything.
@@ -145,7 +147,8 @@ public static partial class RiskClassifier
             case "launch":
                 return Launch(c);
             case "navigate" or "tab":
-                return Ok();
+                // Closing a tab loses its unsent input and history, like closing a window: R2, which the act log records.
+                return c.Action == "tab" && c.Op == "close" ? Ok(Risk.R2, "close tab") : Ok();
             case "eval":
                 return Ask(Kinds.Eval, "runs JavaScript inside the page (can read and send its data)");
             case "drag":
@@ -239,7 +242,29 @@ public static partial class RiskClassifier
             return Ask(Kinds.Command, $"runs \"{Format.Clip(Path.GetFileName(what), 40)}\" (a script, installer or shortcut)");
         if (!string.IsNullOrWhiteSpace(c.Text) && CommandRunners.Contains(Path.GetFileNameWithoutExtension(what)))
             return Ask(Kinds.Command, $"starts {Path.GetFileNameWithoutExtension(what)} with arguments (it runs whatever they say)");
+        // Explorer opens its argument with the default handler: given a script, installer, shortcut or non-web link, it runs it.
+        if (Path.GetFileNameWithoutExtension(what).Equals("explorer", StringComparison.OrdinalIgnoreCase) && ExplorerRuns(c.Text) is { } v)
+            return v;
         return Ok(Risk.R2, "launch app");
+    }
+
+    static Verdict? ExplorerRuns(string? args)
+    {
+        var pieces = (args ?? "").Split([' ', '\t', '"', ','], StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < pieces.Length; i++)
+        {
+            var p = pieces[i];
+            // A web page opens in the browser, as when launched directly ("example.com" is not a .com program).
+            if (p.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || p.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (UriScheme().IsMatch(p) && !p.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+                return Ask(Kinds.Command, $"explorer opens the link \"{Format.Clip(p, 60)}\" (its handler app does what the link says)");
+            // "/select,C:\x.bat" only selects the file in its folder.
+            bool selected = i > 0 && pieces[i - 1].Equals("/select", StringComparison.OrdinalIgnoreCase);
+            if (!selected && ScriptExtensions.Contains(Path.GetExtension(p)))
+                return Ask(Kinds.Command, $"explorer opens \"{Format.Clip(Path.GetFileName(p), 40)}\" (a script, installer or shortcut runs)");
+        }
+        return null;
     }
 
     public static bool IsMessenger(ActionContext c) =>
