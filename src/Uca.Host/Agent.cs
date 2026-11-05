@@ -194,6 +194,20 @@ public sealed partial class Agent : IDisposable
         return sb.ToString();
     }
 
+    /// <summary>
+    /// The window that an action, query or condition without a target means: the one this session works with, never
+    /// whatever has the focus (UCA keeps the user's own window in front). When that window is blocked by a modal
+    /// dialog it opened (Save As after Ctrl+S), the dialog: input to the blocked window goes nowhere. Only a session
+    /// that has not worked with any window yet falls back to the foreground window.
+    /// </summary>
+    nint SessionWindow(Session s)
+    {
+        if (s.LastWindow == 0 || Windows.Describe(s.LastWindow) is not { } w) return WindowService.Foreground();
+        if (!w.Has(WindowFlags.Disabled)) return s.LastWindow;
+        var dialog = Windows.List().FirstOrDefault(x => x.OwnerId == w.Id && x.Kind == "dialog"); // z-order: newest first
+        return dialog is null ? s.LastWindow : (nint)dialog.Handle;
+    }
+
     (nint Hwnd, int? Elem) ResolveScope(Session s, string? target, WindowSelector? winSel)
     {
         nint hwnd;
@@ -212,7 +226,7 @@ public sealed partial class Agent : IDisposable
             if (r.Item == 'e') elem = r.ItemId;
         }
         else if (winSel is not null) hwnd = (nint)FindWindow(winSel).Handle;
-        else hwnd = WindowService.Foreground();
+        else hwnd = SessionWindow(s);
         if (hwnd == 0) throw new UcaException(ErrorCodes.TargetNotFound, "no foreground window");
         if (elem is int stale && !s.RefWindows.ContainsKey(hwnd))
             throw new UcaException(ErrorCodes.StaleRef,

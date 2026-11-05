@@ -173,7 +173,7 @@ public sealed partial class Agent
         {
             // Keys/text go to the window this session works with, never to whatever happens to have focus; into the
             // text field it picked last, if any.
-            hwnd = s.LastWindow != 0 && Windows.Describe(s.LastWindow) is not null ? s.LastWindow : WindowService.Foreground();
+            hwnd = SessionWindow(s);
             elem = null;
             if (s.Field.Hwnd == hwnd)
                 try { elem = Uia.Resolve(hwnd, s.Field.Id).Node.Id; }
@@ -780,7 +780,7 @@ public sealed partial class Agent
                 if (w is null) return 0;
                 hwnd = (nint)w.Handle;
             }
-            else hwnd = s.LastWindow != 0 ? s.LastWindow : WindowService.Foreground();
+            else hwnd = SessionWindow(s);
             return Uia.Find(hwnd, sel, limit: 1).Count;
         }
         catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound) { return 0; }
