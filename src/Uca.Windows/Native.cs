@@ -95,6 +95,7 @@ internal static class Native
     public const int SW_MINIMIZE = 6, SW_MAXIMIZE = 3, SW_RESTORE = 9, SW_SHOW = 5;
     public const uint WM_CLOSE = 0x0010, WM_NULL = 0x0000;
     public const int WM_DISPLAYCHANGE = 0x007E;
+    public const int HSHELL_FLASH = 0x8006; // HSHELL_REDRAW | HSHELL_HIGHBIT: a window flashes its taskbar button
     public const uint SMTO_ABORTIFHUNG = 0x2;
     public const uint SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2;
     public const nint HWND_TOPMOST = -1, HWND_NOTOPMOST = -2;
@@ -147,6 +148,9 @@ internal static class Native
     [DllImport("user32.dll")] public static extern bool UnhookWinEvent(nint hook);
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(nint hwnd, int id, uint mods, uint vk);
     [DllImport("user32.dll")] public static extern bool UnregisterHotKey(nint hwnd, int id);
+    [DllImport("user32.dll")] public static extern bool RegisterShellHookWindow(nint hwnd);
+    [DllImport("user32.dll")] public static extern bool DeregisterShellHookWindow(nint hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint RegisterWindowMessageW(string name);
 
     public const int WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14;
     public const uint LLMHF_INJECTED = 0x1, LLKHF_INJECTED = 0x10, LLKHF_EXTENDED = 0x1;

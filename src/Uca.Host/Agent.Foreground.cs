@@ -40,6 +40,13 @@ public sealed partial class Agent
     void GiveBack(nint user, int minMs)
     {
         if (Windows.Describe(user) is null) return;
+        long start = Environment.TickCount64;
+        try { GiveBackLoop(user, minMs); }
+        finally { Dist().NoteGiveBack(Environment.TickCount64 - start, WindowService.Foreground() == user); }
+    }
+
+    void GiveBackLoop(nint user, int minMs)
+    {
         long now = Environment.TickCount64, minUntil = now + minMs, giveUp = now + 1500, stableSince = 0;
         while ((now = Environment.TickCount64) < giveUp)
         {
@@ -63,7 +70,9 @@ public sealed partial class Agent
     T Quietly<T>(Func<T> body)
     {
         var user = UserWindow();
+        Dist().BeginBurst(BurstTier.Quiet);
         bool pinned = user != 0 && Pin(user);
+        long shieldStart = Environment.TickCount64;
         Ui.ShieldBegin(3000, keysOnly: true);
         try { return body(); }
         finally
@@ -73,7 +82,7 @@ public sealed partial class Agent
             if (user != 0 && WindowService.Foreground() != user) GiveBack(user, 0);
             if (pinned) Unpin(user);
             // Invisible to the user and their Esc reaches their own app: it closes their popup, it does not stop UCA.
-            EndShield(user, honourEsc: false);
+            EndShield(user, ShieldMode.KeysOnly, shieldStart, honourEsc: false);
         }
     }
 
@@ -81,19 +90,26 @@ public sealed partial class Agent
     /// Replays what the user typed meanwhile, but only into their own window: if it could not be given back, their
     /// keystrokes (a password, a message ending in Enter) would land in the agent's target instead.
     /// </summary>
-    void EndShield(nint user, bool honourEsc = true)
+    void EndShield(nint user, ShieldMode mode, long since, bool honourEsc = true)
     {
         var r = Ui.ShieldEnd();
+        long holdMs = Environment.TickCount64 - since;
         if (r.Aborted && honourEsc) _userStopped = true;
-        Input.Replay(ShieldState.ForReplay(r.Held, user == 0 || WindowService.Foreground() == user));
+        var replay = ShieldState.ForReplay(r.Held, user == 0 || WindowService.Foreground() == user);
+        Dist().NoteShield(mode, holdMs, r, replay);
+        Input.Replay(replay);
     }
 
     void Quietly(Action body) => Quietly(() => { body(); return 0; });
 
+    /// <param name="peek">A read-only look at a covered window (journaled as a peek, not an action).</param>
     async Task<T> ForegroundAsync<T>(Func<Task<T>> body, CancellationToken ct, bool keepFocus = false, int shieldMs = 3000, int waitIdleMs = 90_000,
-        bool keyboard = false)
+        bool keyboard = false, bool peek = false)
     {
-        await WaitUserIdle(waitIdleMs, ct);
+        var dist = Dist();
+        long idleStart = Environment.TickCount64;
+        try { await WaitUserIdle(waitIdleMs, ct); }
+        finally { dist.IdleWaitMs += Environment.TickCount64 - idleStart; }
         // The wait above can take a while: the user may have switched control off (Ctrl+Alt+Esc) or pressed Esc meanwhile.
         if (Ui.ControlDisabled)
             throw new UcaException(ErrorCodes.Disabled, "the user disabled computer control (tray / Ctrl+Alt+Esc); ask them to re-enable");
@@ -101,11 +117,14 @@ public sealed partial class Agent
         bool restore = !keepFocus; // the user may be watching without touching anything: always give their window back
         var prevFg = UserWindow();
         var prevCursor = InputService.Cursor();
+        long shieldStart = Environment.TickCount64;
         Ui.ShieldBegin(shieldMs);
         try
         {
             Input.BeginAction();
             _pinned = keyboard && restore && prevFg != 0 && Pin(prevFg) ? prevFg : 0;
+            // Pinned, the target takes focus behind the user's window; unpinned, the user sees it come to the front.
+            dist.BeginBurst(peek ? BurstTier.Peek : _pinned != 0 ? BurstTier.Keys : BurstTier.Front);
             return await body();
         }
         finally
@@ -119,14 +138,15 @@ public sealed partial class Agent
                 if (_pinned != 0) Unpin(_pinned); // after its focus is back, so it never drops below the target
                 _pinned = 0;
                 InputService.SetCursor(prevCursor);
-                EndShield(prevFg);
+                dist.NoteCursor(InputService.Cursor() == prevCursor);
+                EndShield(prevFg, ShieldMode.All, shieldStart);
             }
         }
     }
 
     Task<T> Foreground<T>(Func<T> body, CancellationToken ct, bool keepFocus = false, int shieldMs = 3000, int waitIdleMs = 90_000,
-        bool keyboard = false) =>
-        ForegroundAsync(() => Task.FromResult(body()), ct, keepFocus, shieldMs, waitIdleMs, keyboard);
+        bool keyboard = false, bool peek = false) =>
+        ForegroundAsync(() => Task.FromResult(body()), ct, keepFocus, shieldMs, waitIdleMs, keyboard, peek);
 
     /// <summary>Real mouse input inside a keyboard burst: the target must really be in front under the cursor.</summary>
     void BeforeMouse(nint hwnd)
@@ -134,6 +154,7 @@ public sealed partial class Agent
         if (_pinned == 0) return;
         Unpin(_pinned);
         _pinned = 0;
+        Dist().Raise(BurstTier.Front);
         WindowService.Raise(hwnd);
     }
 
@@ -219,7 +240,7 @@ public sealed partial class Agent
                 Windows.Activate(hwnd, Input);
                 Thread.Sleep(150);
                 return read();
-            }, CancellationToken.None, waitIdleMs: 3000).GetAwaiter().GetResult();
+            }, CancellationToken.None, waitIdleMs: 3000, peek: true).GetAwaiter().GetResult();
         }
         catch (UcaException) { return null; }
         finally { _lease.Release(); }

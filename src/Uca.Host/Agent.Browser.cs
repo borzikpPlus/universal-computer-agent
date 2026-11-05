@@ -83,6 +83,7 @@ public sealed partial class Agent
         var sb = new StringBuilder(TabLine(tab)).Append('\n');
         int max = Math.Clamp(A.Int(a, "max") ?? 150, 1, 2000);
         JsonElement res;
+        string strategy = A.Bool(a, "text") ? "dom_text" : A.Obj(a, "query") is not null ? "dom_query" : "dom";
         if (A.Bool(a, "text"))
             res = await Browser.Page(r.ScopeId, "act", new { id = r.Item == 'e' ? r.ItemId : (int?)null, action = "text", max = Math.Clamp(A.Int(a, "max") ?? 6000, 100, 200_000) }, ct);
         else if (A.Obj(a, "query") is { } q)
@@ -96,8 +97,9 @@ public sealed partial class Agent
         RememberDoc(s, r.ScopeId, res); // the refs just shown belong to this page
         var body = A.Str(res, "text") ?? "";
         sb.Append("⟦untrusted:web⟧\n").Append(body.Length == 0 ? "(nothing found)" : Format.Fence(body)).Append("\n⟦/untrusted⟧\n");
+        long pageMs = sw.ElapsedMilliseconds;
         sb.Append(Delta(s));
-        Log(s, "observe", tab.Ref, sw);
+        Log(s, "observe", tab.Ref, sw, extra: ObserveStats(strategy, pageMs, null));
         return sb.ToString();
     }
 

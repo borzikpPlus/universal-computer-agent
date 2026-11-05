@@ -44,6 +44,9 @@ public sealed class UiThread : IDisposable
     public string? SetupError { get; private set; }
     /// <summary>The startup self-check of this thread's QoS and priority (the host logs it).</summary>
     public string? QosState { get; private set; }
+    int _flashes;
+    /// <summary>Taskbar flashes seen so far (any window's): a refused focus request shows as one. Read as a difference.</summary>
+    public int Flashes => Volatile.Read(ref _flashes);
 
     public UiThread(PhysicalInputMonitor monitor, string stateDir, string journalDir)
     {
@@ -67,8 +70,10 @@ public sealed class UiThread : IDisposable
         // on battery: a demoted thread here lags the user's own mouse and keyboard.
         QosState = ThreadTuning.ApplyToCurrent(Uca.Core.ThreadRole.InputHooks);
         Application.EnableVisualStyles();
-        _host = new HostForm(() => DisplayChanged?.Invoke()) { ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow, Opacity = 0 };
+        _host = new HostForm(() => DisplayChanged?.Invoke(), () => Interlocked.Increment(ref _flashes)) { ShellMsg = (int)RegisterWindowMessageW("SHELLHOOK"), ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow, Opacity = 0 };
         _ = _host.Handle; // create the window without showing it
+        // Shell notifications, only to count taskbar flashes for the disturbance ledger (passive: changes nothing).
+        RegisterShellHookWindow(_host.Handle);
         // Consume the launcher's "start hidden" hint on this invisible window, not on the first real dialog.
         ShowWindow(_host.Handle, 0);
         _iconActive = MakeIcon(Color.FromArgb(46, 160, 67));
@@ -115,6 +120,7 @@ public sealed class UiThread : IDisposable
         Application.Run();
 
         foreach (var h in _winHooks) UnhookWinEvent(h);
+        DeregisterShellHookWindow(_host.Handle);
         UnhookWindowsHookEx(_mouseHook);
         UnhookWindowsHookEx(_kbdHook);
         _tray.Visible = false;
@@ -125,11 +131,14 @@ public sealed class UiThread : IDisposable
     /// The hidden top-level window: it receives the WM_DISPLAYCHANGE broadcast (a sent message, so a message filter never
     /// sees it). Handled here instead of SystemEvents, which would start its own window thread.
     /// </summary>
-    sealed class HostForm(Action onDisplayChange) : Form
+    sealed class HostForm(Action onDisplayChange, Action onFlash) : Form
     {
+        public int ShellMsg = -1;
+
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WM_DISPLAYCHANGE) onDisplayChange();
+            else if (m.Msg == ShellMsg && ShellMsg > 0 && (int)m.WParam == HSHELL_FLASH) onFlash();
             base.WndProc(ref m);
         }
     }

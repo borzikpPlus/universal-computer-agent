@@ -27,6 +27,8 @@ public sealed class Session
     public readonly ConcurrentDictionary<int, (string Url, Dictionary<int, string> Lines)> TabLines = new();
     public nint LastActWindow;
     public bool ExpectNav;
+    /// <summary>The model's think time between this session's calls (journaled as gap_ms).</summary>
+    public readonly GapMeter Gaps = new();
     StrongBox<JsonElement>? _lastRun;
     public JsonElement? LastRunSteps
     {
@@ -103,6 +105,7 @@ public sealed partial class Agent : IDisposable
         // Monitor plugged, resolution changed (WM_DISPLAYCHANGE): points from earlier captures no longer map to the screen.
         Ui.DisplayChanged += Windows.Displays.Invalidate;
         Ui.WindowDestroyed += Uia.Forget; // per-window caches must not outlive the handle value
+        Windows.Activated += NoteActivation;
         Browser.Changed += State.Bump;
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
@@ -136,17 +139,23 @@ public sealed partial class Agent : IDisposable
         if (target is null or "desktop" && winSel is null && query is null)
         {
             var list = Windows.List();
+            long listMs = sw.ElapsedMilliseconds;
             sb.Append(Format.Monitors(Windows.Displays.Current().Monitors));
             foreach (var win in list) sb.Append(Format.Window(win)).Append('\n');
             if (list.Count == 0) sb.Append("no windows\n");
             Delta(s); // the list itself is the news
-            Log(s, "observe", "desktop", sw);
+            Log(s, "observe", "desktop", sw, extra: ObserveStats("desktop", listMs, list.Count));
             return sb.ToString();
         }
 
         var (hwnd, elemId) = ResolveScope(s, target, winSel);
         var info = Windows.Describe(hwnd) ?? throw new UcaException(ErrorCodes.StaleRef, "window closed");
+        NoteWindow(info);
         s.RefWindows.TryAdd(hwnd, 0);
+        // What the read cost the app (snapshot_ms is UI Automation time, i.e. work on the app's UI thread).
+        string strategy;
+        long snapMs;
+        int? nodes = null;
         sb.Append(Format.Window(info)).Append('\n');
         if (info.Has(WindowFlags.Elevated))
             throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} runs as administrator; UCA cannot read or control it");
@@ -154,19 +163,25 @@ public sealed partial class Agent : IDisposable
 
         if (query is not null)
         {
+            var t0 = sw.ElapsedMilliseconds;
             var hits = Uia.Find(hwnd, query, elemId, limit: max);
+            (strategy, snapMs, nodes) = ("query", sw.ElapsedMilliseconds - t0, hits.Count);
             if (hits.Count == 0) sb.Append("no match for ").Append(query).Append('\n');
             else sb.Append(Format.Untrusted("ui", string.Concat(hits.Select(h => Format.ElementLine(h, bounds) + "\n"))));
         }
         else if (elemId is int eid && A.Bool(a, "text"))
         {
+            var t0 = sw.ElapsedMilliseconds;
             var e = Uia.Resolve(hwnd, eid);
             var text = Uia.ReadText(e, Math.Clamp(A.Int(a, "max") ?? 6000, 100, 100_000));
+            (strategy, snapMs) = ("text", sw.ElapsedMilliseconds - t0);
             sb.Append(Format.ElementLine(e.Node)).Append('\n').Append("⟦untrusted:text⟧\n").Append(Format.Fence(text)).Append("\n⟦/untrusted⟧\n");
         }
         else
         {
+            var t0 = sw.ElapsedMilliseconds;
             var root = elemId is null ? Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds) : Uia.Snapshot(hwnd, elemId);
+            (strategy, snapMs, nodes) = (elemId is null ? "tree" : "subtree", sw.ElapsedMilliseconds - t0, UiaService.Count(root));
             var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds);
             var (text, emitted, _) = Format.Tree(root, opts);
             if (elemId is null && !opts.Full) RememberWindow(s, hwnd, root, info);
@@ -182,6 +197,7 @@ public sealed partial class Agent : IDisposable
                 {
                     text = Format.Tree(front, opts).Text;
                     RememberWindow(s, hwnd, front, info);
+                    (strategy, nodes) = ("peek", UiaService.Count(front)); // snapshot_ms stays the covered read; the peek is in the ledger
                     sb.Append("(window was covered; read it in front for a moment)\n");
                 }
                 else note = "(content hidden while the window is covered/minimized; act {action:\"window\",op:\"activate\"})\n";
@@ -190,9 +206,12 @@ public sealed partial class Agent : IDisposable
             sb.Append(note ?? (text.Length == 0 ? "(no accessible elements: try capture with ocr)\n" : ""));
         }
         sb.Append(Delta(s));
-        Log(s, "observe", info.Id, sw);
+        Log(s, "observe", info.Id, sw, extra: ObserveStats(strategy, snapMs, nodes));
         return sb.ToString();
     }
+
+    static Dictionary<string, object?> ObserveStats(string strategy, long snapshotMs, int? nodes) =>
+        new() { ["strategy"] = strategy, ["snapshot_ms"] = snapshotMs, ["nodes"] = nodes };
 
     (nint Hwnd, int? Elem) ResolveScope(Session s, string? target, WindowSelector? winSel)
     {
@@ -293,6 +312,7 @@ public sealed partial class Agent : IDisposable
             sb.Append("⟦/untrusted⟧\n");
         }
         sb.Append(Delta(s));
+        NoteWindow(win);
         Log(s, "capture", what, sw, extra: new() { ["px"] = cap.Width * cap.Height, ["ocr"] = ocr });
         return (sb.ToString(), image ? cap.Bytes : null, cap.Mime);
     }
@@ -396,6 +416,7 @@ public sealed partial class Agent : IDisposable
         e["ms"] = sw.ElapsedMilliseconds;
         e["ok"] = ok;
         if (code is not null) e["code"] = code;
+        TakeStepLedger(e);
         Journal.Write(e);
     }
 
