@@ -161,13 +161,32 @@ public sealed partial class Agent : IDisposable
         else if (elemId is int eid && A.Bool(a, "text"))
         {
             var e = Uia.Resolve(hwnd, eid);
-            var text = Uia.ReadText(e, Math.Clamp(A.Int(a, "max") ?? 6000, 100, 100_000));
-            sb.Append(Format.ElementLine(e.Node)).Append('\n').Append("⟦untrusted:text⟧\n").Append(Format.Fence(text)).Append("\n⟦/untrusted⟧\n");
+            sb.Append(Format.ElementLine(e.Node)).Append('\n');
+            if (e.Node.Has(ElementFlags.Password)) sb.Append("(password field: its text is never read)\n");
+            else
+            {
+                // Read one char past the page, so the footer knows whether more follows.
+                int offset = Math.Max(0, A.Int(a, "offset") ?? 0), take = Math.Clamp(A.Int(a, "max") ?? 6000, 100, Format.TreeChars);
+                sb.Append(Format.TextPage(Uia.ReadText(e, offset + take + 1), offset, take));
+            }
+        }
+        else if (A.Bool(a, "text"))
+        {
+            // The window's visible text, no element tree: the cheap way to re-read a chat or a page without the extension.
+            var root = Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds);
+            var text = Format.VisibleText(root, new TreeOptions(Viewport: info.Bounds), n => Uia.ReadVisibleText(hwnd, n.Id, Format.TreeChars));
+            if (text.Length == 0) sb.Append("(no readable text: try capture with ocr)\n");
+            else sb.Append(Format.TextPage(text, A.Int(a, "offset") ?? 0, Math.Clamp(A.Int(a, "max") ?? Format.TreeChars, 100, Format.TreeChars)));
         }
         else
         {
+            if (A.Bool(a, "changes") && elemId is not null)
+                throw new UcaException(ErrorCodes.BadArgs, "changes compares a whole window: target w9, not an element");
+            // changes:true answers with a diff against what this session last saw; with no baseline yet, the full view.
+            Dictionary<int, string>? before = null;
+            if (A.Bool(a, "changes") && !A.Bool(a, "full")) s.WinLines.TryGetValue(hwnd, out before);
             var root = elemId is null ? Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds) : Uia.Snapshot(hwnd, elemId);
-            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds);
+            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds, MaxChars: Format.TreeChars);
             var (text, emitted, _) = Format.Tree(root, opts);
             if (elemId is null && !opts.Full) RememberWindow(s, hwnd, root, info);
             string? note = null; // UCA's own hints stay outside the untrusted block
@@ -186,6 +205,13 @@ public sealed partial class Agent : IDisposable
                 }
                 else note = "(content hidden while the window is covered/minimized; act {action:\"window\",op:\"activate\"})\n";
             }
+            if (before is not null && note is null && s.WinLines.TryGetValue(hwnd, out var after))
+            {
+                var changes = Format.Changes(info.Id, before, after, max) + Delta(s);
+                Log(s, "observe", info.Id, sw);
+                return changes;
+            }
+            if (before is not null) s.WinLines[hwnd] = before; // content hidden right now: keep the baseline for next time
             if (text.Length > 0) sb.Append(Format.Untrusted("ui", text));
             sb.Append(note ?? (text.Length == 0 ? "(no accessible elements: try capture with ocr)\n" : ""));
         }

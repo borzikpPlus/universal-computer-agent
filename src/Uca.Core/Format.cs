@@ -8,11 +8,12 @@ public sealed record EvidenceWindow(string Id, IReadOnlyDictionary<int, string>?
 
 /// <param name="Viewport">Window bounds: elements entirely outside are hidden (Qt never reports offscreen).</param>
 /// <param name="TrustOffscreen">False when the app flags everything offscreen merely because the window is covered.</param>
+/// <param name="MaxChars">Stop listing past this many chars; the footer then gives the exact offset to go on from.</param>
 public sealed record TreeOptions(bool Full = false, int MaxItems = 150, int Offset = 0, bool Bounds = false,
-    Rect? Viewport = null, bool TrustOffscreen = true);
+    Rect? Viewport = null, bool TrustOffscreen = true, int MaxChars = int.MaxValue);
 
 /// <summary>Token-lean text rendering. One element per line, refs first, no JSON noise.</summary>
-public static class Format
+public static partial class Format
 {
     // Bidi marks, isolates and zero-width chars: invisible to a reader, but each costs tokens.
     static readonly System.Buffers.SearchValues<char> Invisible = System.Buffers.SearchValues.Create(
@@ -156,7 +157,7 @@ public static class Format
         Collect(root, 0, lines, o, isRoot: true);
         var sb = new StringBuilder();
         int emitted = 0, start = Math.Max(0, o.Offset);
-        for (int i = start; i < lines.Count && emitted < o.MaxItems; i++, emitted++)
+        for (int i = start; i < lines.Count && emitted < o.MaxItems && sb.Length < o.MaxChars; i++, emitted++)
         {
             var (d, n) = lines[i];
             sb.Append(' ', d).Append(ElementLine(n, o.Bounds)).Append('\n');
@@ -191,7 +192,9 @@ public static class Format
 
         bool childInItem = inItem || (self && n.Role is "item" or "row" or "treeitem" or "headeritem" or "cell");
         bool any = self;
-        foreach (var c in n.Children) any |= Collect(c, childDepth, lines, o, inItem: childInItem);
+        // A password field's subtree may hold its text (a provider's text child): never listed, nor diffed.
+        if (!n.Has(ElementFlags.Password))
+            foreach (var c in n.Children) any |= Collect(c, childDepth, lines, o, inItem: childInItem);
 
         if (header && lines.Count > at)
         {

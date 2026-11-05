@@ -552,6 +552,30 @@ public sealed class UiaService
         return CurrentValue(e) ?? e.Node.Name;
     }
 
+    /// <summary>
+    /// Only the on-screen part of a document/editor (TextPattern visible ranges): a long chat or page costs what the
+    /// window shows, not its whole history. Null when the element is gone, is a password field or has no TextPattern.
+    /// </summary>
+    public string? ReadVisibleText(nint hwnd, int id, int max)
+    {
+        if (Registry(hwnd).Get(id) is not { } e || e.Node.Has(ElementFlags.Password)) return null;
+        try
+        {
+            if (e.El.GetCurrentPattern(Pat_Text) is not IUIAutomationTextPattern tp) return null;
+            var ranges = tp.GetVisibleRanges();
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < ranges.Length && sb.Length < max; i++)
+            {
+                var t = ranges.GetElement(i).GetText(max - sb.Length);
+                if (string.IsNullOrEmpty(t)) continue;
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(t);
+            }
+            return sb.ToString();
+        }
+        catch (Exception ex) when (IsUia(ex)) { return null; }
+    }
+
     T Pattern<T>(Entry e, int id) where T : class
     {
         object? p;

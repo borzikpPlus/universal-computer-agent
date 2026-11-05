@@ -122,7 +122,7 @@ static class McpTools
                 case "capture":
                 {
                     var (text, img, mime) = await Task.Run(() => agent.CaptureTool(s, args), ct);
-                    var content = new List<ContentBlock> { new TextContentBlock { Text = text.TrimEnd() } };
+                    var content = new List<ContentBlock> { new TextContentBlock { Text = Format.Clamp(text.TrimEnd()) } };
                     if (img is not null) content.Add(ImageContentBlock.FromBytes(img, mime));
                     return new CallToolResult { Content = content };
                 }
@@ -139,8 +139,9 @@ static class McpTools
         }
     }
 
-    static CallToolResult Text(string t) => new() { Content = [new TextContentBlock { Text = t.TrimEnd() }] };
-    static CallToolResult Error(string t) => new() { Content = [new TextContentBlock { Text = t.TrimEnd() }], IsError = true };
+    // Clamped: Claude Code spills a result over ~50k chars to a file the model must then read back.
+    static CallToolResult Text(string t) => new() { Content = [new TextContentBlock { Text = Format.Clamp(t.TrimEnd()) }] };
+    static CallToolResult Error(string t) => new() { Content = [new TextContentBlock { Text = Format.Clamp(t.TrimEnd()) }], IsError = true };
 
     public static McpServerOptions Options(Agent agent, Session s)
     {
