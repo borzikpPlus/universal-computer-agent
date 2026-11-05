@@ -205,6 +205,9 @@ public sealed class WindowService
         return new Rect(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
     }
 
+    /// <summary>The handle still names a window (minimized or not).</summary>
+    public static bool Exists(nint h) => IsWindow(h);
+
     /// <summary>Where the window is right now; null when it is gone or minimized (nothing of it can be clicked).</summary>
     public static Rect? LiveBounds(nint h) => IsWindow(h) && !IsIconic(h) ? Bounds(h) : null;
 
@@ -214,7 +217,7 @@ public sealed class WindowService
         var wp = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
         if (!GetWindowPlacement(h, ref wp)) return null;
         var r = ToRect(wp.rcNormalPosition);
-        return r.IsEmpty ? null : QuietRead.FromWorkspace(r, Displays.Current().Monitors);
+        return r.IsEmpty ? null : QuietRead.Restored(r, (wp.flags & WPF_RESTORETOMAXIMIZED) != 0, Displays.Current().Monitors);
     }
 
     /// <summary>A UWP frame still hosts its CoreWindow; Windows detaches it while the app is suspended (minimized).</summary>

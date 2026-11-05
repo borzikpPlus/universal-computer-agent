@@ -65,7 +65,7 @@ public sealed partial class Agent
         if (page is not null)
         {
             // A covered Firefox hides its content from UI Automation: its page answers through the bridge instead.
-            try { text += await ObserveTab(s, Ref.Parse(page), a, ct); }
+            try { text += await ObserveTab(s, Ref.Parse(page), a, ct, inner: true); }
             catch (UcaException) { /* the note already points at tab refs */ }
         }
         if (target is null or "desktop" && A.Obj(a, "window") is null && A.Obj(a, "query") is null && Browser.Connected)
@@ -83,7 +83,8 @@ public sealed partial class Agent
         return sb.ToString();
     }
 
-    async Task<string> ObserveTab(Session s, Ref r, JsonElement a, CancellationToken ct)
+    /// <param name="inner">Part of a window observe, which already reports the delta and journals the call.</param>
+    async Task<string> ObserveTab(Session s, Ref r, JsonElement a, CancellationToken ct, bool inner = false)
     {
         var sw = Stopwatch.StartNew();
         var tab = Browser.Tab(r.ScopeId);
@@ -103,6 +104,7 @@ public sealed partial class Agent
         RememberDoc(s, r.ScopeId, res); // the refs just shown belong to this page
         var body = A.Str(res, "text") ?? "";
         sb.Append("⟦untrusted:web⟧\n").Append(body.Length == 0 ? "(nothing found)" : Format.Fence(body)).Append("\n⟦/untrusted⟧\n");
+        if (inner) return sb.ToString();
         sb.Append(Delta(s));
         Log(s, "observe", tab.Ref, sw);
         return sb.ToString();

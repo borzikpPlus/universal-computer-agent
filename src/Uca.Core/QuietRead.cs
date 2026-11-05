@@ -80,6 +80,17 @@ public static class QuietRead
     }
 
     /// <summary>
+    /// Where a minimized window restores to, in screen coordinates. One minimized from maximized
+    /// (WPF_RESTORETOMAXIMIZED) restores, and keeps its content laid out, at its monitor's work area: its normal rect
+    /// is the smaller pre-maximize one, and a viewport that small would cut the content off.
+    /// </summary>
+    public static Rect Restored(Rect normal, bool toMaximized, IReadOnlyList<MonitorInfo> monitors)
+    {
+        var screen = FromWorkspace(normal, monitors);
+        return toMaximized && Displays.MonitorOf(monitors, screen) is { } m ? m.WorkArea : screen;
+    }
+
+    /// <summary>
     /// GetWindowPlacement's restored rect is in workspace coordinates: relative to the work area of its monitor, so a
     /// taskbar on the left or at the top shifts it. Screen coordinates add that offset back.
     /// </summary>
@@ -106,7 +117,7 @@ public static class QuietRead
     }
 
     public static string CoveredNote(WindowInfo w, long? lastSeenMsAgo) =>
-        Hides(w, lastSeenMsAgo is long ms ? $"last seen {Age(ms)} ago" : "not seen uncovered in this session");
+        Hides(w, lastSeenMsAgo is long ms ? $"last seen {Age(ms)} ago, refs may be stale" : "not seen uncovered in this session");
 
     /// <summary>The browser's extension is connected: its pages are read through tab refs, in the background.</summary>
     public static string BridgeNote(WindowInfo w) => Hides(w, "pages via tab refs: observe {tabs:true}");
@@ -132,6 +143,7 @@ public static class QuietRead
         var (tree, emitted, _) = Format.Tree(read.Root, opts with { Viewport = read.Viewport });
         if (HidesWhileCovered(w, read.Root, emitted))
         {
+            sb.Clear(); // the hides note says it all: no "positions approximate" before it
             if (bridge) sb.Append(BridgeNote(w));
             else
             {

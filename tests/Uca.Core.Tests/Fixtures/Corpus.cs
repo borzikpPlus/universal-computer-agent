@@ -63,7 +63,7 @@ public static class Corpus
 
     public static IReadOnlyList<Fixture> All() =>
     [
-        QtChat(), ElectronPartial(), FirefoxCovered(), MinimizedWin32(), MinimizedQt(), MinimizedChromium(),
+        QtChat(), ElectronPartial(), FirefoxCovered(), MinimizedWin32(), MinimizedQt(), MinimizedQtMaximized(), MinimizedChromium(),
         UwpMinimized(), QtHidden(), Ide3k(), CanvasSparse(), Terminal(), OwnerDrawn(),
     ];
 
@@ -217,6 +217,29 @@ public static class Corpus
             N("edit", "Write a message…", new(640, 1100, 800, 50), Field),
             B("Send", new(1500, 1100, 40, 40)),
         ])) with { Restored = new(100, 100, 1500, 1125) };
+    }
+
+    /// <summary>Monitor of the maximized fixture: 1920x1080, taskbar at the bottom.</summary>
+    public static readonly MonitorInfo[] OneMonitor = [new(1, new(0, 0, 1920, 1080), new(0, 0, 1920, 1040), 96, true)];
+
+    /// <summary>The normal (pre-maximize) rect GetWindowPlacement reports for the maximized fixture.</summary>
+    public static readonly Rect MaximizedNormal = new(400, 200, 1000, 700);
+
+    /// <summary>
+    /// Qt window minimized from maximized: its content stays laid out at the work area, while the placement's normal
+    /// rect is the smaller pre-maximize one (WPF_RESTORETOMAXIMIZED). The input and Send lie outside that rect.
+    /// </summary>
+    static Fixture MinimizedQtMaximized()
+    {
+        var w = Win(13, "qtchat", "Chat", "Qt5QWindowIcon", MinRect, WindowFlags.Minimized);
+        return Make("minimized-qt-maximized", w, N("window", "Chat", new(0, 0, 1920, 1040), kids:
+        [
+            N("pane", "", new(0, 0, 500, 1040), kids:
+                [N("edit", "Search", new(10, 40, 400, 40), Field), N("list", "Chats", new(0, 130, 500, 910), kids: Chats(10, 8, 130))]),
+            N("list", "Messages", new(500, 80, 1420, 880), kids: Messages(12, 520, 960)),
+            N("edit", "Write a message…", new(540, 975, 1300, 50), Field),
+            B("Send", new(1860, 980, 40, 40)),
+        ])) with { Restored = QuietRead.Restored(MaximizedNormal, toMaximized: true, OneMonitor) };
     }
 
     /// <summary>Chromium iconic window: elements collapse to the screen origin, some with zero size (C2).</summary>

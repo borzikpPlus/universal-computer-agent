@@ -25,8 +25,9 @@ public sealed class Session
     /// <summary>What this session last saw per window / tab: baseline for the diffs that actions report.</summary>
     public readonly ConcurrentDictionary<nint, Dictionary<int, string>> WinLines = new();
     public readonly ConcurrentDictionary<int, (string Url, Dictionary<int, string> Lines)> TabLines = new();
-    /// <summary>A window's last observe that showed content: what to answer with while it hides it (covered Firefox).</summary>
-    public readonly ConcurrentDictionary<nint, (long Tick, string Lines)> LastSeen = new();
+    /// <summary>A window's last observe that showed content: what to answer with while it hides it (covered Firefox).
+    /// Kept with the process id: a reused handle must not show another app's lines.</summary>
+    public readonly ConcurrentDictionary<nint, (long Tick, int Pid, string Lines)> LastSeen = new();
     public nint LastActWindow;
     public bool ExpectNav;
     StrongBox<JsonElement>? _lastRun;
@@ -180,7 +181,7 @@ public sealed partial class Agent : IDisposable
             var read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info));
             var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds);
             var tabs = opts.Full ? [] : Browser.Tabs().Where(t => t.Browser == info.App).ToList();
-            (long, string)? last = s.LastSeen.TryGetValue(hwnd, out var ls) ? (Environment.TickCount64 - ls.Tick, ls.Lines) : null;
+            (long, string)? last = s.LastSeen.TryGetValue(hwnd, out var ls) && ls.Pid == info.Pid ? (Environment.TickCount64 - ls.Tick, ls.Lines) : null;
             var body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last);
             // The page this window shows, read through the extension in the background (see ObserveAsync).
             if (body.Hidden && read.Root is not null)
@@ -189,7 +190,12 @@ public sealed partial class Agent : IDisposable
             {
                 // Hidden content keeps the last real view: as the effects baseline and as "last seen" lines.
                 RememberWindow(s, hwnd, read.Root, info);
-                if (body.Tree.Length > 0) s.LastSeen[hwnd] = (Environment.TickCount64, body.Tree);
+                // Only Firefox hides its content while covered: other windows' text is never answered from here.
+                if (body.Tree.Length > 0 && info.ClassName == "MozillaWindowClass")
+                {
+                    foreach (var gone in s.LastSeen.Keys.Where(h => !WindowService.Exists(h))) s.LastSeen.TryRemove(gone, out _);
+                    s.LastSeen[hwnd] = (Environment.TickCount64, info.Pid, body.Tree);
+                }
             }
             sb.Append(body.Text);
         }

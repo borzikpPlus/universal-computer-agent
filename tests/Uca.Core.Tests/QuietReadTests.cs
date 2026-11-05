@@ -34,7 +34,7 @@ public class QuietReadTests
         var body = QuietRead.Render(f.Window, read, new TreeOptions(), bridge: false, lastSeen: (42_500, "e5 link \"Example link 1\"\n"));
         Assert.True(body.Hidden);
         Assert.Equal("", body.Tree); // a hidden read never replaces what was last seen
-        Assert.StartsWith("(Firefox hides content while covered; last seen 42s ago)\n⟦untrusted:ui⟧\ne5 link", body.Text);
+        Assert.StartsWith("(Firefox hides content while covered; last seen 42s ago, refs may be stale)\n⟦untrusted:ui⟧\ne5 link", body.Text);
         Assert.DoesNotContain("Background", body.Text);
     }
 
@@ -69,6 +69,35 @@ public class QuietReadTests
         Assert.Contains("(minimized: positions approximate)", text);
         Assert.Contains("\"Send\"", text);
         Assert.Contains("\"Write a message…\"", text);
+    }
+
+    [Fact]
+    public void MinimizedFromMaximizedUsesTheWorkArea()
+    {
+        // WPF_RESTORETOMAXIMIZED: the window restores, and its content stays laid out, at the work area.
+        Assert.Equal(new Rect(0, 0, 1920, 1040), QuietRead.Restored(Corpus.MaximizedNormal, toMaximized: true, Corpus.OneMonitor));
+        Assert.Equal(Corpus.MaximizedNormal, QuietRead.Restored(Corpus.MaximizedNormal, toMaximized: false, Corpus.OneMonitor));
+        var f = Get("minimized-qt-maximized");
+        Assert.Equal(new Rect(0, 0, 1920, 1040), Read(f).Read.Viewport);
+        var text = f.Render();
+        Assert.Contains("\"Send\"", text);
+        Assert.Contains("\"Write a message…\"", text);
+        // The normal rect alone would win the intersection count and cut the input and Send off.
+        var cut = (f with { Restored = Corpus.MaximizedNormal }).Render();
+        Assert.DoesNotContain("\"Send\"", cut);
+        // The -32000 candidate gets the maximized size too.
+        Assert.Equal(new Rect(-32000, -32000, 1920, 1040),
+            QuietRead.MinimizedViewport([new(-32000, -32000, 1920, 1040)], QuietRead.Restored(Corpus.MaximizedNormal, true, Corpus.OneMonitor)));
+    }
+
+    [Fact]
+    public void MinimizedFirefoxGetsOneNote()
+    {
+        var f = Get("firefox-covered");
+        var min = f with { Window = f.Window with { Flags = WindowFlags.Minimized }, Restored = f.Root.Bounds };
+        var text = min.Render();
+        Assert.Contains("hides content while minimized", text);
+        Assert.DoesNotContain(QuietRead.ApproxNote, text);
     }
 
     [Fact]
