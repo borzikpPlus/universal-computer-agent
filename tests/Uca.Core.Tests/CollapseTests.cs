@@ -77,6 +77,17 @@ public partial class CollapseTests
         return root;
     }
 
+    static int Indent(string l) => l.Length - l.TrimStart().Length;
+
+    /// <summary>The slots of the nearest legend above line <paramref name="at"/> at its depth (null: none).</summary>
+    static string[]? GoverningLegend(string[] lines, int at)
+    {
+        for (int i = at - 1; i >= 0; i--)
+            if (Indent(lines[i]) == Indent(lines[at]) && lines[i].TrimStart().StartsWith(Legend))
+                return lines[i].TrimStart()[Legend.Length..].Split(", ");
+        return null;
+    }
+
     [Fact]
     public void TemplateCollapseNeverDropsDifferingText()
     {
@@ -88,7 +99,6 @@ public partial class CollapseTests
             var text = Tree(root, TemplateOnly());
             var shown = Bodies(text);
             var lines = text.Split('\n');
-            var legends = lines.Where(l => l.TrimStart().StartsWith(Legend)).Select(l => l.TrimStart()[Legend.Length..].Split(", ")).ToList();
             foreach (var (id, body) in plain)
             {
                 if (shown.TryGetValue(id, out var line))
@@ -97,11 +107,14 @@ public partial class CollapseTests
                     Assert.True(line == body || line.StartsWith(body + " ["), $"seed {seed}: e{id} '{body}' became '{line}'");
                     continue;
                 }
-                // Folded: its ref is printed on its record's line, and a legend states its exact text at that position.
-                var anchor = lines.FirstOrDefault(l => RefsRx().Match(l) is { Success: true } m && m.Groups[1].Value.Split(' ').Contains($"e{id}"));
-                Assert.True(anchor is not null, $"seed {seed}: e{id} '{body}' vanished\n{text}");
-                int k = Array.IndexOf(RefsRx().Match(anchor!).Groups[1].Value.Split(' '), $"e{id}");
-                Assert.Contains(legends, l => k < l.Length && l[k] == body);
+                // Folded: its ref is printed on its record's line, and the legend governing that line (the nearest one
+                // above at the same depth) states its exact text at that position.
+                int a = Array.FindIndex(lines, l => RefsRx().Match(l) is { Success: true } m && m.Groups[1].Value.Split(' ').Contains($"e{id}"));
+                Assert.True(a >= 0, $"seed {seed}: e{id} '{body}' vanished\n{text}");
+                int k = Array.IndexOf(RefsRx().Match(lines[a]).Groups[1].Value.Split(' '), $"e{id}");
+                var legend = GoverningLegend(lines, a);
+                Assert.True(legend is not null, $"seed {seed}: no legend above '{lines[a]}'\n{text}");
+                Assert.True(k < legend!.Length && legend[k] == body, $"seed {seed}: e{id} '{body}' is slot {k} of [{string.Join(", ", legend)}]\n{text}");
                 folds++;
             }
             Assert.All(shown.Keys, id => Assert.True(plain.ContainsKey(id), $"seed {seed}: e{id} invented"));
@@ -175,7 +188,7 @@ public partial class CollapseTests
         Assert.True(before > 1500, $"the fixture should carry the per-item weight it models ({before})");
         // Messages and the focused composer stay; side lists fold to headers that say how to open them.
         Assert.Contains("e2008 edit \"Message #general\" focus", text);
-        Assert.Contains("item \"User 1, Message 199", text);
+        Assert.True(text.Contains("item \"User 1, Message 199"), text);
         Assert.Matches(@"e35 list ""Channels"" \+\d+ folded \(observe e35\)", text);
         Assert.DoesNotContain("… +", text);
     }
@@ -203,8 +216,67 @@ public partial class CollapseTests
         Assert.DoesNotContain("e2996 button \"Send\"", old);   // the cap used to drop the composer row
         Assert.Contains("e2996 button \"Send\"", text);
         Assert.Contains("e2993 edit \"Write a message…\" focus", text);
-        Assert.Matches(@"list ""(Chats|Messages)"" \+\d+ folded \(observe e\d+\)", text);
+        Assert.Matches(@"list ""Chats"" \+\d+ folded \(observe e\d+\)", text);
+        Assert.DoesNotContain("list \"Messages\" +", text);
         Assert.DoesNotContain("… +", text);
+    }
+
+    [Fact]
+    public void JustOverBudgetFoldsTheSidebarNotTheMessages()
+    {
+        // Telegram-shaped: flat message siblings, so Messages has the most direct lines. A taller window shows ~18 of
+        // them and lands just over the budget: folding the 12-row Chats list is enough, the conversation stays.
+        var f = Get("qt-chat");
+        var b = f.Window.Bounds;
+        var o = new TreeOptions(Viewport: new Rect(b.X, b.Y - 700, b.W, b.H + 700));
+        int unfolded = Tokens.Estimate(Tree(f.Root, o with { TokenBudget = 0 }));
+        Assert.InRange(unfolded, TreeOptions.DefaultTokenBudget + 1, TreeOptions.DefaultTokenBudget + 150);
+        var text = Tree(f.Root, o);
+        Assert.True(Tokens.Estimate(text) <= TreeOptions.DefaultTokenBudget, text);
+        Assert.Matches(@"list ""Chats"" \+\d+ folded \(observe e\d+\)", text);
+        Assert.DoesNotContain("list \"Messages\" +", text);
+        Assert.Contains("text \"Message 619:", text);
+        Assert.Contains("text \"Message 604:", text);
+    }
+
+    [Theory]
+    [InlineData("terminal")]
+    [InlineData("qt-chat")]
+    [InlineData("electron-chat")]
+    public void BoundsKeepARectForEveryControl(string name)
+    {
+        var f = Get(name);
+        var o = new TreeOptions(Bounds: true, MaxItems: 100_000, Viewport: f.Window.Bounds, TokenBudget: 0);
+        // No legends with bounds: every control keeps its own line and rectangle, as in the cache view.
+        Assert.Equal(Tree(f.Root, o with { Collapse = false }), Tree(f.Root, o));
+        var text = Tree(f.Root, new TreeOptions(Bounds: true, Viewport: f.Window.Bounds));
+        Assert.DoesNotContain(Legend, text);
+        Assert.All(text.Split('\n').Where(l => ElementRx().IsMatch(l)),
+            l => Assert.Matches(@" \[-?\d+,-?\d+ \d+x\d+\]( \+\d+ folded \(observe e\d+\))?$", l));
+    }
+
+    [Theory]
+    [InlineData("terminal")]
+    [InlineData("qt-chat")]
+    [InlineData("electron-chat")]
+    public void EveryPageExplainsItsRefs(string name)
+    {
+        var f = Get(name);
+        var all = new TreeOptions(MaxItems: 100_000, Viewport: f.Window.Bounds, TokenBudget: 0);
+        int total = Format.Tree(f.Root, all).Total, pages = 0;
+        for (int off = 0; off < total; off++)
+        {
+            var lines = Tree(f.Root, all with { Offset = off, MaxItems = 4 }).Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (RefsRx().Match(lines[i]) is not { Success: true } m) continue;
+                var legend = GoverningLegend(lines, i);
+                Assert.True(legend is not null, $"{name} offset {off}: '{lines[i]}' without its legend\n{string.Join('\n', lines)}");
+                Assert.Equal(legend!.Length, m.Groups[1].Value.Split(' ').Length);
+                pages++;
+            }
+        }
+        Assert.True(pages > 1);
     }
 
     // ---- Boundaries ----

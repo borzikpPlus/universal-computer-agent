@@ -162,8 +162,12 @@ public static class Format
         public readonly string? Text = text;
         /// <summary>Refs of the shared controls this record holds, in legend order (0: the record lacks that one).</summary>
         public List<int>? Refs;
+        /// <summary>The legend line that says what <see cref="Refs"/> are.</summary>
+        public Line? Legend;
         /// <summary>Skeleton: this many lines below it were folded away.</summary>
         public int Folded;
+        /// <summary>Cached <see cref="Format.Template"/> of Node.</summary>
+        public string? Tpl;
     }
 
     /// <summary>
@@ -184,8 +188,15 @@ public static class Format
             lines = skeleton;
         var sb = new StringBuilder();
         int emitted = 0, start = Math.Max(0, o.Offset);
+        HashSet<Line>? legends = null;
         for (int i = start; i < lines.Count && emitted < o.MaxItems; i++, emitted++)
-            Render(sb, lines[i], o.Bounds);
+        {
+            var l = lines[i];
+            if (l.Node is null) (legends ??= []).Add(l);
+            // A page that starts inside a folded run repeats the legend its refs need (not counted as an item).
+            else if (l.Legend is { } legend && (legends ??= []).Add(legend)) Render(sb, legend, o.Bounds);
+            Render(sb, l, o.Bounds);
+        }
         int rest = lines.Count - start - emitted;
         if (rest > 0) sb.Append("… +").Append(rest).Append(" more (offset=").Append(start + emitted).Append(")\n");
         return (sb.ToString(), emitted, total);
@@ -268,6 +279,10 @@ public static class Format
     {
         int records = starts.Count - 1, from = starts[0], to = starts[records];
         if (records < MinRecords || to - from < MinRecords) return;
+        // A nested list promoted to this depth already has its legend here: a second one would leave a reader unable
+        // to tell which legend a record's refs follow (the nearest legend above at the record's depth governs it).
+        for (int i = from; i < to; i++)
+            if (lines[i].Node is null && lines[i].Depth == lines[from].Depth) return;
         var sigs = new string?[to - from];
         var count = new Dictionary<string, int>(StringComparer.Ordinal);
         var dup = new HashSet<string>(StringComparer.Ordinal);
@@ -277,7 +292,7 @@ public static class Format
             for (int i = starts[r]; i < starts[r + 1]; i++)
             {
                 if (!Foldable(lines, i, starts[r + 1])) continue;
-                var sig = sigs[i - from] = $"{lines[i].Depth - lines[starts[r]].Depth}|{Template(lines[i].Node!)}";
+                var sig = sigs[i - from] = $"{lines[i].Depth - lines[starts[r]].Depth}|{lines[i].Tpl ??= Template(lines[i].Node!)}";
                 if (!seen.Add(sig)) dup.Add(sig); // twice in one record: which ref is which would be ambiguous
                 else count[sig] = count.GetValueOrDefault(sig) + 1;
             }
@@ -285,36 +300,36 @@ public static class Format
         // Shared means most records hold it: a name that merely recurs (one author's button in a few messages) stays put.
         int present = 0;
         for (int r = 0; r < records; r++) if (starts[r + 1] > starts[r]) present++;
-        var shared = new List<string>();
+        var shared = new Dictionary<string, int>(StringComparer.Ordinal); // signature -> legend slot
         foreach (var sig in sigs)
-            if (sig is not null && !dup.Contains(sig) && count[sig] >= MinRecords && count[sig] * 2 >= present && !shared.Contains(sig))
-                shared.Add(sig);
+            if (sig is not null && !dup.Contains(sig) && count[sig] >= MinRecords && count[sig] * 2 >= present)
+                shared.TryAdd(sig, shared.Count);
         if (shared.Count == 0) return;
 
         var output = new List<Line>(to - from);
-        bool legend = false;
+        Line? legend = null;
         for (int r = 0; r < records; r++)
         {
             int s = starts[r], e = starts[r + 1];
             Line? anchor = null;
             for (int i = s; i < e && anchor is null; i++)
-                if (sigs[i - from] is not { } sig || !shared.Contains(sig)) anchor = lines[i];
+                if (sigs[i - from] is not { } sig || !shared.ContainsKey(sig)) anchor = lines[i];
             // Only a plain element line can carry the refs; otherwise the record keeps its controls as they are.
             if (anchor is null || anchor.Node is null || anchor.Refs is not null || !HasShared(s, e, sigs, from, shared))
             {
                 for (int i = s; i < e; i++) output.Add(lines[i]);
                 continue;
             }
-            if (!legend)
+            if (legend is null)
             {
-                legend = true;
-                output.Add(new(lines[s].Depth, null, "per item [refs]: " + string.Join(", ", shared.Select(x => x[(x.IndexOf('|') + 1)..]))));
+                legend = new(lines[s].Depth, null, "per item [refs]: " + string.Join(", ", shared.OrderBy(x => x.Value).Select(x => x.Key[(x.Key.IndexOf('|') + 1)..])));
+                output.Add(legend);
             }
+            anchor.Legend = legend;
             anchor.Refs = [.. Enumerable.Repeat(0, shared.Count)];
             for (int i = s; i < e; i++)
             {
-                int k = sigs[i - from] is { } sig ? shared.IndexOf(sig) : -1;
-                if (k >= 0) anchor.Refs[k] = lines[i].Node!.Id;
+                if (sigs[i - from] is { } sig && shared.TryGetValue(sig, out var k)) anchor.Refs[k] = lines[i].Node!.Id;
                 else output.Add(lines[i]);
             }
         }
@@ -323,10 +338,10 @@ public static class Format
     }
 
     /// <summary>The record holds at least one shared control.</summary>
-    static bool HasShared(int s, int e, string?[] sigs, int from, List<string> shared)
+    static bool HasShared(int s, int e, string?[] sigs, int from, Dictionary<string, int> shared)
     {
         for (int i = s; i < e; i++)
-            if (sigs[i - from] is { } sig && shared.Contains(sig)) return true;
+            if (sigs[i - from] is { } sig && shared.ContainsKey(sig)) return true;
         return false;
     }
 
@@ -349,7 +364,8 @@ public static class Format
 
     /// <summary>
     /// Over budget (more than MaxItems lines or TokenBudget tokens): fold whole containers that do not hold the focus to
-    /// their header line, list-like ones first (most lines directly under them), until the view fits. Each folded line
+    /// their header line until the view fits: the smallest single fold that is enough, else list-like ones first (most
+    /// lines directly under them) with the container covering most of the window, the main content, last. Each folded line
     /// says how many lines it hides and how to read them, so nothing disappears silently. Null when nothing needs
     /// folding, or when folding cannot bring the lines under MaxItems: plain paging applies then, and its offsets keep
     /// meaning the same lines. Over the token budget alone, the most it could fold is used.
@@ -391,15 +407,59 @@ public static class Format
             if (!focused) candidates.Add((i, direct));
         }
         candidates.Sort((a, b) => a.Direct != b.Direct ? b.Direct.CompareTo(a.Direct) : a.Index.CompareTo(b.Index));
+        // The container covering most of the window is its main content (a chat's messages, a page's document; flat ones
+        // have the most direct lines, but a side list can hold more lines): it folds last.
+        long Area(int i)
+        {
+            var r = lines[i].Node!.Bounds;
+            if (o.Viewport is { } v) r = r.Intersect(v);
+            return r.IsEmpty ? 0 : (long)r.W * r.H;
+        }
+        int mainAt = -1;
+        if (candidates.Count > 1 && candidates.MaxBy(c => Area(c.Index)) is var main && Area(main.Index) > 0)
+        {
+            candidates.Remove(main);
+            candidates.Add(main);
+            mainAt = main.Index;
+        }
 
         var gone = new bool[n];
         var folded = new Dictionary<int, int>();
         int count = n;
-        foreach (var (i, _) in candidates)
+
+        // What folding i would save now: lines, and tokens net of its own note and the notes of folds inside it.
+        (int Lines, long Tokens) Saves(int i)
         {
-            if (!Over(count)) break;
-            if (gone[i]) continue;
+            int k = 0;
+            long t = -Tokens.Estimate(FoldNote(end[i] - i - 1, lines[i].Node!.Id));
             for (int j = i + 1; j < end[i]; j++)
+            {
+                if (gone[j]) continue;
+                k++;
+                t += cost[j];
+                if (folded.TryGetValue(j, out var inner)) t += Tokens.Estimate(FoldNote(inner, lines[j].Node!.Id));
+            }
+            return (k, t);
+        }
+
+        while (Over(count))
+        {
+            // The smallest fold that is enough on its own; failing that, the next in order, and look again.
+            int pick = -1;
+            long least = long.MaxValue;
+            foreach (var (i, _) in candidates)
+            {
+                if (gone[i] || folded.ContainsKey(i) || i == mainAt) continue; // the main content only as a last resort
+                var (l, t) = Saves(i);
+                if (t < least && !(count - l > o.MaxItems || (o.TokenBudget > 0 && tokens - t > o.TokenBudget)))
+                    (pick, least) = (i, t);
+            }
+            if (pick < 0)
+                foreach (var (i, _) in candidates)
+                    if (!gone[i] && !folded.ContainsKey(i)) { pick = i; break; }
+            if (pick < 0) break;
+            int at = pick;
+            for (int j = at + 1; j < end[at]; j++)
             {
                 if (gone[j]) continue;
                 gone[j] = true;
@@ -407,8 +467,8 @@ public static class Format
                 tokens -= cost[j];
                 if (folded.Remove(j, out var inner)) tokens -= Tokens.Estimate(FoldNote(inner, lines[j].Node!.Id));
             }
-            folded[i] = end[i] - i - 1;
-            tokens += Tokens.Estimate(FoldNote(folded[i], lines[i].Node!.Id));
+            folded[at] = end[at] - at - 1;
+            tokens += Tokens.Estimate(FoldNote(folded[at], lines[at].Node!.Id));
         }
         if (count > o.MaxItems || folded.Count == 0) return null;
         var result = new List<Line>(count);
@@ -459,7 +519,8 @@ public static class Format
     static bool CollectChildren(ElementNode n, int depth, List<Line> lines, TreeOptions o, bool inItem)
     {
         bool any = false;
-        var starts = o.Collapse && !o.Full && n.Children.Count >= MinRecords ? new List<int>(n.Children.Count + 1) : null;
+        // Bounds asked for: every control keeps its own rectangle, so nothing folds into a legend.
+        var starts = o.Collapse && !o.Full && !o.Bounds && n.Children.Count >= MinRecords ? new List<int>(n.Children.Count + 1) : null;
         foreach (var c in n.Children)
         {
             starts?.Add(lines.Count);
