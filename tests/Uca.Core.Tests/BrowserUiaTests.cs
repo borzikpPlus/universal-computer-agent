@@ -202,6 +202,11 @@ public class BrowserUiaTests
     [InlineData("пример.рф/путь", "пример.рф")]
     [InlineData("chrome://settings", "settings")]              // same as HostOf on an extension tab URL
     [InlineData("weather today", null)]                         // search text being typed
+    [InlineData("whatsapp", null)]                              // one word: typed text, not a host
+    [InlineData("whatsapp/x", null)]
+    [InlineData("localhost", "localhost")]
+    [InlineData("10.0.0.2:8080", "10.0.0.2")]
+    [InlineData("http://[::1]:8080/x", "[::1]")]
     [InlineData("about:blank", null)]
     [InlineData("data:text/html,<b>x</b>", null)]
     [InlineData("javascript:alert(1)", null)]
@@ -292,7 +297,7 @@ public class BrowserUiaTests
     public void RenderChromeHeaderThenPage()
     {
         var root = ChromeEn();
-        var (text, emitted, _) = BrowserUia.Render(root, Opts)!.Value;
+        var (text, emitted, _, hidden) = BrowserUia.Render(root, Opts)!.Value;
         var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Matches("^tabs: e\\d+ \"Example Domain\"\\* e\\d+ \"Other tab\" e\\d+ \"Third tab\"$", lines[0]);
         Assert.Matches("^e\\d+ url \"example.com/path\"$", lines[1]);
@@ -307,6 +312,7 @@ public class BrowserUiaTests
         Assert.DoesNotContain("Close", text);
         Assert.Equal(lines.Length + 2, emitted); // the tabs line holds three elements
         Assert.True(Tokens.Estimate(text) < Tokens.Estimate(Format.Tree(root, Opts).Text));
+        Assert.False(hidden);
     }
 
     [Fact]
@@ -329,12 +335,13 @@ public class BrowserUiaTests
     [Fact]
     public void RenderCoveredByExtensionPointsToTab()
     {
-        var (text, emitted, _) = BrowserUia.Render(ChromeEn(), Opts, bridgeTab: "t5")!.Value;
+        var (text, emitted, _, hidden) = BrowserUia.Render(ChromeEn(), Opts, bridgeTab: "t5")!.Value;
         var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(3, lines.Length);
         Assert.Equal("(page content: observe t5)", lines[2]);
         Assert.DoesNotContain("more information", text);
         Assert.Equal(5, emitted); // three tabs, the address and the pointer: no covered-window handling
+        Assert.False(hidden);
     }
 
     [Fact]
@@ -379,5 +386,94 @@ public class BrowserUiaTests
         // The selected tab is always listed, even beyond the cap.
         Assert.EndsWith($"\"Tab 18\" e{root.Descendants().First(n => n.Name == "Tab 25").Id} \"Tab 25\"* +10 more", header);
         Assert.DoesNotContain("\"Tab 19\"", header);
+    }
+
+    // ---- review fixes --------------------------------------------------------------------------------------------
+
+    [Fact]
+    public void CoveredFirefoxStillTakesTheCoveredWindowPath()
+    {
+        // The path Agent.Observe uses (Agent.WindowTree = BrowserUia.View): the header lines must not hide that the
+        // page is empty, or a covered Firefox without the extension is never read in front.
+        var ff = Corpus.All().Single(f => f.Name == "firefox-covered");
+        var opts = new TreeOptions(Viewport: ff.Window.Bounds);
+        var view = BrowserUia.View(ff.Root, ff.Window, opts);
+        Assert.Contains(" url \"https://example.com/\"", view.Text);
+        Assert.True(view.PageHidden);
+        // Shown pages, and pages read through the extension, are not hidden.
+        var chrome = Win("chrome", "Example Domain - Google Chrome", "Chrome_WidgetWin_1", Screen);
+        Assert.False(BrowserUia.View(ChromeEn(), chrome, Opts).PageHidden);
+        Assert.False(BrowserUia.View(Firefox("https://example.org/", covered: false), Win("firefox", "Example Org — Mozilla Firefox", "MozillaWindowClass", Screen), Opts).PageHidden);
+        Assert.False(BrowserUia.View(ChromeEn(), chrome, Opts, bridgeTab: "t5").PageHidden);
+    }
+
+    [Fact]
+    public void OtherWindowsViewExactlyAsFormatTree()
+    {
+        foreach (var f in Corpus.All().Where(f => f.Name != "firefox-covered"))
+        {
+            var opts = new TreeOptions(Viewport: f.Window.Bounds);
+            var (text, emitted, total) = Format.Tree(f.Root, opts);
+            Assert.Equal((text, emitted, total, emitted < 3), BrowserUia.View(f.Root, f.Window, opts));
+        }
+    }
+
+    [Fact]
+    public void PageHostNeedsTheDocumentToConfirmTheAddress()
+    {
+        static ElementNode Doc(string title, string? url) => N("doc", title, value: url);
+        var bar = N("edit", "Address and search bar", value: "example.com", cls: "OmniboxViewViews");
+        Assert.Equal("example.com", BrowserUia.PageHost(bar, [Doc("Example", "https://example.com/a")], "Example - Google Chrome"));
+        // Unfinished text left in the field after the focus went back to the page: the page is WhatsApp.
+        Assert.Null(BrowserUia.PageHost(bar, [Doc("WhatsApp", "https://web.whatsapp.com/")], "WhatsApp - Google Chrome"));
+        // A background tab of that host (Firefox stacks every tab's document) is not the page shown.
+        Assert.Null(BrowserUia.PageHost(bar, [Doc("WhatsApp", "https://web.whatsapp.com/"), Doc("Example", "https://example.com/")], "WhatsApp — Mozilla Firefox"));
+        Assert.Null(BrowserUia.PageHost(bar, [], "Example - Google Chrome"));           // no document yet
+        Assert.Null(BrowserUia.PageHost(N("edit", "Address and search bar", value: "whatsapp", cls: "OmniboxViewViews"),
+            [Doc("", "https://whatsapp/")], "WhatsApp - Google Chrome"));               // one word is never a host
+        // Unconfirmed host: the browser-title messenger fallback still makes Enter a send (R3, not R1).
+        var ctx = new ActionContext
+        {
+            Action = "type", App = "chrome", WindowTitle = "WhatsApp - Google Chrome", Text = "hi\n",
+            Host = BrowserUia.PageHost(N("edit", "Address and search bar", value: "whatsapp", cls: "OmniboxViewViews"), [Doc("WhatsApp", "https://web.whatsapp.com/")], "WhatsApp - Google Chrome"),
+        };
+        Assert.Equal(Risk.R3, RiskClassifier.Classify(ctx).Risk);
+        Assert.Equal(Risk.R3, RiskClassifier.Classify(ctx with { Host = BrowserUia.PageHost(bar, [Doc("WhatsApp", "https://web.whatsapp.com/")], ctx.WindowTitle!) }).Risk);
+    }
+
+    [Fact]
+    public void CoveringTabIsUnambiguous()
+    {
+        var a = Win("chrome", "Google Maps - Google Chrome", "Chrome_WidgetWin_1", Screen);
+        var b = Win("chrome", "Google - Google Chrome", "Chrome_WidgetWin_1", Screen);
+        List<(string, string, bool)> tabs = [("chrome", "Google", true), ("chrome", "Google Maps", true)];
+        Assert.Equal(1, BrowserUia.CoveringTab(tabs, a));   // "Google" is a prefix of A's title, but not A's tab
+        Assert.Equal(0, BrowserUia.CoveringTab(tabs, b));
+        Assert.Equal(-1, BrowserUia.CoveringTab([("chrome", "Google", true)], a));
+        // Two windows on "New Tab": either could be this one, so neither covers it.
+        var n = Win("chrome", "New Tab - Google Chrome", "Chrome_WidgetWin_1", Screen);
+        Assert.Equal(-1, BrowserUia.CoveringTab([("chrome", "New Tab", true), ("chrome", "New Tab", true)], n));
+        // The longest title wins when titles contain the separator themselves.
+        var s = Win("chrome", "Docs - Project - Google Chrome", "Chrome_WidgetWin_1", Screen);
+        Assert.Equal(1, BrowserUia.CoveringTab([("chrome", "Docs", true), ("chrome", "Docs - Project", true)], s));
+        // Edge appends "and N more pages" to the active tab's title.
+        Assert.Equal(0, BrowserUia.CoveringTab([("msedge", "Inbox", true)], Win("msedge", "Inbox and 3 more pages - Personal - Microsoft Edge", "Chrome_WidgetWin_1", Screen)));
+    }
+
+    [Fact]
+    public void BrowserDialogsAreListedAndTheHeaderCountsTowardMax()
+    {
+        var root = ChromeEn();
+        var bubble = N("window", "example.com wants to show notifications", new(160, 90, 400, 160), kids: [B("Allow", new(170, 200, 80, 30)), B("Block", new(260, 200, 80, 30))]);
+        root.Children[0].Children.Add(bubble);
+        root = Ids(root);
+        var text = BrowserUia.Render(root, Opts)!.Value.Text;
+        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Matches("^e\\d+ window \"example.com wants to show notifications\"", lines[2]);
+        Assert.Matches("^e\\d+ doc ", lines[3]);
+        var (small, emitted, _, _) = BrowserUia.Render(root, Opts with { MaxItems = 6 })!.Value;
+        Assert.Equal(4 + 2, small.Split('\n', StringSplitOptions.RemoveEmptyEntries).Count(l => !l.Contains("… +")));
+        Assert.Contains("… +", small);
+        Assert.Equal(3 + 1 + 1 + 1 + 2, emitted); // three tabs, url, bubble, doc, then two page lines
     }
 }

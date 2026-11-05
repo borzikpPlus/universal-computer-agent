@@ -27,15 +27,46 @@ public static class BrowserUia
     const string ChromiumOmnibox = "OmniboxViewViews";
     const string FirefoxUrlbar = "urlbar-input";
 
-    /// <summary>A browser's main window. Electron apps and PWAs share Chromium's class but are not listed processes.</summary>
+    /// <summary>
+    /// A browser window. Electron apps share Chromium's class but are not listed processes. PWA/app windows and popups
+    /// are chrome.exe windows of this class too: they count as Chromium, and having no address field in the browser
+    /// chrome, render like any other window.
+    /// </summary>
     public static BrowserKind KindOf(WindowInfo w) =>
         w.ClassName == "Chrome_WidgetWin_1" && ChromiumApps.Contains(w.App) ? BrowserKind.Chromium
         : w.ClassName == "MozillaWindowClass" && FirefoxApps.Contains(w.App) ? BrowserKind.Firefox
         : BrowserKind.None;
 
-    /// <summary>An extension tab shows this window: same browser, active, and the window title starts with its title.</summary>
-    public static bool Covers(string tabBrowser, string tabTitle, bool tabActive, WindowInfo w) =>
-        tabActive && tabBrowser == w.App && tabTitle.Length > 0 && w.Title.StartsWith(tabTitle, StringComparison.Ordinal);
+    /// <summary>
+    /// An extension tab may show this window: same browser, active, and the window title is its title followed by the
+    /// browser's suffix (" - Google Chrome", Edge's " and 2 more pages - ..."), not by more words of a longer title.
+    /// </summary>
+    public static bool Covers(string tabBrowser, string tabTitle, bool tabActive, WindowInfo w)
+    {
+        if (!tabActive || tabBrowser != w.App || tabTitle.Length == 0 || !w.Title.StartsWith(tabTitle, StringComparison.Ordinal)) return false;
+        var rest = w.Title.AsSpan(tabTitle.Length);
+        return rest.IsEmpty || rest.StartsWith(" - ") || rest.StartsWith(" — ") || rest.StartsWith(" – ")
+               || rest.StartsWith(" and ") || rest.StartsWith(" и ");
+    }
+
+    /// <summary>
+    /// Index of the one extension tab that shows this window, else -1. The longest matching title wins ("A - B" over
+    /// "A"); two windows on equal titles (two "New Tab"s) are ambiguous: then the window is read through UI Automation,
+    /// never through a tab that may be the user's other window.
+    /// </summary>
+    public static int CoveringTab(IReadOnlyList<(string Browser, string Title, bool Active)> tabs, WindowInfo w)
+    {
+        int best = -1, bestLen = 0;
+        bool tie = false;
+        for (int i = 0; i < tabs.Count; i++)
+        {
+            var (b, t, a) = tabs[i];
+            if (!Covers(b, t, a, w)) continue;
+            if (t.Length > bestLen) (best, bestLen, tie) = (i, t.Length, false);
+            else if (t.Length == bestLen) tie = true;
+        }
+        return tie ? -1 : best;
+    }
 
     public static bool IsAddressBar(ElementNode n) =>
         n.Role == "edit" && (n.ClassName == ChromiumOmnibox || n.AutomationId == FirefoxUrlbar || AddressNames.Contains(n.Name));
@@ -66,7 +97,8 @@ public static class BrowserUia
 
     /// <summary>
     /// Host shown in the address field. Chromium hides the scheme ("example.com/path"); Firefox shows it. A value
-    /// with spaces in its host part is search text, an about:/data: page has no host: both null.
+    /// with spaces in its host part is search text, an about:/data: page has no host: both null. Without a scheme,
+    /// only a host with a dot, localhost or an IP address counts: a single word ("whatsapp") is text being typed.
     /// </summary>
     public static string? HostFromAddress(string? value)
     {
@@ -74,14 +106,18 @@ public static class BrowserUia
         if (string.IsNullOrEmpty(v)) return null;
         int end = v.IndexOfAny(['/', '?', '#'], v.IndexOf("://", StringComparison.Ordinal) is var s and >= 0 ? s + 3 : 0);
         if (v.AsSpan(0, end < 0 ? v.Length : end).ContainsAny(' ', '\t', ' ')) return null;
-        if (!v.Contains("://"))
+        bool bare = !v.Contains("://");
+        if (bare)
         {
             // "localhost:3000" and "example.com:8080/x" are a host and port; "about:blank" or "mailto:x" a scheme.
             int colon = v.IndexOf(':');
             if (colon >= 0 && (colon + 1 >= v.Length || !char.IsAsciiDigit(v[colon + 1]))) return null;
             v = "https://" + v;
         }
-        return Uri.TryCreate(v, UriKind.Absolute, out var u) && u.Host.Length > 0 ? u.Host.ToLowerInvariant() : null;
+        if (!Uri.TryCreate(v, UriKind.Absolute, out var u) || u.Host.Length == 0) return null;
+        var host = u.Host.ToLowerInvariant();
+        bool hostLike = host.Contains('.') || host == "localhost" || u.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6;
+        return !bare || hostLike ? host : null;
     }
 
     /// <summary>
@@ -103,6 +139,19 @@ public static class BrowserUia
     /// </summary>
     public static string? HostOf(ElementNode? addressBar) =>
         addressBar is null || addressBar.Has(ElementFlags.Focused) ? null : HostFromAddress(addressBar.Value);
+
+    /// <summary>
+    /// Host of the page shown, for the risk gate: the address field's host, confirmed by a page document of that host
+    /// (the document's own URL, which the page cannot set) titled like the window. Unfinished text left in the field
+    /// after the focus moved back to the page confirms nothing: null, and the gate falls back to the window title.
+    /// </summary>
+    public static string? PageHost(ElementNode? addressBar, IEnumerable<ElementNode> topDocs, string windowTitle) =>
+        HostOf(addressBar) is { } host && topDocs.Any(d => d.Role == "doc" && HostFromUrl(d.Value) == host
+            && (d.Name.Length == 0 || windowTitle.StartsWith(d.Name, StringComparison.Ordinal)))
+            ? host : null;
+
+    static string? HostFromUrl(string? url) =>
+        Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var u) && u.Host.Length > 0 ? u.Host.ToLowerInvariant() : null;
 
     /// <summary>
     /// The document of the tab that is shown: the one whose value is the address (Chromium omits the scheme), else the
@@ -134,20 +183,35 @@ public static class BrowserUia
         return u.TrimEnd('/').ToLowerInvariant();
     }
 
-    const int MaxTabs = 20;
+    const int MaxTabs = 20, MaxDialogs = 5;
 
     /// <summary>
-    /// observe text of a browser window: a header (tabs with the selected one marked, the address field), then the
-    /// shown page's subtree, or with <paramref name="bridgeTab"/> one line pointing to it. Null when the tree has no
-    /// address field (popups, DevTools, app windows): the caller renders it like any other window.
+    /// Default observe text of any window, as Agent.Observe renders it: a browser through <see cref="Render"/>, every
+    /// other window exactly as Format.Tree. PageHidden: the content is hidden from UI Automation (a covered Firefox
+    /// flags it all offscreen), so the caller's covered-window handling applies; judged on the page, not the header.
     /// </summary>
-    public static (string Text, int Emitted, int Total)? Render(ElementNode root, TreeOptions o, string? bridgeTab = null)
+    public static (string Text, int Emitted, int Total, bool PageHidden) View(ElementNode root, WindowInfo w, TreeOptions o, string? bridgeTab = null)
+    {
+        if (KindOf(w) != BrowserKind.None && Render(root, o, bridgeTab) is { } view) return view;
+        var (text, emitted, total) = Format.Tree(root, o);
+        return (text, emitted, total, emitted < 3);
+    }
+
+    /// <summary>
+    /// observe text of a browser window: a header (tabs with the selected one marked, the address field, dialogs and
+    /// bubbles of the browser's own UI that may block the page), then the shown page's subtree, or with
+    /// <paramref name="bridgeTab"/> one line pointing to it. Header lines count toward MaxItems. Null when the tree has
+    /// no address field (popups, DevTools, app windows): the caller renders it like any other window.
+    /// </summary>
+    public static (string Text, int Emitted, int Total, bool PageHidden)? Render(ElementNode root, TreeOptions o, string? bridgeTab = null)
     {
         if (o.Full || AddressBar(root) is not { } bar) return null;
         var sb = new StringBuilder();
-        int emitted = 0, total = 0;
+        int emitted = 0, total = 0, headerLines = 0;
         var tabs = Chrome(root).Where(n => n.Role == "tabitem").ToList();
         var selected = tabs.FirstOrDefault(t => t.Has(ElementFlags.Selected));
+        // A window holding a page is the browser's own frame, not a dialog over it.
+        var dialogs = Chrome(root).Where(n => n.Role == "window" && !n.Descendants().Any(d => d.Role == "doc")).Take(MaxDialogs).ToList();
         if (o.Offset == 0)
         {
             if (tabs.Count > 0)
@@ -164,26 +228,36 @@ public static class BrowserUia
                 if (tabs.Count > shown.Count) sb.Append(" +").Append(tabs.Count - shown.Count).Append(" more");
                 sb.Append('\n');
                 emitted += shown.Count;
+                headerLines++;
             }
             sb.Append('e').Append(bar.Id).Append(" url \"").Append(Format.Clip(bar.Value, 200)).Append('"');
             if (bar.Has(ElementFlags.Focused)) sb.Append(" focus");
             sb.Append('\n');
             emitted++;
+            headerLines++;
+            // A permission bubble or tab-modal dialog in the browser's UI: one line each, so a blocked page is explained.
+            foreach (var d in dialogs)
+            {
+                sb.Append(Format.ElementLine(d, o.Bounds)).Append('\n');
+                emitted++;
+                headerLines++;
+            }
         }
-        total += Math.Min(tabs.Count, MaxTabs) + 1;
+        total += Math.Min(tabs.Count, MaxTabs) + 1 + dialogs.Count;
         if (bridgeTab is not null)
         {
             // Counted as shown: the page is not hidden, only read elsewhere (no covered-window handling for it).
             sb.Append("(page content: observe ").Append(bridgeTab).Append(")\n");
-            return (sb.ToString(), emitted + 1, total + 1);
+            return (sb.ToString(), emitted + 1, total + 1, false);
         }
         var doc = ActiveDocument(root, o.Viewport, bar.Value, selected?.Name);
         if (doc is null)
         {
             sb.Append("(no page in UI Automation yet: observe again, or capture with ocr)\n");
-            return (sb.ToString(), emitted, total);
+            return (sb.ToString(), emitted, total, false);
         }
-        var body = Format.Tree(doc, o);
+        if (o.Offset == 0) headerLines++; // the document's own line
+        var body = Format.Tree(doc, o with { MaxItems = Math.Max(1, o.MaxItems - headerLines) });
         if (o.Offset == 0)
         {
             sb.Append(Format.ElementLine(doc, o.Bounds)).Append('\n');
@@ -191,6 +265,9 @@ public static class BrowserUia
         }
         foreach (var line in body.Text.AsSpan().EnumerateLines())
             if (!line.IsEmpty) sb.Append(' ').Append(line).Append('\n');
-        return (sb.ToString(), emitted + body.Emitted, total + 1 + body.Total);
+        // The page shows almost nothing and its document is flagged offscreen (Firefox while covered): the header lines
+        // must not keep the caller from reading the window in front or saying why it is empty.
+        bool hidden = doc.Has(ElementFlags.Offscreen) && body.Emitted < 3;
+        return (sb.ToString(), emitted + body.Emitted, total + 1 + body.Total, hidden);
     }
 }

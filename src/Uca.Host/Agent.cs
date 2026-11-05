@@ -168,10 +168,10 @@ public sealed partial class Agent : IDisposable
         {
             var root = elemId is null ? Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds) : Uia.Snapshot(hwnd, elemId);
             var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds);
-            var (text, emitted, _) = elemId is null ? WindowTree(root, info, opts) : Format.Tree(root, opts);
+            var (text, _, _, hidden) = elemId is null ? WindowTree(root, info, opts) : (Format.Tree(root, opts).Text, 0, 0, false);
             if (elemId is null && !opts.Full) RememberWindow(s, hwnd, root, info);
             string? note = null; // UCA's own hints stay outside the untrusted block
-            if (emitted < 3 && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground))
+            if (hidden && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground))
             {
                 // Some apps (Firefox) flag all content offscreen while their window is covered or minimized. A browser
                 // with the extension is read through its tabs in the background; otherwise peek in front for a moment.
@@ -180,7 +180,7 @@ public sealed partial class Agent : IDisposable
                 else if (info.Has(WindowFlags.OtherDesktop)) { } // bringing it in front would switch the user's desktop
                 else if (InFront(hwnd, () => Uia.Snapshot(hwnd)) is { } front)
                 {
-                    text = Format.Tree(front, opts).Text;
+                    text = WindowTree(front, info, opts).Text;
                     RememberWindow(s, hwnd, front, info);
                     sb.Append("(window was covered; read it in front for a moment)\n");
                 }

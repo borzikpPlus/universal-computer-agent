@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -17,42 +18,66 @@ public sealed partial class Agent
 
     /// <summary>
     /// Site shown in a browser window that is driven through UI Automation (w-refs), so Enter in web.whatsapp.com is
-    /// judged like Enter in WhatsApp: the extension tab that covers the window, else the window's own address field.
+    /// judged like Enter in WhatsApp: the extension tab that covers the window, else the window's own address field
+    /// confirmed by the page document. Asked by the gate and again inside the burst (GuardFocus): the UIA answer is
+    /// kept for a few seconds per window and title, so the keyboard burst does not wait on another tree walk.
     /// </summary>
     string? HostOfWindow(WindowInfo? w)
     {
         if (w is null) return null;
         if (CoveringTab(w) is { } tab) return HostOf(tab.Url);
-        return BrowserUia.KindOf(w) == BrowserKind.None ? null : BrowserUia.HostOf(AddressBarOf(w));
+        if (BrowserUia.KindOf(w) == BrowserKind.None) return null;
+        long now = Environment.TickCount64;
+        if (_uiaHosts.TryGetValue(w.Handle, out var c) && c.Title == w.Title && now - c.At < UiaHostMs) return c.Host;
+        var (bar, docs) = BrowserChromeOf(w);
+        var host = BrowserUia.PageHost(bar, docs, w.Title);
+        if (_uiaHosts.Count > 64) _uiaHosts.Clear();
+        _uiaHosts[w.Handle] = (w.Title, now, host);
+        return host;
     }
 
-    /// <summary>The extension tab shown in this browser window, if the extension covers it.</summary>
-    TabInfo? CoveringTab(WindowInfo w) =>
-        Browser.Connected ? Browser.Tabs().FirstOrDefault(t => BrowserUia.Covers(t.Browser, t.Title, t.Active, w)) : null;
+    const long UiaHostMs = 3000;
+    readonly ConcurrentDictionary<long, (string Title, long At, string? Host)> _uiaHosts = new();
 
     /// <summary>
-    /// The browser's address field, found through UI Automation. The browser chrome precedes the page in tree order,
-    /// so the first few edits are enough. A hung browser is not asked: every UIA call would wait seconds.
+    /// The one extension tab shown in this browser window, if the extension covers it. Ambiguous titles (two windows
+    /// on "New Tab") cover nothing: the window is then driven through UI Automation, never through the other window.
     /// </summary>
-    ElementNode? AddressBarOf(WindowInfo w)
+    TabInfo? CoveringTab(WindowInfo w)
     {
-        if (Windows.IsHung((nint)w.Handle)) return null;
-        try { return Uia.Find((nint)w.Handle, new Selector { Role = "edit" }, limit: 12).FirstOrDefault(BrowserUia.IsAddressBar); }
-        catch (UcaException) { return null; }
+        if (!Browser.Connected) return null;
+        var tabs = Browser.Tabs();
+        int i = BrowserUia.CoveringTab(tabs.Select(t => (t.Browser, t.Title, t.Active)).ToList(), w);
+        return i < 0 ? null : tabs[i];
     }
 
     /// <summary>
-    /// Default observe of a browser window: browser chrome folded into a header, then the shown page (or a pointer to
-    /// its tN when the extension covers it). Every other window renders exactly as before.
+    /// The browser's address field and its top page documents, from a walk of the browser's own UI that never enters a
+    /// document: a page field named like the address bar is never taken, and a heavy page costs nothing. A hung
+    /// browser is not asked: every UIA call would wait seconds.
     /// </summary>
-    (string Text, int Emitted, int Total) WindowTree(ElementNode root, WindowInfo info, TreeOptions opts) =>
-        BrowserUia.KindOf(info) != BrowserKind.None && BrowserUia.Render(root, opts, CoveringTab(info)?.Ref) is { } view
-            ? view
-            : Format.Tree(root, opts);
+    (ElementNode? Bar, List<ElementNode> Docs) BrowserChromeOf(WindowInfo w)
+    {
+        if (Windows.IsHung((nint)w.Handle)) return (null, []);
+        try
+        {
+            var hits = Uia.FindOutsideDocuments((nint)w.Handle, n => n.Role == "doc" || BrowserUia.IsAddressBar(n));
+            return (hits.FirstOrDefault(BrowserUia.IsAddressBar), hits.Where(n => n.Role == "doc").ToList());
+        }
+        catch (UcaException) { return (null, []); }
+    }
+
+    /// <summary>
+    /// Default observe of a window: a browser's chrome folded into a header, then the shown page (or a pointer to its
+    /// tN when the extension covers it); every other window exactly as before. See <see cref="BrowserUia.View"/>.
+    /// </summary>
+    (string Text, int Emitted, int Total, bool PageHidden) WindowTree(ElementNode root, WindowInfo info, TreeOptions opts) =>
+        BrowserUia.View(root, info, opts, BrowserUia.KindOf(info) != BrowserKind.None ? CoveringTab(info)?.Ref : null);
 
     /// <summary>
     /// navigate for a browser window no extension tab covers: the URL goes into its address field, then Enter in a
-    /// keyboard burst. Enter is pressed only while that field has the focus, never into a page form.
+    /// keyboard burst. Enter is pressed only while that field (found outside the page) has the focus, never into a
+    /// page form.
     /// </summary>
     async Task<(string Via, string Extra)> NavigateWindow(Target t, JsonElement a, CancellationToken ct)
     {
@@ -61,14 +86,16 @@ public sealed partial class Agent
                   ?? throw new UcaException(ErrorCodes.BadArgs, $"navigate opens http(s), file and about: pages only, not '{Format.Clip(raw, 60)}'");
         if (t.Window is not { } w || BrowserUia.KindOf(w) == BrowserKind.None)
             throw new UcaException(ErrorCodes.BadArgs, $"navigate needs a tab ref (tN) or a browser window, not {t.Label}");
-        var found = AddressBarOf(w);
+        var found = BrowserChromeOf(w).Bar;
         if (found is null)
             throw new UcaException(ErrorCodes.TargetNotFound, $"no address field found in {t.Window?.Id} via UI Automation; navigate needs a browser window with one");
         var bar = t with { Element = Uia.Resolve(t.Hwnd, found.Id) };
         return await Foreground(() =>
         {
             FocusForTyping(bar);
-            if (WindowService.Foreground() != t.Hwnd || Uia.FocusedElement(out _) is not { } f || !BrowserUia.IsAddressBar(f))
+            // The focus must be on that very field: a page field with the address bar's name or id never passes.
+            if (WindowService.Foreground() != t.Hwnd || Uia.FocusedElement(out _) is not { } f || !BrowserUia.IsAddressBar(f)
+                || !Uia.Resolve(t.Hwnd, found.Id).Node.Has(ElementFlags.Focused))
                 throw new UcaException(ErrorCodes.FocusLost, $"the address field of {t.Window?.Id} did not take the focus; nothing was typed", retryable: true);
             Quietly(() => Uia.SetValue(bar.Element!, url));
             if (Uia.CurrentValue(bar.Element!) != url)
