@@ -11,7 +11,6 @@ namespace Uca.Host;
 /// </summary>
 public sealed partial class Agent
 {
-    const int IdleBeforeBurstMs = 1000;
     nint _pinned; // the user's window held on top during a keyboard burst
     nint _userWindow; // foreground when the current act/run began
     long _actionStart;
@@ -26,12 +25,19 @@ public sealed partial class Agent
     }
 
     /// <summary>
-    /// The window to give back: the one in front when the action began, so a target that activated itself along the
-    /// way (some apps do on SetValue/Invoke) is never mistaken for the user's. A physical click since then means the
-    /// user picked a window themselves.
+    /// The window to give back: the user's own as the hooks judged it (<see cref="UserFocusTracker"/>), so a target
+    /// that activated itself along the way (some apps do on SetValue/Invoke) is never mistaken for the user's. When
+    /// that window is gone, hidden or minimized: the one in front when the action began, unless a physical click
+    /// since then means the user picked a window themselves.
     /// </summary>
-    nint UserWindow() =>
-        _userWindow != 0 && Monitor.LastClickTick <= _actionStart && Windows.Describe(_userWindow) is not null ? _userWindow : WindowService.Foreground();
+    nint UserWindow()
+    {
+        var tracked = (nint)Ui.Focus.UserWindow;
+        if (tracked != 0 && Windows.Describe(tracked) is { } w && !w.Has(WindowFlags.Minimized) && !w.Has(WindowFlags.OtherDesktop)
+            && WindowService.IsVisible(tracked))
+            return tracked;
+        return _userWindow != 0 && Monitor.LastClickTick <= _actionStart && Windows.Describe(_userWindow) is not null ? _userWindow : WindowService.Foreground();
+    }
 
     /// <summary>
     /// Hands the foreground back to the user's window and keeps it there until it has stayed put for 200 ms (and at
@@ -65,9 +71,13 @@ public sealed partial class Agent
         var user = UserWindow();
         bool pinned = user != 0 && Pin(user);
         Ui.ShieldBegin(3000, keysOnly: true);
+        Ui.PatternCallBegin();
         try { return body(); }
         finally
         {
+            Ui.PatternCallEnd();
+            // UIA/MSAA proxies inside the target inject unmarked input of their own: not the user, but not provably UCA either.
+            if (Ui.TakeUnattributed() is var n and > 0) Journal.Write(new() { ["kind"] = "unattributed", ["events"] = n, ["during"] = "pattern" });
             // Some providers activate a moment after returning: watch briefly before letting the user's keys through.
             for (int i = 0; i < 4 && WindowService.Foreground() == user; i++) Thread.Sleep(20);
             if (user != 0 && WindowService.Foreground() != user) GiveBack(user, 0);
@@ -193,16 +203,32 @@ public sealed partial class Agent
         catch (Exception ex) { Host.Log.Error(ex, "burst recovery"); } // recovery must never be the next crash
     }
 
+    /// <summary>Waits until <see cref="Presence.Decide"/> admits a burst: a quiet user, nothing held, no admin window in front.</summary>
     async Task WaitUserIdle(int maxMs, CancellationToken ct)
     {
         var until = Environment.TickCount64 + maxMs;
-        while (Monitor.ActiveWithin(IdleBeforeBurstMs))
+        while (true)
         {
+            var v = Presence.Decide(PresenceNow());
+            if (v.Admission == Admission.Admit) return;
+            if (v.Admission == Admission.Refuse) throw new UcaException(v.Code!, v.Reason, retryable: true);
             if (Environment.TickCount64 > until)
-                throw new UcaException(ErrorCodes.UserActive,
-                    $"this step needs the real cursor/keyboard for a moment, but the user kept typing/moving for {maxMs / 1000}s", retryable: true);
+                throw new UcaException(v.Code!, $"this step needs the real cursor/keyboard for a moment, but {v.Reason} for {maxMs / 1000}s", retryable: true);
             await Task.Delay(100, ct);
         }
+    }
+
+    /// <summary>What the hooks and the desktop say about the user right now (see <see cref="PresenceFacts"/>).</summary>
+    PresenceFacts PresenceNow()
+    {
+        bool onDesktop = WindowService.OnInputDesktop();
+        var fg = WindowService.Foreground();
+        bool elevated = fg != 0 && Windows.Describe(fg)?.Has(WindowFlags.Elevated) == true;
+        // GetAsyncKeyState sees the user's keys only from the same integrity level on the input desktop.
+        if (!onDesktop) Ui.Held.Reset();
+        else if (!elevated) Ui.Held.Reconcile(vk => InputService.IsDown((ushort)vk), WindowService.ButtonsSwapped());
+        return new PresenceFacts(Environment.TickCount64 - Monitor.LastInputTick, Ui.Held.FirstHeld(), elevated, onDesktop,
+            onDesktop ? Windows.InputHelperVisible() : null);
     }
 
     /// <summary>

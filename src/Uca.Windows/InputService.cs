@@ -190,9 +190,21 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         return (p.X, p.Y);
     }
 
-    public static void SetCursor((int X, int Y) p) => SetCursorPos(p.X, p.Y);
+    /// <summary>
+    /// Puts the cursor back with a marked absolute move: SetCursorPos reaches the hooks as unmarked injected input,
+    /// which now counts as someone else's activity (an on-screen keyboard, a remote tool). Best effort, never throws:
+    /// it runs in a burst's cleanup, before the user's held input is replayed.
+    /// </summary>
+    public static void SetCursor((int X, int Y) p)
+    {
+        var (ax, ay) = Absolute(p.X, p.Y);
+        SendInput(1, [Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)], InputSize);
+    }
 
-    /// <summary>Re-injects the user's held-back input in its original order (keys go to the restored window).</summary>
+    /// <summary>
+    /// Re-injects the user's held-back input in its original order (keys go to the restored window). Every event is
+    /// marked as UCA's: the replay must never count as the user acting again, nor be held by a later shield.
+    /// </summary>
     public void Replay(IReadOnlyList<RawInput> held)
     {
         if (held.Count == 0) return;
@@ -203,7 +215,11 @@ public sealed class InputService(PhysicalInputMonitor monitor)
             {
                 uint flags = (e.Flags & LLKHF_EXTENDED) != 0 ? KEYEVENTF_EXTENDEDKEY : 0;
                 if (e.Msg is WM_KEYUP or WM_SYSKEYUP) flags |= KEYEVENTF_KEYUP;
-                seq.Add(new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = (ushort)e.Vk, wScan = (ushort)e.Scan, dwFlags = flags } } });
+                seq.Add(new INPUT
+                {
+                    type = INPUT_KEYBOARD,
+                    u = new InputUnion { ki = new KEYBDINPUT { wVk = (ushort)e.Vk, wScan = (ushort)e.Scan, dwFlags = flags, dwExtraInfo = UcaInputMarker } },
+                });
                 continue;
             }
             uint button = e.Msg switch
@@ -211,13 +227,21 @@ public sealed class InputService(PhysicalInputMonitor monitor)
                 WM_LBUTTONDOWN => MOUSEEVENTF_LEFTDOWN, WM_LBUTTONUP => MOUSEEVENTF_LEFTUP,
                 WM_RBUTTONDOWN => MOUSEEVENTF_RIGHTDOWN, WM_RBUTTONUP => MOUSEEVENTF_RIGHTUP,
                 WM_MBUTTONDOWN => MOUSEEVENTF_MIDDLEDOWN, WM_MBUTTONUP => MOUSEEVENTF_MIDDLEUP,
+                WM_XBUTTONDOWN => MOUSEEVENTF_XDOWN, WM_XBUTTONUP => MOUSEEVENTF_XUP,
                 WM_MOUSEWHEEL => MOUSEEVENTF_WHEEL, WM_MOUSEHWHEEL => MOUSEEVENTF_HWHEEL,
                 _ => 0,
             };
             if (button == 0) continue;
             var (ax, ay) = Absolute(e.X, e.Y);
             seq.Add(Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay));
-            seq.Add(Mouse(button, data: button is MOUSEEVENTF_WHEEL or MOUSEEVENTF_HWHEEL ? (short)(e.MouseData >> 16) : 0));
+            // The high word of mouseData: the wheel delta (signed), or which X button (XBUTTON1/XBUTTON2).
+            int data = button switch
+            {
+                MOUSEEVENTF_WHEEL or MOUSEEVENTF_HWHEEL => (short)(e.MouseData >> 16),
+                MOUSEEVENTF_XDOWN or MOUSEEVENTF_XUP => (int)(e.MouseData >> 16),
+                _ => 0,
+            };
+            seq.Add(Mouse(button, data: data));
         }
         Send([.. seq]);
     }

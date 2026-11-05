@@ -14,6 +14,7 @@ public static class ErrorCodes
     public const string Timeout = "TIMEOUT";
     public const string Cancelled = "CANCELLED";
     public const string UserActive = "USER_ACTIVE";
+    public const string UserBusy = "USER_BUSY";
     public const string PausedByUser = "PAUSED_BY_USER";
     public const string Disabled = "DISABLED";
     public const string ConfirmationDenied = "CONFIRMATION_DENIED";

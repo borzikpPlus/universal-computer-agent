@@ -372,6 +372,8 @@ public sealed partial class Agent
 
         if (t.Hwnd != 0 && action is not ("window" or "launch") && Windows.IsHung(t.Hwnd))
             throw new UcaException(ErrorCodes.AppHung, $"{t.Window?.Id} {t.Window?.App} is not responding", retryable: true);
+        // Before anything can activate it: the target coming to the front from now on is UCA's doing, not the user's choice.
+        if (t.Window is { } acted) Ui.Focus.NoteActed(acted.Pid);
 
         // ---- background: UI Automation patterns and window messages; no cursor, keyboard or focus involved ----
         switch (action)

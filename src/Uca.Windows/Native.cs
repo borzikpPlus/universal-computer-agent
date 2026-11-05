@@ -56,7 +56,6 @@ internal static class Native
     public const int MDT_EFFECTIVE_DPI = 0;
     [DllImport("user32.dll")] public static extern nint WindowFromPoint(POINT p);
     [DllImport("user32.dll")] public static extern bool GetWindowDisplayAffinity(nint hwnd, out uint affinity);
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct FLASHWINFO { public uint cbSize; public nint hwnd; public uint dwFlags, uCount, dwTimeout; }
@@ -127,7 +126,7 @@ internal static class Native
     public const uint KEYEVENTF_EXTENDEDKEY = 0x1, KEYEVENTF_KEYUP = 0x2, KEYEVENTF_UNICODE = 0x4;
     public const uint MOUSEEVENTF_MOVE = 0x1, MOUSEEVENTF_LEFTDOWN = 0x2, MOUSEEVENTF_LEFTUP = 0x4,
         MOUSEEVENTF_RIGHTDOWN = 0x8, MOUSEEVENTF_RIGHTUP = 0x10, MOUSEEVENTF_MIDDLEDOWN = 0x20, MOUSEEVENTF_MIDDLEUP = 0x40,
-        MOUSEEVENTF_WHEEL = 0x800, MOUSEEVENTF_HWHEEL = 0x1000, MOUSEEVENTF_VIRTUALDESK = 0x4000, MOUSEEVENTF_ABSOLUTE = 0x8000;
+        MOUSEEVENTF_XDOWN = 0x80, MOUSEEVENTF_XUP = 0x100, MOUSEEVENTF_WHEEL = 0x800, MOUSEEVENTF_HWHEEL = 0x1000, MOUSEEVENTF_VIRTUALDESK = 0x4000, MOUSEEVENTF_ABSOLUTE = 0x8000;
 
     // ---- Hooks -----------------------------------------------------------------------------------------------
     public delegate nint LowLevelProc(int code, nint wParam, nint lParam);
@@ -147,14 +146,24 @@ internal static class Native
     [DllImport("user32.dll")] public static extern bool UnhookWinEvent(nint hook);
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(nint hwnd, int id, uint mods, uint vk);
     [DllImport("user32.dll")] public static extern bool UnregisterHotKey(nint hwnd, int id);
+    /// <summary>Allocation-free overload for the hooks.</summary>
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern unsafe int GetClassNameW(nint hwnd, char* buf, int max);
+
+    // ---- Input desktop (locked screen, UAC and Ctrl+Alt+Del run on another desktop) ----
+    [DllImport("user32.dll", SetLastError = true)] public static extern nint OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")] public static extern bool CloseDesktop(nint desk);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern unsafe bool GetUserObjectInformationW(nint obj, int index, char* buf, int len, out int needed);
+    public const uint DESKTOP_READOBJECTS = 0x1;
+    public const int UOI_NAME = 2, SM_SWAPBUTTON = 23;
 
     public const int WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14;
     public const uint LLMHF_INJECTED = 0x1, LLKHF_INJECTED = 0x10, LLKHF_EXTENDED = 0x1;
     public const int WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_SYSKEYDOWN = 0x104, WM_SYSKEYUP = 0x105, WM_MOUSEMOVE = 0x200,
         WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP = 0x202, WM_RBUTTONDOWN = 0x204, WM_RBUTTONUP = 0x205,
-        WM_MBUTTONDOWN = 0x207, WM_MBUTTONUP = 0x208, WM_MOUSEWHEEL = 0x20A, WM_MOUSEHWHEEL = 0x20E, WM_HOTKEY = 0x312;
+        WM_MBUTTONDOWN = 0x207, WM_MBUTTONUP = 0x208, WM_XBUTTONDOWN = 0x20B, WM_XBUTTONUP = 0x20C, WM_MOUSEWHEEL = 0x20A, WM_MOUSEHWHEEL = 0x20E, WM_HOTKEY = 0x312;
     public const int SW_SHOWNOACTIVATE = 4, SW_SHOWMINNOACTIVE = 7;
     public const uint WINEVENT_OUTOFCONTEXT = 0, WINEVENT_SKIPOWNPROCESS = 2;
+    public const uint EVENT_SYSTEM_DESKTOPSWITCH = 0x20;
     public const uint EVENT_SYSTEM_FOREGROUND = 0x3, EVENT_SYSTEM_MENUPOPUPSTART = 0x6, EVENT_SYSTEM_MENUPOPUPEND = 0x7,
         EVENT_SYSTEM_DIALOGSTART = 0x10, EVENT_SYSTEM_DIALOGEND = 0x11,
         EVENT_SYSTEM_MINIMIZESTART = 0x16, EVENT_SYSTEM_MINIMIZEEND = 0x17,

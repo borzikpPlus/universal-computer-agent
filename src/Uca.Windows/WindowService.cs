@@ -275,6 +275,49 @@ public sealed class WindowService
 
     public static nint Foreground() => GetAncestor(GetForegroundWindow(), GA_ROOT);
 
+    public static bool IsVisible(nint h) => IsWindowVisible(h);
+
+    /// <summary>
+    /// Whether the user's default desktop takes input now. False while locked or on a secure desktop (UAC,
+    /// Ctrl+Alt+Del): OpenInputDesktop is denied from there, and SendInput would reach nothing.
+    /// </summary>
+    public static unsafe bool OnInputDesktop()
+    {
+        var d = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+        if (d == 0) return false;
+        try
+        {
+            char* name = stackalloc char[64];
+            return GetUserObjectInformationW(d, UOI_NAME, name, 64 * sizeof(char), out _)
+                && System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpanFromNullTerminated(name).Equals("Default", StringComparison.OrdinalIgnoreCase);
+        }
+        finally { CloseDesktop(d); }
+    }
+
+    public static bool ButtonsSwapped() => GetSystemMetrics(SM_SWAPBUTTON) != 0;
+
+    /// <summary>
+    /// A visible, uncloaked window through which the user enters text (on-screen or touch keyboard, voice typing, IME
+    /// candidates), named by <see cref="Presence.InputHelperName"/>; null when there is none.
+    /// </summary>
+    public string? InputHelperVisible()
+    {
+        string? found = null;
+        var screen = VirtualScreen();
+        EnumWindows((h, _) =>
+        {
+            if (!IsWindowVisible(h) || DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0) return true;
+            // Parked off-screen or collapsed while unused: not in the user's way.
+            if (!GetWindowRect(h, out var r) || r.Right - r.Left < 8 || r.Bottom - r.Top < 8
+                || r.Right <= screen.X || r.Left >= screen.X + screen.W || r.Bottom <= screen.Y || r.Top >= screen.Y + screen.H) return true;
+            GetWindowThreadProcessId(h, out uint pid);
+            if (pid == _ownPid) return true;
+            found = Presence.InputHelperName(ClassName(h), ProcessInfo(pid).Name);
+            return found is null;
+        }, 0);
+        return found;
+    }
+
     /// <summary>The live SPI_GETFOREGROUNDLOCKTIMEOUT (ms), or -1: how long user input blocks other apps' focus grabs.</summary>
     public static long ForegroundLockTimeout() => SystemParametersInfoW(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, out var ms, 0) ? ms : -1;
 
