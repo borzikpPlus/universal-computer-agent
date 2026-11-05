@@ -175,9 +175,35 @@ public sealed class CaptureService
     /// contains letters that exist in Cyrillic alone; otherwise it is Latin text the ru engine turned into look-alikes
     /// ("Ореп" for "Open") and the English read is used.
     /// </summary>
-    public List<OcrLine> Recognize(Bitmap bmp, Rect source)
+    public List<OcrLine> Recognize(Bitmap bmp, Rect source) => Recognize(ToSoftwareBitmap(bmp), source);
+
+    /// <summary>
+    /// OCR of one crop of a frame's BGRA pixels (observe's OCR: the frame was blanked where masks are, so only those
+    /// pixels reach the recognizer). Boxes are in frame pixels.
+    /// </summary>
+    public List<OcrText> RecognizeCrop(byte[] px, int stride, Rect crop)
     {
-        var sb = ToSoftwareBitmap(bmp);
+        var bytes = new byte[crop.W * 4 * crop.H];
+        for (int y = 0; y < crop.H; y++) Buffer.BlockCopy(px, (crop.Y + y) * stride + crop.X * 4, bytes, y * crop.W * 4, crop.W * 4);
+        var sb = SoftwareBitmap.CreateCopyFromBuffer(bytes.AsBuffer(), BitmapPixelFormat.Bgra8, crop.W, crop.H, BitmapAlphaMode.Premultiplied);
+        return Recognize(sb, crop).Select(l => new OcrText(l.Text, l.Bounds)).ToList();
+    }
+
+    /// <summary>A bitmap's pixels as top-down BGRA bytes (a copy: blanking them never touches the bitmap).</summary>
+    public static (byte[] Px, int Stride) Pixels(Bitmap bmp)
+    {
+        var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var px = new byte[data.Stride * bmp.Height];
+            System.Runtime.InteropServices.Marshal.Copy(data.Scan0, px, 0, px.Length);
+            return (px, data.Stride);
+        }
+        finally { bmp.UnlockBits(data); }
+    }
+
+    List<OcrLine> Recognize(SoftwareBitmap sb, Rect source)
+    {
         var ru = Lines(Run(_ocrRu, sb));
         var en = Lines(Run(_ocrEn, sb));
         var result = new List<OcrLine>();

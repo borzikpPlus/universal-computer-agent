@@ -103,6 +103,7 @@ public sealed partial class Agent : IDisposable
         // Monitor plugged, resolution changed (WM_DISPLAYCHANGE): points from earlier captures no longer map to the screen.
         Ui.DisplayChanged += Windows.Displays.Invalidate;
         Ui.WindowDestroyed += Uia.Forget; // per-window caches must not outlive the handle value
+        Ui.WindowDestroyed += h => _ocr.TryRemove(h, out _); // and the OCR text read from it leaves memory
         Browser.Changed += State.Bump;
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
@@ -132,6 +133,7 @@ public sealed partial class Agent : IDisposable
         var query = A.Obj(a, "query") is { } q ? Selector.FromJson(q) : null;
         bool bounds = A.Bool(a, "bounds");
         int max = Math.Clamp(A.Int(a, "max") ?? 150, 1, 2000);
+        var ocrLog = new Dictionary<string, object?>(); // counts only: OCR text is never journaled
 
         if (target is null or "desktop" && winSel is null && query is null)
         {
@@ -169,9 +171,18 @@ public sealed partial class Agent : IDisposable
             var root = elemId is null ? Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds) : Uia.Snapshot(hwnd, elemId);
             var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds);
             var (text, emitted, _) = Format.Tree(root, opts);
+            // Remembered before OCR lines join the tree: action diffs compare accessibility reads only.
             if (elemId is null && !opts.Full) RememberWindow(s, hwnd, root, info);
             string? note = null; // UCA's own hints stay outside the untrusted block
-            if (emitted < 3 && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground))
+            bool hiddenByCover = emitted < 3 && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground);
+            if (!hiddenByCover && elemId is null)
+            {
+                // Best effort: the accessibility read stands on its own if OCR fails.
+                try { note = ObserveOcr(hwnd, info, root, ocrLog); }
+                catch (Exception ex) { Host.Log.Error(ex, "observe ocr"); }
+                if (ocrLog.GetValueOrDefault("ocr") is int added && added > 0) text = Format.Tree(root, opts).Text;
+            }
+            if (hiddenByCover)
             {
                 // Some apps (Firefox) flag all content offscreen while their window is covered or minimized. A browser
                 // with the extension is read through its tabs in the background; otherwise peek in front for a moment.
@@ -190,7 +201,7 @@ public sealed partial class Agent : IDisposable
             sb.Append(note ?? (text.Length == 0 ? "(no accessible elements: try capture with ocr)\n" : ""));
         }
         sb.Append(Delta(s));
-        Log(s, "observe", info.Id, sw);
+        Log(s, "observe", info.Id, sw, extra: ocrLog);
         return sb.ToString();
     }
 

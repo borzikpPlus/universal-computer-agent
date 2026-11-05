@@ -116,6 +116,8 @@ public static class Format
         if (n.Has(ElementFlags.ReadOnly) && n.Role is "edit" or "doc") sb.Append(" ro");
         if (n.Has(ElementFlags.Password)) sb.Append(" pwd");
         if (n.Has(ElementFlags.Offscreen)) sb.Append(" offscreen");
+        // Pixels read as text: may be misread, and acting on it is a re-checked click at its spot, not a pattern.
+        if (n.Src == ElementSource.Ocr) sb.Append(" ocr");
         if (bounds) sb.Append(' ').Append(n.Bounds);
         return sb.ToString();
     }

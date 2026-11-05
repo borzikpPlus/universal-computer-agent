@@ -71,7 +71,7 @@ public sealed class UiaService
         try
         {
             root = rootElementId is int rid
-                ? Resolve(hwnd, rid).El.BuildUpdatedCache(_subtreeReq)
+                ? Live(Resolve(hwnd, rid)).BuildUpdatedCache(_subtreeReq)
                 : _uia.ElementFromHandleBuildCache(hwnd, _subtreeReq);
         }
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"snapshot of window"); }
@@ -311,7 +311,7 @@ public sealed class UiaService
     {
         var reg = Registry(hwnd);
         IUIAutomationElement scope;
-        try { scope = withinId is int w ? Resolve(hwnd, w).El : _uia.ElementFromHandle(hwnd); }
+        try { scope = withinId is int w ? Live(Resolve(hwnd, w)) : _uia.ElementFromHandle(hwnd); }
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "find"); }
 
         var conds = new List<IUIAutomationCondition> { _uia.ControlViewCondition };
@@ -340,12 +340,24 @@ public sealed class UiaService
         return result;
     }
 
+    /// <summary>
+    /// An OCR line gets its eN from the window's registry (one id space per window) under a synthetic key. No UI
+    /// Automation element stands behind it: Resolve hands it back as is, and the caller re-reads its pixels.
+    /// </summary>
+    public void RegisterOcr(nint hwnd, string key, ElementNode node) => Registry(hwnd).Register(key, null!, node);
+
+    /// <summary>The live element of eN, refusing an OCR line (no subtree, patterns or text behind it).</summary>
+    static IUIAutomationElement Live(Entry e) => e.Node.Src == ElementSource.Ocr
+        ? throw new UcaException(ErrorCodes.BadArgs, $"e{e.Node.Id} is text read by OCR: it has no subtree or text pattern; act on it, or observe its window")
+        : e.El;
+
     /// <summary>Returns a live element for eN, rebinding transparently if the element was re-created.</summary>
     public Entry Resolve(nint hwnd, int id)
     {
         var reg = Registry(hwnd);
         var e = reg.Get(id);
         if (e is null) throw new UcaException(ErrorCodes.StaleRef, $"e{id} is unknown in this window; call observe");
+        if (e.Node.Src == ElementSource.Ocr) return e;
         try
         {
             var fresh = e.El.BuildUpdatedCache(_elementReq);
@@ -501,6 +513,7 @@ public sealed class UiaService
 
     public string? CurrentValue(Entry e)
     {
+        if (e.Node.Src == ElementSource.Ocr) return null; // its text is its Name
         try { return e.El.GetCurrentPropertyValue(P_Value) as string; }
         catch (Exception uiaEx) when (IsUia(uiaEx)) { return null; }
     }
@@ -545,7 +558,7 @@ public sealed class UiaService
     {
         try
         {
-            if (e.El.GetCurrentPattern(Pat_Text) is IUIAutomationTextPattern tp)
+            if (Live(e).GetCurrentPattern(Pat_Text) is IUIAutomationTextPattern tp)
                 return tp.DocumentRange.GetText(max) ?? "";
         }
         catch (Exception uiaEx) when (IsUia(uiaEx)) { }
