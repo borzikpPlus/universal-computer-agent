@@ -10,7 +10,8 @@ namespace Uca.Core;
 /// </summary>
 public static class NodeJson
 {
-    // UIA trees nest deeper than System.Text.Json's default limit of 64 (each level is an object plus an array).
+    // UIA trees nest deeper than System.Text.Json's default limit of 64. Each node level is an object plus an array,
+    // so this allows about 500 node levels; a deeper tree throws. Raise it before dumping pathological live trees.
     const int MaxDepth = 1000;
 
     public static string Write(ElementNode root, bool indented = false)
@@ -48,23 +49,39 @@ public static class NodeJson
         w.WriteEndObject();
     }
 
-    /// <summary>Parses a tree written by <see cref="Write"/>; parent links are restored. Unknown fields are an error: a typo in a fixture must not pass silently.</summary>
+    /// <summary>
+    /// Parses a tree written by <see cref="Write"/>; parent links are restored. Unknown fields, undefined flag names,
+    /// wrong value types and a missing id or role are all a <see cref="JsonException"/>: a typo in a fixture must not pass silently.
+    /// </summary>
     public static ElementNode Read(string json)
     {
         using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = MaxDepth });
-        return ReadNode(doc.RootElement, null);
+        try { return ReadNode(doc.RootElement, null); }
+        catch (Exception ex) when (ex is InvalidOperationException or FormatException)
+        {
+            throw new JsonException(ex.Message, ex);
+        }
+    }
+
+    static ElementFlags ParseFlags(string? s)
+    {
+        // Enum.TryParse alone also takes numbers ("99999") and so would accept any bit pattern.
+        var parts = (s ?? "").Split(',', StringSplitOptions.TrimEntries);
+        if (!parts.All(Enum.GetNames<ElementFlags>().Contains)) throw new JsonException($"unknown flags '{s}'");
+        return Enum.Parse<ElementFlags>(s!);
     }
 
     static ElementNode ReadNode(JsonElement e, ElementNode? parent)
     {
         var n = new ElementNode { Parent = parent };
+        bool hasId = false, hasRole = false;
         foreach (var p in e.EnumerateObject())
         {
             var v = p.Value;
             switch (p.Name)
             {
-                case "id": n.Id = v.GetInt32(); break;
-                case "role": n.Role = v.GetString() ?? ""; break;
+                case "id": n.Id = v.GetInt32(); hasId = true; break;
+                case "role": n.Role = v.GetString() ?? ""; hasRole = true; break;
                 case "name": n.Name = v.GetString() ?? ""; break;
                 case "value": n.Value = v.GetString(); break;
                 case "aid": n.AutomationId = v.GetString(); break;
@@ -73,16 +90,14 @@ public static class NodeJson
                     if (v.GetArrayLength() != 4) throw new JsonException("rect needs [x,y,w,h]");
                     n.Bounds = new Rect(v[0].GetInt32(), v[1].GetInt32(), v[2].GetInt32(), v[3].GetInt32());
                     break;
-                case "flags":
-                    if (!Enum.TryParse<ElementFlags>(v.GetString(), out var f)) throw new JsonException($"unknown flags '{v.GetString()}'");
-                    n.Flags = f;
-                    break;
+                case "flags": n.Flags = ParseFlags(v.GetString()); break;
                 case "children":
                     foreach (var c in v.EnumerateArray()) n.Children.Add(ReadNode(c, n));
                     break;
                 default: throw new JsonException($"unknown node field '{p.Name}'");
             }
         }
+        if (!hasId || !hasRole) throw new JsonException($"node needs id and role: {Format.Clip(e.GetRawText(), 80)}");
         return n;
     }
 }

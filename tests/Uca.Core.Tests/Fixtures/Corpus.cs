@@ -119,9 +119,10 @@ public static class Corpus
     }
 
     /// <summary>
-    /// Firefox while covered: every element flagged offscreen; a background tab's document stacked in the same cell as
-    /// the active one; a closed context popup left in the tree with empty rects; empty rects inside the documents.
-    /// Geometry cannot tell any of this apart from the visible page (finding C1).
+    /// Firefox while covered: every element below the root flagged offscreen, so a default observe shows almost nothing;
+    /// a background tab's document stacked in the same cell as the active one; a closed context popup left in the tree
+    /// with empty rects; empty rects inside the documents. Over 100 nodes, as real pages are, so Agent.Observe takes its
+    /// covered-window path. Geometry cannot tell any of this apart from the visible page (finding C1).
     /// </summary>
     static Fixture FirefoxCovered()
     {
@@ -147,10 +148,10 @@ public static class Corpus
                     Off | ElementFlags.CanSelect | (i == 0 ? ElementFlags.Selected : 0), kids: [B("Close tab", new(i * 240 + 210, 8, 24, 24), Off)]))),
             N("pane", "", cell, Off, kids:
             [
-                N("doc", "Example Domain", cell, Off | ElementFlags.ReadOnly, kids: Page("Example", 30)),
-                N("doc", "Background Page", cell, Off | ElementFlags.ReadOnly, kids: Page("Background", 40)),
+                N("doc", "Example Domain", cell, Off | ElementFlags.ReadOnly, kids: Page("Example", 60)),
+                N("doc", "Background Page", cell, Off | ElementFlags.ReadOnly, kids: Page("Background", 80)),
             ]),
-            N("menu", "Context", default, kids: menu.Select(m => N("menuitem", m, default, ElementFlags.CanInvoke))),
+            N("menu", "Context", default, Off, kids: menu.Select(m => N("menuitem", m, default, Off | ElementFlags.CanInvoke))),
         ]));
     }
 

@@ -3,7 +3,7 @@
   "fixtures": {
     "canvas-sparse": 79,
     "electron-partial": 40,
-    "firefox-covered": 101,
+    "firefox-covered": 18,
     "ide-3k": 1346,
     "minimized-chromium": 42,
     "minimized-qt": 8,

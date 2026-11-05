@@ -110,6 +110,29 @@ public class CorpusTests
         Assert.All(all.Where(f => f.Name.Contains("minimized")), f => Assert.True(f.Window.Has(WindowFlags.Minimized) && f.Window.Bounds.X == -32000));
     }
 
+    static Fixture Get(string name) => Corpus.All().Single(f => f.Name == name);
+
+    [Fact]
+    public void KeepsTheShapesC1ToC3DependOn()
+    {
+        // C1: a covered Firefox flags everything offscreen and is big enough for Agent.Observe's covered-window path.
+        var ff = Get("firefox-covered");
+        Assert.True(ff.NodeCount > 100, $"{ff.NodeCount} nodes");
+        Assert.All(ff.Root.Descendants(), n => Assert.True(n.Has(ElementFlags.Offscreen), $"e{n.Id} {n.Role} not offscreen"));
+        Assert.True(Format.Tree(ff.Root, new TreeOptions(Viewport: ff.Window.Bounds)).Emitted < 3);
+        var docs = ff.Root.Descendants().Where(n => n.Role == "doc").ToList();
+        Assert.Equal(2, docs.Count);
+        Assert.Equal(docs[0].Bounds, docs[1].Bounds);
+        Assert.Contains(ff.Root.Descendants(), n => n.Role == "menu" && n.Bounds.IsEmpty && n.Children.Count > 0);
+        // Qt never sets offscreen.
+        Assert.DoesNotContain(Get("qt-chat").Root.Descendants(), n => n.Has(ElementFlags.Offscreen));
+        // C2: minimized Qt keeps restored coordinates, minimized Chromium collapses to the origin.
+        Assert.All(Get("minimized-qt").Root.Descendants(), n => Assert.True(n.Bounds.X >= 100, $"e{n.Id} at {n.Bounds}"));
+        Assert.All(Get("minimized-chromium").Root.Descendants(), n => Assert.True(n.Bounds.X == 0 && n.Bounds.Y == 0, $"e{n.Id} at {n.Bounds}"));
+        // C2/C3: the suspended UWP CoreWindow exposes nothing.
+        Assert.Empty(Get("uwp-minimized").Root.Descendants().Single(n => n.ClassName == "Windows.UI.Core.CoreWindow").Children);
+    }
+
     [Fact]
     public void RendersAreDeterministic()
     {
@@ -167,6 +190,12 @@ public class NodeJsonTests
     [InlineData("""{"id":1,"role":"button","nmae":"typo"}""")]
     [InlineData("""{"id":1,"role":"button","flags":"Clickable"}""")]
     [InlineData("""{"id":1,"role":"button","rect":[1,2,3]}""")]
+    [InlineData("""{"id":1,"role":"button","flags":"99999"}""")]
+    [InlineData("""{"id":1,"role":"button","flags":"Focused, 4096"}""")]
+    [InlineData("""{"id":"x","role":"button"}""")]
+    [InlineData("""{"id":1,"role":7}""")]
+    [InlineData("""{"id":1}""")]
+    [InlineData("""{"role":"button"}""")]
     public void RejectsMalformedFixtures(string json) => Assert.Throws<JsonException>(() => NodeJson.Read(json));
 
     [Fact]
