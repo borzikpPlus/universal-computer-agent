@@ -208,7 +208,8 @@ public sealed class ShieldState(Func<long>? clock = null)
 
     /// <summary>
     /// A press of the user's mouse button went through live during this shield (a background action's shield, or after
-    /// it expired): they picked a window themselves, so giving the old one back would fight them.
+    /// it expired). Which window they picked, if any, is the focus tracker's call: a click in their own pinned window
+    /// picks nothing.
     /// </summary>
     public bool UserClicked => Volatile.Read(ref _clicked);
 
@@ -303,7 +304,10 @@ public sealed class ShieldState(Func<long>? clock = null)
             }
             _escSwallowed = false; // its release was missed: this is a new press
         }
-        if (!Shielding) return ShieldDecision.Pass;
+        // A burst's Esc stops UCA only from Begin to End: also once the lease ran out (the wrap-up, a step that missed its
+        // heartbeat), when it would otherwise reach the agent's target that has the focus.
+        bool burstEsc = vk == VkEsc && down && !wasDown && _kind == ShieldKind.Burst && Volatile.Read(ref _open);
+        if (!Shielding && !burstEsc) return ShieldDecision.Pass;
         if (vk == VkEsc) // the user wants their machine back now
         {
             Volatile.Write(ref _until, 0);

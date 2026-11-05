@@ -253,6 +253,23 @@ public class ShieldStateTests
     }
 
     [Fact]
+    public void BurstEscAfterTheLeaseRanOutIsStillSwallowedUntilEnd()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(1000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        r.Now += 1500; // the lease ran out mid-burst or in the wrap-up: the target may have the focus
+        Assert.Equal(Pass, r.Key(A, true));
+        Assert.Equal(ShieldDecision.AbortSwallowed, r.Key(Esc, true));
+        Assert.Equal(Swallow, r.Key(Esc, false));
+        Assert.True(r.S.End().Aborted);
+        Assert.Equal(Pass, r.Key(Esc, true)); // after End it is the user's again
+        Assert.Equal(Pass, r.Key(Esc, false));
+        r.S.Begin(1000, ShieldMode.Keys, ShieldKind.Guard);
+        r.Now += 1500;
+        Assert.Equal(Pass, r.Key(Esc, true)); // a guard's Esc reaches the user's own window
+    }
+
+    [Fact]
     public void BurstEscWhoseReleaseWasMissedIsNotSwallowedForever()
     {
         var r = new ShieldRig();

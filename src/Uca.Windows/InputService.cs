@@ -51,7 +51,7 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         // Sent now, our input could land after the shield expired, interleaved with the user's own going through live.
         if (Beat() < ShieldState.AbortBelowMs)
             throw new UcaException(ErrorCodes.ShieldExpired,
-                $"this step held the user's keyboard/mouse for the {ShieldState.HardCapMs / 1000}s maximum and was stopped part way; check what it did, then do the rest in shorter steps");
+                $"this step held the user's keyboard/mouse too long (a wait without progress, or the {ShieldState.HardCapMs / 1000}s maximum) and was stopped part way; check what it did, then do the rest in shorter steps");
     }
 
     static void Send(INPUT[] inputs)

@@ -162,9 +162,6 @@ public sealed class UiThread : IDisposable
     /// <summary>Holds more from now on (a keyboard burst needs the real mouse); true if the mode changed.</summary>
     public bool ShieldEscalate(ShieldMode mode) => _shield.Escalate(mode);
 
-    /// <summary>The user's own click went through live during the current shield.</summary>
-    public bool ShieldUserClicked => _shield.UserClicked;
-
     /// <summary>The user's own mouse input went through live during the current shield.</summary>
     public bool ShieldUserMovedMouse => _shield.UserMovedMouse;
 

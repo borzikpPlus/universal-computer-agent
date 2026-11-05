@@ -222,6 +222,8 @@ public class UserFocusTrackerTests
         t.OnKey(0x09, true);
         t.OnKey(0x09, false);
         _now += 700;
+        t.OnKey(0x12, false);
+        _now += 50; // the switcher's pick comes to the front as Alt goes up
         Assert.Equal(FocusAdoption.Switch, t.OnForeground(Target, TargetPid));
         Assert.Equal(Target, t.UserWindow);
     }
@@ -312,9 +314,10 @@ public class UserFocusTrackerTests
     {
         var t = New();
         t.NoteActed(TargetPid);
+        _now += 100; // the user's gesture comes after UCA acted, and the switch right after it
         t.OnKey(0x5B, true);
         t.OnKey(0x5B, false);
-        _now += 800;
+        _now += 200;
         Assert.Equal(FocusAdoption.Switch, t.OnForeground(Target, TargetPid));
 
         var t2 = New();
@@ -377,6 +380,176 @@ public class UserFocusTrackerTests
                     default: t.OnForeground(rng.Next(2) == 0 ? UserWin : Other, rng.Next(2) == 0 ? UserPid : OtherPid); break;
                 }
                 if (t.UserWindow == Target) Assert.True(_now - acted > UserFocusTracker.ActedMs, $"run {run} step {i}");
+            }
+        }
+    }
+}
+
+public class UserFocusSwitchTests
+{
+    long _now = 100_000;
+    UserFocusTracker New(long user = 1) { var t = new UserFocusTracker(() => _now); t.Reset(user); return t; }
+    const long UserWin = 1, Target = 2, Other = 3, Third = 4, Taskbar = 9;
+    const int TargetPid = 20, OtherPid = 30, ThirdPid = 40, ShellPid = 90;
+
+    void AltTab(UserFocusTracker t, int holdMs)
+    {
+        t.OnKey(0x12, true);
+        t.OnKey(0x09, true);
+        t.OnKey(0x09, false);
+        _now += holdMs;
+        t.OnKey(0x12, false);
+    }
+
+    [Fact]
+    public void UcasTargetComingUpAMomentAfterTheUsersAltTabIsNotAdopted()
+    {
+        // The user Alt+Tabs to Telegram and stops; UCA's queued burst activates its target about a second later.
+        var t = New();
+        t.NoteActed(TargetPid);
+        _now += 200;
+        AltTab(t, 300);
+        _now += 30;
+        Assert.Equal(FocusAdoption.Switch, t.OnForeground(Other, OtherPid));
+        _now += 1150;
+        t.BurstBegin();
+        Assert.Equal(FocusAdoption.NotAdopted, t.OnForeground(Target, TargetPid));
+        t.BurstEnd();
+        Assert.Equal(Other, t.UserWindow);
+    }
+
+    [Fact]
+    public void OneGestureSwitchesOnce()
+    {
+        // A staging window and the pick right after it are both adopted; a window popping up later is not.
+        var t = New();
+        AltTab(t, 1000); // long enough that the Tab press is no Timing evidence either
+        _now += 20;
+        Assert.Equal(FocusAdoption.Switch, t.OnForeground(Taskbar, ShellPid));
+        _now += 40;
+        Assert.Equal(FocusAdoption.Switch, t.OnForeground(Other, OtherPid));
+        _now += UserFocusTracker.FollowMs + 1;
+        Assert.Equal(FocusAdoption.NotAdopted, t.OnForeground(Third, ThirdPid));
+        Assert.Equal(Other, t.UserWindow);
+    }
+
+    [Fact]
+    public void AWinComboDoesNotSwitchAgainAsWinGoesUp()
+    {
+        var t = New();
+        t.OnKey(0x5B, true);
+        t.OnKey(0x31, true); // Win+1
+        t.OnKey(0x31, false);
+        _now += 1400;
+        t.OnKey(0x5B, false);
+        _now += 200;
+        Assert.Equal(FocusAdoption.NotAdopted, t.OnForeground(Other, OtherPid));
+        // A lone Win opens Start as it goes up: that is a switch.
+        t.OnKey(0x5B, true);
+        _now += 100;
+        t.OnKey(0x5B, false);
+        _now += 100;
+        Assert.Equal(FocusAdoption.Switch, t.OnForeground(Third, ThirdPid));
+    }
+
+    [Fact]
+    public void ASwitchIsActivityForTheBurstsIdleWait()
+    {
+        var t = New();
+        t.OnKey(0x12, true);
+        t.OnKey(0x09, true);
+        _now += 2000;
+        t.OnKey(0x12, false);
+        Assert.Equal(_now, t.LastSwitchTick);
+    }
+
+    [Fact]
+    public void TheBurstsTargetStaysActedOnForTheWholeBurst()
+    {
+        // NoteActed long before the burst (the idle wait), a burst past ActedMs: the user's live keys never adopt it.
+        var t = New();
+        t.NoteActed(TargetPid);
+        _now += 60_000;
+        t.BurstBegin();
+        Assert.Equal(FocusAdoption.NotAdopted, t.OnForeground(Target, TargetPid));
+        _now += 7000;
+        t.OnKey(0x41, true);
+        Assert.Equal(UserWin, t.UserWindow);
+        t.BurstEnd();
+        _now += UserFocusTracker.ActedMs;
+        t.OnKey(0x41, true);
+        Assert.Equal(UserWin, t.UserWindow);
+        _now += 1; // long after UCA acted, typing into what sits in front is a choice
+        t.OnKey(0x41, true);
+        Assert.Equal(Target, t.UserWindow);
+    }
+
+    [Fact]
+    public void FuzzUcasTargetIsNeverAdoptedThroughTheUsersSwitchGestures()
+    {
+        // Random typing and switch gestures (Alt+Tab, Win, Win+number, taskbar) to other windows, interleaved with UCA
+        // bursts that wait for the user to be idle, then activate their target, with the user's keys going through
+        // live mid-burst: the target is never adopted within ActedMs of a burst or of UCA acting on it.
+        var rng = new Random(1315);
+        for (int run = 0; run < 300; run++)
+        {
+            var t = New();
+            long acted = long.MinValue / 2, lastInput = long.MinValue / 2;
+            void Key(uint vk, bool down) { t.OnKey(vk, down); if (down) lastInput = _now; }
+            void Check(int i) { if (t.UserWindow == Target) Assert.True(_now - acted > UserFocusTracker.ActedMs, $"run {run} step {i}"); }
+            for (int i = 0; i < 60; i++)
+            {
+                _now += rng.Next(0, 800);
+                long w = rng.Next(2) == 0 ? Other : Third;
+                int pid = w == Other ? OtherPid : ThirdPid;
+                switch (rng.Next(6))
+                {
+                    case 0: Key((uint)rng.Next(0x41, 0x5A), rng.Next(2) == 0); break;
+                    case 1:
+                        Key(0x12, true); Key(0x09, true); Key(0x09, false);
+                        _now += rng.Next(0, 1500);
+                        Key(0x12, false);
+                        _now += rng.Next(0, 200);
+                        t.OnForeground(w, pid);
+                        break;
+                    case 2:
+                        Key(0x5B, true);
+                        if (rng.Next(2) == 0) { Key(0x31, true); Key(0x31, false); }
+                        _now += rng.Next(0, 400);
+                        Key(0x5B, false);
+                        _now += rng.Next(0, 200);
+                        t.OnForeground(w, pid);
+                        break;
+                    case 3:
+                        t.OnClick(Taskbar, shell: true); lastInput = _now;
+                        t.OnForeground(Taskbar, ShellPid);
+                        _now += rng.Next(0, 200);
+                        t.OnForeground(w, pid);
+                        break;
+                    case 4:
+                    {
+                        t.NoteActed(TargetPid);
+                        acted = _now;
+                        // Admission: a quiet second since the user's last key, click or switch.
+                        _now = Math.Max(_now, Math.Max(lastInput, t.LastSwitchTick) + 1000) + rng.Next(0, 300);
+                        t.BurstBegin();
+                        acted = _now;
+                        long end = _now + rng.Next(0, 8000);
+                        t.OnForeground(Target, TargetPid);
+                        Check(i);
+                        while ((_now += rng.Next(0, 2500)) < end)
+                        {
+                            Key((uint)rng.Next(0x41, 0x5A), true); // the lease ran out: their keys go through live
+                            acted = _now;
+                            Check(i);
+                        }
+                        t.BurstEnd();
+                        acted = _now;
+                        break;
+                    }
+                    default: t.OnForeground(w, pid); break;
+                }
+                Check(i);
             }
         }
     }

@@ -312,7 +312,9 @@ public sealed class WindowService
                 || r.Right <= screen.X || r.Left >= screen.X + screen.W || r.Bottom <= screen.Y || r.Top >= screen.Y + screen.H) return true;
             GetWindowThreadProcessId(h, out uint pid);
             if (pid == _ownPid) return true;
-            found = Presence.InputHelperName(ClassName(h), ProcessInfo(pid).Name);
+            string cls = ClassName(h), app = ProcessInfo(pid).Name;
+            // Named with what matched, so a misfire can be told from the message.
+            found = Presence.InputHelperName(cls, app) is { } name ? $"{name} ({cls}, {app})" : null;
             return found is null;
         }, 0);
         return found;
