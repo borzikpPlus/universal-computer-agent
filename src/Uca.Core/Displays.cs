@@ -8,7 +8,8 @@ public readonly record struct RawMonitor(Rect Bounds, Rect WorkArea, int Dpi, bo
 
 /// <summary>
 /// The display configuration and its version. Captures are stamped with the version they were taken under: their
-/// image-to-screen mapping holds only while monitors, scaling and dock (work areas) stay as they were.
+/// image-to-screen mapping holds only while monitors (bounds, scaling, primary) stay as they were. Work areas are not
+/// part of it: a taskbar or appbar moving does not move any screen pixel.
 /// </summary>
 public sealed class Displays(Func<IReadOnlyList<RawMonitor>> enumerate)
 {
@@ -25,11 +26,14 @@ public sealed class Displays(Func<IReadOnlyList<RawMonitor>> enumerate)
         var fresh = Number(enumerate());
         lock (_lock)
         {
-            if (_monitors is not null && !_monitors.SequenceEqual(fresh)) _version++;
+            if (_monitors is not null && !Same(_monitors, fresh)) _version++;
             _monitors = fresh;
             return (fresh, _version);
         }
     }
+
+    static bool Same(IReadOnlyList<MonitorInfo> a, IReadOnlyList<MonitorInfo> b) =>
+        a.Count == b.Count && a.Zip(b).All(p => p.First.Bounds == p.Second.Bounds && p.First.Dpi == p.Second.Dpi && p.First.Primary == p.Second.Primary);
 
     /// <summary>WM_DISPLAYCHANGE and the like: a change and its undo between two reads must still stale old captures.</summary>
     public void Invalidate()
@@ -42,7 +46,22 @@ public sealed class Displays(Func<IReadOnlyList<RawMonitor>> enumerate)
     {
         if (Current().Version != stamped)
             throw new UcaException(ErrorCodes.StaleRef,
-                $"{what} was taken before the displays changed (monitor, scaling or dock); capture again");
+                $"{what} is from before the displays changed (monitor, resolution or scaling); re-read the window or capture again");
+    }
+
+    /// <summary>
+    /// A point relative to a window, recomputed from the window's live rect right before real input: it follows a moved
+    /// window. A window closed or minimized (now = null), resized or rescaled (DPI) since is refused: its content may sit
+    /// elsewhere, and the click would land on something the risk check never judged.
+    /// </summary>
+    public static (int X, int Y) Follow((int X, int Y) p, Rect then, Rect? now, string what)
+    {
+        if (now is not { IsEmpty: false } r)
+            throw new UcaException(ErrorCodes.StaleRef, $"{what}: its window was closed or minimized since; re-read the window");
+        if (r.W != then.W || r.H != then.H)
+            throw new UcaException(ErrorCodes.StaleRef,
+                $"{what}: its window was resized since ({then.W}x{then.H} -> {r.W}x{r.H}); re-read the window or capture again");
+        return (p.X + r.X - then.X, p.Y + r.Y - then.Y);
     }
 
     public static List<MonitorInfo> Number(IEnumerable<RawMonitor> raw)

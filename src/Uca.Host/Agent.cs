@@ -65,6 +65,8 @@ public sealed record Target(nint Hwnd, WindowInfo? Window, UiaService.Entry? Ele
     public string? PointText { get; init; }
     /// <summary>Display-configuration version Point was computed under: checked again right before the click.</summary>
     public int? Display { get; init; }
+    /// <summary>The window Point lies in and that window's rect then: right before the click Point follows it if it moved.</summary>
+    public (nint Hwnd, Rect Bounds)? Anchor { get; init; }
 }
 
 /// <summary>Wires the backends together; one instance per daemon, shared by all sessions.</summary>
@@ -89,8 +91,8 @@ public sealed partial class Agent : IDisposable
         Journal = new Journal(Path.Combine(dataDir, "journal"));
         Ui = new UiThread(Monitor, dataDir, Journal.Directory);
         Ui.WinEvent += State.OnWinEvent;
-        // Monitor plugged, resolution or dock changed: points from earlier captures no longer map to the screen.
-        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (_, _) => Windows.Displays.Invalidate();
+        // Monitor plugged, resolution changed (WM_DISPLAYCHANGE): points from earlier captures no longer map to the screen.
+        Ui.DisplayChanged += Windows.Displays.Invalidate;
         Browser.Changed += State.Bump;
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
@@ -227,6 +229,7 @@ public sealed partial class Agent : IDisposable
         Rect src;
         System.Drawing.Bitmap? bmp = null;
         nint capHwnd = 0;
+        Rect capWin = default;
         string what;
         if (region is { Length: 4 })
         {
@@ -238,7 +241,9 @@ public sealed partial class Agent : IDisposable
         {
             src = WindowService.VirtualScreen();
             what = "screen";
-            if (monitors.Count >= 2 && Displays.CaptureMonitor(monitors, LiveBounds(s.LastWindow), LiveBounds(WindowService.Foreground())) is { } m)
+            // Follow-up for P0.T5 (tool text): say in the capture description that "screen" is one monitor with 2+
+            // monitors, and that another monitor or the whole desktop is a region.
+            if (monitors.Count >= 2 && Displays.CaptureMonitor(monitors, WindowService.LiveBounds(s.LastWindow), WindowService.LiveBounds(WindowService.Foreground())) is { } m)
             {
                 src = m.Bounds;
                 what = $"screen m{m.Number} of {monitors.Count}";
@@ -251,6 +256,7 @@ public sealed partial class Agent : IDisposable
             capHwnd = hwnd;
             var info = Windows.Describe(hwnd)!;
             if (info.Has(WindowFlags.Minimized)) throw new UcaException(ErrorCodes.NotInteractable, $"{info.Id} is minimized; restore it first");
+            capWin = info.Bounds;
             src = elem is int eid ? Uia.Resolve(hwnd, eid).Node.Bounds.Intersect(info.Bounds) : info.Bounds;
             what = elem is null ? info.Id : $"{info.Id}.e{elem}";
             // A covered window is read from its own surface: the user's screen never changes. Only an app that cannot
@@ -268,7 +274,7 @@ public sealed partial class Agent : IDisposable
         if (src.IsEmpty) throw new UcaException(ErrorCodes.CaptureFailed, "empty capture area");
         bmp ??= CaptureService.GrabScreen(src);
         Capture cap;
-        using (bmp) cap = Capture.Store(bmp, src, maxSide, ocr, png: A.Str(a, "format") == "png", hwnd: capHwnd, display: display);
+        using (bmp) cap = Capture.Store(bmp, src, maxSide, ocr, png: A.Str(a, "format") == "png", hwnd: capHwnd, windowBounds: capWin, display: display);
 
         var sb = new StringBuilder();
         sb.Append('c').Append(cap.Id).Append(' ').Append(what).Append(' ').Append(cap.Width).Append('x').Append(cap.Height)
@@ -285,8 +291,6 @@ public sealed partial class Agent : IDisposable
         Log(s, "capture", what, sw, extra: new() { ["px"] = cap.Width * cap.Height, ["ocr"] = ocr });
         return (sb.ToString(), image ? cap.Bytes : null, cap.Mime);
     }
-
-    Rect? LiveBounds(nint h) => h != 0 && Windows.Describe(h) is { } w && !w.Has(WindowFlags.Minimized) ? w.Bounds : null;
 
     // ---- deltas ------------------------------------------------------------------------------------------------
 

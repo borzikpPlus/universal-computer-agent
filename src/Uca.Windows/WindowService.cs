@@ -195,6 +195,9 @@ public sealed class WindowService
         return new Rect(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
     }
 
+    /// <summary>Where the window is right now; null when it is gone or minimized (nothing of it can be clicked).</summary>
+    public static Rect? LiveBounds(nint h) => IsWindow(h) && !IsIconic(h) ? Bounds(h) : null;
+
     /// <summary>UWP apps live inside ApplicationFrameHost; report the real app (calculatorapp, systemsettings…).</summary>
     string? HostedAppName(nint frame)
     {

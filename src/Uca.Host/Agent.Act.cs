@@ -140,11 +140,19 @@ public sealed partial class Agent
             }
             else if (at is { Length: 2 }) p = cap.ToScreen(at[0], at[1]);
             else throw new UcaException(ErrorCodes.BadArgs, $"{target} needs at:[x,y] (image pixels) or an OCR ref like {target}.o1");
-            // A window capture keeps its window: the point belongs to it even if another window covers it now.
-            var hw = cap.Hwnd != 0 && Windows.Describe(cap.Hwnd) is { } cw && cw.Bounds.Contains(p.X, p.Y) ? cap.Hwnd : WindowService.WindowAt(p.X, p.Y);
+            // A window capture keeps its window: the point belongs to it even if another window covers it now, and
+            // follows it if it moved since the capture.
+            (nint, Rect)? anchor = null;
+            if (cap.Hwnd != 0)
+            {
+                var live = WindowService.LiveBounds(cap.Hwnd);
+                p = Displays.Follow(p, cap.WindowBounds, live, $"c{cap.Id}"); // refuses a closed or minimized window
+                anchor = (cap.Hwnd, live.GetValueOrDefault());
+            }
+            var hw = cap.Hwnd != 0 ? cap.Hwnd : WindowService.WindowAt(p.X, p.Y);
             var hwInfo = Windows.Describe(hw);
             NotOwnWindow(hwInfo);
-            return PointTarget(action, a, hw, hwInfo, p, $"{target}@({p.X},{p.Y})") with { PointText = ocrText, Display = cap.Display };
+            return PointTarget(action, a, hw, hwInfo, p, $"{target}@({p.X},{p.Y})") with { PointText = ocrText, Display = cap.Display, Anchor = anchor };
         }
 
         nint hwnd;
@@ -183,7 +191,8 @@ public sealed partial class Agent
         if (at is { Length: 2 })
         {
             var p = (info.Bounds.X + at[0], info.Bounds.Y + at[1]);
-            return PointTarget(action, a, hwnd, info, p, $"{info.Id}@({at[0]},{at[1]})") with { Display = Windows.Displays.Current().Version };
+            return PointTarget(action, a, hwnd, info, p, $"{info.Id}@({at[0]},{at[1]})")
+                with { Display = Windows.Displays.Current().Version, Anchor = (hwnd, info.Bounds) };
         }
         return new Target(hwnd, info, null, null, $"{info.Id} \"{Format.Clip(info.Title, 40)}\"");
     }
@@ -506,7 +515,7 @@ public sealed partial class Agent
                 int dy = A.Int(a, "dy") ?? 0, dx = A.Int(a, "dx") ?? 0;
                 return await Foreground(() =>
                 {
-                    var p = t.Point ?? (e is not null ? PointOf(t) : t.Window!.Bounds.Center);
+                    var p = t.Point is not null || e is not null ? PointOf(t) : t.Window!.Bounds.Center;
                     Input.Wheel(p.X, p.Y, dy == 0 && dx == 0 ? 3 : dy, dx);
                     return ("wheel", "");
                 }, ct);
@@ -633,14 +642,15 @@ public sealed partial class Agent
 
     /// <summary>
     /// Where a real click lands, read right before it: a confirmation, a moved window or a DPI change (WM_DPICHANGED
-    /// rescales the window) since the target was resolved must not shift it. A point is refused once displays changed.
+    /// rescales the window) since the target was resolved must not shift it. A point is refused once displays changed;
+    /// a point in a window follows that window, and is refused once it was closed, minimized or resized.
     /// </summary>
     (int X, int Y) PointOf(Target t)
     {
         if (t.Point is { } p)
         {
             if (t.Display is int d) Windows.Displays.Check(d, t.Label);
-            return p;
+            return t.Anchor is { } an ? Displays.Follow(p, an.Bounds, WindowService.LiveBounds(an.Hwnd), t.Label) : p;
         }
         var win = t.Hwnd != 0 ? WindowService.Bounds(t.Hwnd) : t.Window?.Bounds;
         if (t.Element is not { } e) return (win ?? t.Window!.Bounds).Center;

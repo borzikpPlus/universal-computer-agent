@@ -91,7 +91,7 @@ public class DisplayTests
             "unplug" => [Laptop],
             "plug" => [Laptop, Right, Left],
             "resolution" => [Laptop, Right with { Bounds = new Rect(1920, 0, 1920, 1080) }],
-            "dock" => [Laptop with { WorkArea = new Rect(0, 48, 1920, 1152) }, Right],
+            "dock" => [Right with { Primary = true }], // laptop docked with its lid closed
             _ => [Laptop with { Primary = false }, Right with { Primary = true }],
         };
         var ex = Assert.Throws<UcaException>(() => f.D.Check(v, "c7"));
@@ -119,5 +119,35 @@ public class DisplayTests
         int v = f.D.Current().Version;
         f.Now = [Right, Laptop];
         Assert.Equal(v, f.D.Current().Version);
+    }
+
+    [Fact]
+    public void WorkAreaChangeKeepsCapturesValid()
+    {
+        // Taskbar moved or an appbar docked: no screen pixel moved, so image points still map correctly.
+        var f = new FakeScreens();
+        int v = f.D.Current().Version;
+        f.Now = [Laptop with { WorkArea = new Rect(0, 48, 1920, 1152) }, Right];
+        f.D.Check(v, "c1"); // no throw
+    }
+
+    [Fact]
+    public void WindowPointFollowsAMovedWindow()
+    {
+        var then = new Rect(100, 50, 800, 600);
+        Assert.Equal((150, 80), Displays.Follow((150, 80), then, then, "w3@(50,30)"));
+        Assert.Equal((2050, 130), Displays.Follow((150, 80), then, new Rect(2000, 100, 800, 600), "w3@(50,30)")); // to m2
+    }
+
+    [Fact]
+    public void WindowPointRefusedOnceTheWindowIsGoneOrResized()
+    {
+        var then = new Rect(100, 50, 800, 600);
+        foreach (var now in new Rect?[] { null, default(Rect), new Rect(100, 50, 1000, 600), new Rect(100, 50, 1000, 750) }) // gone, empty, resized, rescaled 125%
+        {
+            var ex = Assert.Throws<UcaException>(() => Displays.Follow((150, 80), then, now, "c4@(150,80)"));
+            Assert.Equal(ErrorCodes.StaleRef, ex.Code);
+            Assert.Contains("c4@(150,80)", ex.Message);
+        }
     }
 }

@@ -89,6 +89,7 @@ internal static class Native
     public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9, DWMWA_CLOAKED = 14;
     public const int SW_MINIMIZE = 6, SW_MAXIMIZE = 3, SW_RESTORE = 9, SW_SHOW = 5;
     public const uint WM_CLOSE = 0x0010, WM_NULL = 0x0000;
+    public const int WM_DISPLAYCHANGE = 0x007E;
     public const uint SMTO_ABORTIFHUNG = 0x2;
     public const uint SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2;
     public const nint HWND_TOPMOST = -1, HWND_NOTOPMOST = -2;

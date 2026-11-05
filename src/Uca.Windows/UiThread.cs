@@ -33,6 +33,8 @@ public sealed class UiThread : IDisposable
 
     public event Action<uint, nint>? WinEvent;
     public event Action? ExitRequested;
+    /// <summary>WM_DISPLAYCHANGE: a monitor was added or removed, or a resolution changed. Raised on the UI thread.</summary>
+    public event Action? DisplayChanged;
     public volatile bool ControlDisabled;
     public (int X, int Y) LastPhysicalClick { get; private set; }
     /// <summary>Set when a hook or the kill-switch hotkey could not be installed (the host logs it).</summary>
@@ -61,7 +63,7 @@ public sealed class UiThread : IDisposable
     void Run()
     {
         Application.EnableVisualStyles();
-        _host = new Form { ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow, Opacity = 0 };
+        _host = new HostForm(() => DisplayChanged?.Invoke()) { ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow, Opacity = 0 };
         _ = _host.Handle; // create the window without showing it
         // Consume the launcher's "start hidden" hint on this invisible window, not on the first real dialog.
         ShowWindow(_host.Handle, 0);
@@ -113,6 +115,19 @@ public sealed class UiThread : IDisposable
         UnhookWindowsHookEx(_kbdHook);
         _tray.Visible = false;
         _tray.Dispose();
+    }
+
+    /// <summary>
+    /// The hidden top-level window: it receives the WM_DISPLAYCHANGE broadcast (a sent message, so a message filter never
+    /// sees it). Handled here instead of SystemEvents, which would start its own window thread.
+    /// </summary>
+    sealed class HostForm(Action onDisplayChange) : Form
+    {
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_DISPLAYCHANGE) onDisplayChange();
+            base.WndProc(ref m);
+        }
     }
 
     sealed class HotkeyFilter(Action onHotkey) : IMessageFilter
