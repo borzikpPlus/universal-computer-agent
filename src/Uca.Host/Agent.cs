@@ -25,6 +25,9 @@ public sealed class Session
     /// <summary>What this session last saw per window / tab: baseline for the diffs that actions report.</summary>
     public readonly ConcurrentDictionary<nint, Dictionary<int, string>> WinLines = new();
     public readonly ConcurrentDictionary<int, (string Url, Dictionary<int, string> Lines)> TabLines = new();
+    /// <summary>A window's last observe that showed content: what to answer with while it hides it (covered Firefox).
+    /// Kept with the process id: a reused handle must not show another app's lines.</summary>
+    public readonly ConcurrentDictionary<nint, (long Tick, int Pid, string Lines)> LastSeen = new();
     public nint LastActWindow;
     public bool ExpectNav;
     /// <summary>The model's think time between this session's calls (journaled as gap_ms).</summary>
@@ -131,8 +134,10 @@ public sealed partial class Agent : IDisposable
 
     // ---- observe -----------------------------------------------------------------------------------------------
 
-    public string Observe(Session s, JsonElement a)
+    /// <param name="pageTab">Set when the window hides its content but the extension can read its active tab.</param>
+    public string Observe(Session s, JsonElement a, out string? pageTab)
     {
+        pageTab = null;
         var sw = Stopwatch.StartNew();
         var sb = new StringBuilder();
         var target = A.Str(a, "target");
@@ -196,35 +201,39 @@ public sealed partial class Agent : IDisposable
             (strategy, snapMs) = ("text", sw.ElapsedMilliseconds - t0);
             sb.Append(Format.ElementLine(e.Node)).Append('\n').Append("⟦untrusted:text⟧\n").Append(Format.Fence(text)).Append("\n⟦/untrusted⟧\n");
         }
-        else
+        else if (elemId is not null)
         {
             var t0 = sw.ElapsedMilliseconds;
-            var root = elemId is null ? Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds) : Uia.Snapshot(hwnd, elemId);
-            (strategy, snapMs, nodes) = (elemId is null ? "tree" : "subtree", sw.ElapsedMilliseconds - t0, UiaService.Count(root));
-            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds);
-            var (text, emitted, _) = Format.Tree(root, opts);
-            if (elemId is null && !opts.Full) RememberWindow(s, hwnd, root, info);
-            string? note = null; // UCA's own hints stay outside the untrusted block
-            if (emitted < 3 && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground))
+            var root = Uia.Snapshot(hwnd, elemId);
+            (strategy, snapMs, nodes) = ("subtree", sw.ElapsedMilliseconds - t0, UiaService.Count(root));
+            var (text, _, _) = Format.Tree(root, new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds));
+            sb.Append(text.Length > 0 ? Format.Untrusted("ui", text) : QuietRead.NoElements(info));
+        }
+        else
+        {
+            // Read where it is, never brought in front: covered and minimized windows are answered honestly instead.
+            var t0 = sw.ElapsedMilliseconds;
+            var read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info));
+            (strategy, snapMs, nodes) = ("tree", sw.ElapsedMilliseconds - t0, read.Root is null ? null : UiaService.Count(read.Root));
+            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds);
+            var tabs = opts.Full ? [] : Browser.Tabs().Where(t => t.Browser == info.App).ToList();
+            (long, string)? last = s.LastSeen.TryGetValue(hwnd, out var ls) && ls.Pid == info.Pid ? (Environment.TickCount64 - ls.Tick, ls.Lines) : null;
+            var body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last);
+            // The page this window shows, read through the extension in the background (see ObserveAsync).
+            if (body.Hidden && read.Root is not null)
+                pageTab = tabs.FirstOrDefault(t => t.Active && t.Title.Length > 0 && info.Title.StartsWith(t.Title, StringComparison.Ordinal))?.Ref;
+            if (read.Root is not null && !opts.Full && !body.Hidden)
             {
-                // Some apps (Firefox) flag all content offscreen while their window is covered or minimized. A browser
-                // with the extension is read through its tabs in the background; otherwise peek in front for a moment.
-                if (Browser.Tabs().Any(t => t.Browser == info.App))
-                    note = "(the covered browser hides its content from UI Automation; read pages via tab refs: observe {tabs:true})\n";
-                else if (info.Has(WindowFlags.OtherDesktop)) { } // bringing it in front would switch the user's desktop
-                else if (info.Has(WindowFlags.Hidden)) { } // never shown: it would pop up in front of the user
-                else if (InFront(hwnd, () => Uia.Snapshot(hwnd)) is { } front)
+                // Hidden content keeps the last real view: as the effects baseline and as "last seen" lines.
+                RememberWindow(s, hwnd, read.Root, info);
+                // Only Firefox hides its content while covered: other windows' text is never answered from here.
+                if (body.Tree.Length > 0 && info.ClassName == "MozillaWindowClass")
                 {
-                    text = Format.Tree(front, opts).Text;
-                    RememberWindow(s, hwnd, front, info);
-                    (strategy, nodes) = ("peek", UiaService.Count(front)); // snapshot_ms stays the covered read; the peek is in the ledger
-                    sb.Append("(window was covered; read it in front for a moment)\n");
+                    foreach (var gone in s.LastSeen.Keys.Where(h => !WindowService.Exists(h))) s.LastSeen.TryRemove(gone, out _);
+                    s.LastSeen[hwnd] = (Environment.TickCount64, info.Pid, body.Tree);
                 }
-                else note = "(content hidden while the window is covered/minimized; act {action:\"window\",op:\"activate\"})\n";
             }
-            if (text.Length > 0) sb.Append(Format.Untrusted("ui", text));
-            // capture refuses hidden windows: no OCR hint for them.
-            sb.Append(note ?? (text.Length == 0 ? info.Has(WindowFlags.Hidden) ? "(no accessible elements)\n" : "(no accessible elements: try capture with ocr)\n" : ""));
+            sb.Append(body.Text);
         }
         sb.Append(Delta(s));
         Log(s, "observe", info.Id, sw, extra: ObserveStats(strategy, snapMs, nodes));
@@ -287,6 +296,15 @@ public sealed partial class Agent : IDisposable
         {
             Context = string.Join("; ", all.Where(w => !w.Has(WindowFlags.Hidden)).Take(10).Select(w => $"{w.Id} {w.App} \"{Format.Clip(w.Title, 40)}\"")),
         };
+    }
+
+    /// <summary>The live side of <see cref="QuietRead"/>: plain reads of the window, nothing that shows or activates it.</summary>
+    sealed class UiaQuietReader(Agent agent, nint hwnd, WindowInfo info) : IQuietReader
+    {
+        public bool HostsCoreWindow() => WindowService.HostsCoreWindow(hwnd);
+        public Rect? RestoredBounds() => agent.Windows.RestoredBounds(hwnd);
+        public IReadOnlyList<Rect> RootRects() => agent.Uia.RootRects(hwnd);
+        public ElementNode Snapshot(Rect? viewport) => agent.Uia.SnapshotSettled(hwnd, info.ClassName, viewport);
     }
 
     // ---- capture -----------------------------------------------------------------------------------------------

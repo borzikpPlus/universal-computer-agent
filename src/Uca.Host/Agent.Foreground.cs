@@ -288,26 +288,4 @@ public sealed partial class Agent
         return new PresenceFacts(idle, Ui.Held.FirstHeld(), elevated, onDesktop,
             onDesktop ? Windows.InputHelperVisible() : null);
     }
-
-    /// <summary>
-    /// Read-only peek at a covered window (some apps render nothing while covered): brief burst, user's window put back.
-    /// Returns null when it could not be done quickly without disturbing the user.
-    /// </summary>
-    T? InFront<T>(nint hwnd, Func<T> read) where T : class
-    {
-        // A window hidden to the tray would be shown by bringing it in front, which UCA never does.
-        if (Ui.ControlDisabled || Windows.Describe(hwnd) is not { } w || w.Has(WindowFlags.OtherDesktop) || w.Has(WindowFlags.Hidden) || !_lease.Wait(2000)) return null;
-        try
-        {
-            Ui.Focus.NoteActed(w.Pid); // it comes to the front because of UCA, not the user
-            return Foreground(() =>
-            {
-                Windows.Activate(hwnd, Input);
-                Thread.Sleep(150);
-                return read();
-            }, CancellationToken.None, waitIdleMs: 3000, peek: true).GetAwaiter().GetResult();
-        }
-        catch (UcaException) { return null; }
-        finally { _lease.Release(); }
-    }
 }

@@ -232,6 +232,28 @@ public sealed class UiaService
         return tree.Root;
     });
 
+    /// <summary>Rects of the window's root element and its children (one round trip, nothing registered).</summary>
+    public IReadOnlyList<Rect> RootRects(nint hwnd)
+    {
+        IUIAutomationElement root;
+        try { root = _uia.ElementFromHandleBuildCache(hwnd, _childrenReq); }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "snapshot of window"); }
+        var list = new List<Rect>();
+        void Add(IUIAutomationElement e)
+        {
+            var r = e.CachedBoundingRectangle;
+            list.Add(new Rect(r.left, r.top, r.right - r.left, r.bottom - r.top));
+        }
+        Add(root);
+        try
+        {
+            var kids = root.GetCachedChildren();
+            for (int i = 0; kids is not null && i < kids.Length; i++) Add(kids.GetElement(i));
+        }
+        catch (Exception ex) when (IsUia(ex)) { /* the root's own rect is still evidence */ }
+        return list;
+    }
+
     /// <summary>Alternative for huge trees: breadth-first, one round trip per container, stops at a node budget.</summary>
     public ElementNode SnapshotBounded(nint hwnd, int maxNodes, Rect? viewport = null) => _exec.Run(hwnd, "snapshot", () =>
     {

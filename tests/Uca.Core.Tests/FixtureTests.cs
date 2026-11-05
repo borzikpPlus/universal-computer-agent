@@ -89,8 +89,8 @@ public class CorpusTests
     [Fact]
     public void HasEveryFrameworkShape()
     {
-        string[] expected = ["qt-chat", "electron-partial", "firefox-covered", "minimized-win32", "minimized-qt", "minimized-chromium",
-            "uwp-minimized", "qt-hidden", "ide-3k", "canvas-sparse", "terminal", "owner-drawn"];
+        string[] expected = ["qt-chat", "electron-partial", "firefox-covered", "minimized-win32", "minimized-qt", "minimized-qt-maximized",
+            "minimized-chromium", "uwp-minimized", "qt-hidden", "ide-3k", "canvas-sparse", "terminal", "owner-drawn"];
         var all = Corpus.All();
         Assert.Equal(expected, all.Select(f => f.Name));
         foreach (var big in all.Where(f => f.Name is "qt-chat" or "ide-3k"))
