@@ -1,0 +1,17 @@
+{
+  "calibration": "chars/token ascii=3.5 cyrillic=2.0 other=1.0",
+  "fixtures": {
+    "canvas-sparse": 79,
+    "electron-partial": 40,
+    "firefox-covered": 101,
+    "ide-3k": 1346,
+    "minimized-chromium": 42,
+    "minimized-qt": 8,
+    "minimized-win32": 12,
+    "owner-drawn": 62,
+    "qt-chat": 643,
+    "qt-hidden": 12,
+    "terminal": 107,
+    "uwp-minimized": 9
+  }
+}
