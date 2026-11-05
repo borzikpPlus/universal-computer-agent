@@ -64,6 +64,8 @@ public sealed partial class Agent
                     $"{action} on a bare window would press its centre unjudged; use an element ref (observe {t.Window?.Id}) or at:[x,y]");
             // A drag that ends on the element it started from is a press+release on it: judge it as a click.
             risk = await Gate(s, action == "drag" && DragEndsOnSource(a, t) ? "click" : action, a, t, ct);
+            // The user may have taken minutes to answer: pixels the dialog described are read again before acting.
+            if (risk == Risk.R3 && t.OcrId is int oid) t = OcrStillApproved(t, oid);
             var (via, extra) = await Perform(s, action, a, t, risk, ct);
             if (_userStopped) extra += " (the user pressed Esc during this step: stop and ask them)";
             if (A.Obj(a, "expect") is { } exp)
@@ -203,7 +205,7 @@ public sealed partial class Agent
             {
                 var (p, seen) = VerifyOcr(hwnd, info, eid);
                 return PointTarget(action, a, hwnd, info, p, $"{info.Id}.e{eid} ocr@({p.X - info.Bounds.X},{p.Y - info.Bounds.Y})")
-                    with { PointText = seen, Display = Windows.Displays.Current().Version, Anchor = (hwnd, info.Bounds) };
+                    with { PointText = seen, OcrId = eid, Display = Windows.Displays.Current().Version, Anchor = (hwnd, info.Bounds) };
             }
             var lbl = e.Node.Src == ElementSource.Ocr ? $"{info.Id}.e{eid} ocr"
                 : $"{info.Id}.e{eid} {e.Node.Role} \"{Format.Clip(e.Node.Name, 40)}\"" + (e.Rebound ? " (rebound)" : "");

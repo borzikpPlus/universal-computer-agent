@@ -42,22 +42,24 @@ public sealed partial class Agent
         var route = CaptureService.Route(hwnd, info.Bounds);
         if (route.Kind == CaptureRoute.Kind.Blocked) return null; // the app excludes it from capture: no pixels, no OCR
 
+        var view = OcrOf(hwnd, info.Pid);
+        if (view.Quiet(plan, info.Bounds, Environment.TickCount64)) return null; // the same regions read as nothing a moment ago
         var sw = Stopwatch.StartNew();
         byte[] px;
         int w, h, stride;
         using (var bmp = OwnPixels(hwnd, info, route))
         {
-            if (bmp is null) return null;
+            // A frame that does not match the bounds (PrintWindow clipped it) would misplace every line.
+            if (bmp is null || bmp.Width != info.Bounds.W || bmp.Height != info.Bounds.H) return null;
             (px, stride) = CaptureService.Pixels(bmp);
             (w, h) = (bmp.Width, bmp.Height);
         }
-        var view = OcrOf(hwnd, info.Pid);
         OcrView.Outcome res;
         lock (view.Lock)
             res = view.Refresh(root, plan, info.Bounds, px, w, h, stride,
                 crop => Capture.RecognizeCrop(px, stride, crop),
                 () => sw.ElapsedMilliseconds >= OcrView.BudgetMs,
-                (key, node) => Uia.RegisterOcr(hwnd, key, node));
+                (key, node) => Uia.RegisterOcr(hwnd, key, node), Environment.TickCount64);
         log["ocr"] = res.Added.Count;
         log["ocr_read"] = res.Read;
         log["ocr_ms"] = sw.ElapsedMilliseconds;
@@ -84,7 +86,8 @@ public sealed partial class Agent
         int w, h, stride;
         using (var bmp = OwnPixels(hwnd, info, route))
         {
-            if (bmp is null) throw new UcaException(ErrorCodes.StaleRef, $"{info.Id} renders nothing now: {who} cannot be checked; observe {info.Id} again", retryable: true);
+            if (bmp is null || bmp.Width != info.Bounds.W || bmp.Height != info.Bounds.H)
+                throw new UcaException(ErrorCodes.StaleRef, $"{info.Id} renders nothing whole now: {who} cannot be checked; observe {info.Id} again", retryable: true);
             (px, stride) = CaptureService.Pixels(bmp);
             (w, h) = (bmp.Width, bmp.Height);
         }
@@ -95,5 +98,20 @@ public sealed partial class Agent
                 ? $"{who} is no longer there; observe {info.Id} again"
                 : $"{who} changed (similarity {r.Check.Similarity.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)} < 0.8); observe {info.Id} again");
         return (p, text);
+    }
+
+    /// <summary>
+    /// After the user approved an action on an OCR ref: one more fresh read right before acting. The text the dialog
+    /// showed must still be there (0.8) within a few pixels of where it was, else STALE_REF and nothing is done;
+    /// the action then goes to the fresh point.
+    /// </summary>
+    Target OcrStillApproved(Target t, int id)
+    {
+        var info = Windows.Describe(t.Hwnd) ?? throw new UcaException(ErrorCodes.StaleRef, $"{t.Label}: its window closed; nothing was done");
+        var (p, seen) = VerifyOcr(t.Hwnd, info, id);
+        if (t.Point is not { } q || t.Anchor is not { } an
+            || !OcrView.StillApproved(t.PointText ?? "", (q.X - an.Bounds.X, q.Y - an.Bounds.Y), seen, (p.X - info.Bounds.X, p.Y - info.Bounds.Y)))
+            throw new UcaException(ErrorCodes.StaleRef, $"{info.Id}.e{id} (text read by OCR) changed or moved while the user was asked; nothing was done; observe {info.Id} again");
+        return t with { Point = p, Anchor = (t.Hwnd, info.Bounds) };
     }
 }

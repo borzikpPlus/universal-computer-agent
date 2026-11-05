@@ -64,6 +64,8 @@ public sealed record Target(nint Hwnd, WindowInfo? Window, UiaEntry? Element, (i
     public ElementNode? AtPoint { get; init; }
     /// <summary>OCR text at Point (c7.oN targets): also judged by the risk check.</summary>
     public string? PointText { get; init; }
+    /// <summary>The OCR ref (eN) Point was read for: after a confirmation it is read once more right before acting.</summary>
+    public int? OcrId { get; init; }
     /// <summary>launch: what will start, resolved once so the gate judges what the burst runs.</summary>
     public LaunchPlan? Launch { get; init; }
     /// <summary>Display-configuration version Point was computed under: checked again right before the click.</summary>

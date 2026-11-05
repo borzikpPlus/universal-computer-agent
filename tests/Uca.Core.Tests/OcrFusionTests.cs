@@ -48,6 +48,34 @@ public class CoverageTests
     }
 
     [Fact]
+    public void IconsAvatarsPicturesAndEmptyFieldsAreNotBlind()
+    {
+        var w = new Rect(0, 0, 1200, 800);
+        var root = N("window", "Chat", w, kids:
+        [
+            N("listitem", "Alice", new(0, 40, 300, 60), ElementFlags.CanSelect, N("custom", "", new(8, 48, 44, 44)), N("text", "Alice", new(60, 48, 200, 20))),
+            N("button", "", new(1100, 0, 40, 40), ElementFlags.CanInvoke),   // icon button
+            N("button", "", new(1144, 4, 48, 32), ElementFlags.CanInvoke),   // wider icon button
+            N("group", "", new(320, 420, 40, 40)),                            // avatar
+            N("custom", "", new(380, 420, 40, 24)),                           // badge
+            N("image", "", new(320, 100, 400, 300)),                          // picture in a message
+            N("image", "Photo", new(740, 100, 400, 300)),
+            N("edit", "", new(320, 740, 800, 40), ElementFlags.CanValue | ElementFlags.Focusable), // placeholder only
+            N("edit", "Search", new(0, 0, 300, 36), ElementFlags.CanValue),
+            N("check", "", new(320, 480, 60, 20), ElementFlags.CanToggle),
+            N("slider", "", new(320, 520, 300, 24), ElementFlags.CanValue),
+        ]);
+        Assert.Empty(Coverage.Find(root, w).Regions);
+
+        // An empty editor or a classic console: a document served by TextPattern, not pixels.
+        foreach (var flags in new[] { ElementFlags.Focusable, ElementFlags.ReadOnly })
+        {
+            var editor = N("window", "Untitled", w, kids: N("doc", "Text editor", new(0, 30, 1200, 770), flags));
+            Assert.Empty(Coverage.Find(editor, w).Regions);
+        }
+    }
+
+    [Fact]
     public void TreeWithNothingBelowTheRootIsBlindAsAWhole()
     {
         var w = new Rect(0, 0, 800, 600);
@@ -295,18 +323,18 @@ public class TileHashTests
     {
         int w = 300, h = 300, bpp = 4, stride = w * bpp, t = 64;
         var px = new byte[stride * h];
-        var a = TileHash.Grid(px, w, h, stride, bpp, t);
+        var a = TileHash.Grid(px, w, h, stride, bpp, tile: t);
         Assert.Equal([new Rect(0, 0, w, h)], TileHash.ChangedBands(null, a, w, h, t));
-        Assert.Empty(TileHash.ChangedBands(a, TileHash.Grid(px, w, h, stride, bpp, t), w, h, t));
+        Assert.Empty(TileHash.ChangedBands(a, TileHash.Grid(px, w, h, stride, bpp, tile: t), w, h, t));
 
         px[(2 * t + 5) * stride + (t + 5) * bpp] = 9;  // tile (1,2)
         px[(3 * t + 5) * stride + (3 * t + 5) * bpp] = 9; // tile (3,3)
         px[(4 * t + 30) * stride + 290 * bpp] = 9;      // tile (4,4), the partial corner
-        var b = TileHash.Grid(px, w, h, stride, bpp, t);
+        var b = TileHash.Grid(px, w, h, stride, bpp, tile: t);
         Assert.Equal([new Rect(t, 2 * t, w - t, h - 2 * t)], TileHash.ChangedBands(a, b, w, h, t));
 
         px[5 * stride + 5 * bpp] = 9;                    // tile (0,0): a separate band
-        var c = TileHash.Grid(px, w, h, stride, bpp, t);
+        var c = TileHash.Grid(px, w, h, stride, bpp, tile: t);
         Assert.Equal([new Rect(0, 0, t, t)], TileHash.ChangedBands(b, c, w, h, t));
     }
 }

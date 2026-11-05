@@ -12,6 +12,10 @@ public sealed class OcrView
     public const int BudgetMs = 300;
     /// <summary>Ids kept for re-checks after they dropped out of view (a later read may still be acted on).</summary>
     const int MaxKnown = 2000;
+    /// <summary>Regions that read as nothing are not captured again for this long while they stay the same.</summary>
+    public const int QuietMs = 10_000;
+    /// <summary>Regions within this many pixels of the last ones are the same regions (UIA bounds jitter).</summary>
+    const int RegionTolerance = 4;
     /// <summary>Keys are unique across all windows and views: a fresh view must never hand an old eN to new text.</summary>
     static long s_nextKey;
 
@@ -22,6 +26,7 @@ public sealed class OcrView
     List<OcrText> _lines = [];      // frame pixels (window origin = 0,0)
     List<Rect> _masks = [];         // frame pixels, from the last read: re-checks blank them too
     List<Rebind.Known> _shown = []; // frame pixels
+    long _quietUntil;               // nowMs before which unchanged regions that read as nothing are skipped
     readonly Dictionary<int, string> _keys = [];
     readonly Dictionary<int, (string Text, Rect Box)> _known = [];
 
@@ -39,29 +44,36 @@ public sealed class OcrView
     /// <param name="recognize">Lines inside a crop of px (frame pixels in, frame pixels out).</param>
     /// <param name="overBudget">True once later crops should wait for the next observe (the first crop is always read).</param>
     /// <param name="register">Stamps node.Id for the key (the window's element registry).</param>
+    /// <param name="nowMs">A monotonic clock: regions that read as nothing are then <see cref="Quiet"/> for a while.</param>
     public Outcome Refresh(ElementNode root, Coverage.Plan plan, Rect window, byte[] px, int width, int height, int stride,
-        Func<Rect, IReadOnlyList<OcrText>> recognize, Func<bool> overBudget, Action<string, ElementNode> register)
+        Func<Rect, IReadOnlyList<OcrText>> recognize, Func<bool> overBudget, Action<string, ElementNode> register, long nowMs = 0)
     {
         Coverage.Blank(px, width, height, stride, 4, (window.X, window.Y), plan.Masks);
-        var grid = TileHash.Grid(px, width, height, stride, 4);
-        var regions = plan.Regions.Select(r => Move(r, -window.X, -window.Y)).ToList();
+        var frame = new Rect(0, 0, width, height);
+        // Clipped to the frame: a capture smaller than the bounds must not send crops outside the pixels.
+        var regions = plan.Regions.Select(r => Move(r, -window.X, -window.Y).Intersect(frame)).Where(r => !r.IsEmpty).ToList();
         _masks = plan.Masks.Select(r => Move(r, -window.X, -window.Y)).ToList();
-
-        bool full = _grid is null || _w != width || _h != height || !_regions.SequenceEqual(regions);
-        if (full) _lines = [];
+        bool resized = _grid is null || _w != width || _h != height;
+        if (resized) _lines = [];
+        bool full = resized || !SameRegions(_regions, regions);
+        if (!full) regions = _regions; // jitter within the tolerance keeps the regions the lines were read in
+        // Only the tiles under the regions are hashed: a small blind box costs a few tiles, not the whole frame.
+        var grid = TileHash.Grid(px, width, height, stride, 4, regions);
         var crops = full ? regions : Crops(TileHash.ChangedBands(_grid, grid, width, height), regions, _lines);
 
         var fresh = new List<OcrText>();
         var unread = new List<Rect>();
-        int read = 0;
+        var done = new List<Rect>();
         foreach (var c in crops.OrderBy(c => c.Y).ThenBy(c => c.X))
         {
-            if (read > 0 && (unread.Count > 0 || overBudget())) { unread.Add(c); continue; }
-            fresh.AddRange(recognize(c).Where(l => !l.Box.IsEmpty));
-            read++;
+            if (done.Count > 0 && (unread.Count > 0 || overBudget())) { unread.Add(c); continue; }
+            fresh.AddRange(recognize(c).Where(l => !l.Box.IsEmpty && frame.Contains(l.Box)));
+            done.Add(c);
         }
-        // A changed crop's old lines are void whether or not it was read again now.
-        _lines = _lines.Where(l => !crops.Any(c => !c.Intersect(l.Box).IsEmpty)).Concat(fresh).ToList();
+        // A crop read now replaces its old lines. Lines of crops the budget left unread stay (their ids with them)
+        // until those are read; acting on one re-reads its spot first anyway. Lines outside every region are gone.
+        _lines = _lines.Where(l => regions.Any(r => !r.Intersect(l.Box).IsEmpty) && !done.Any(c => !c.Intersect(l.Box).IsEmpty))
+            .Concat(fresh).ToList();
         // Tiles under unread crops are stored inverted: they differ next time, so their rows are read then.
         if (unread.Count > 0) Invalidate(grid, width, height, unread);
         (_grid, _w, _h, _regions) = (grid, width, height, regions);
@@ -80,10 +92,28 @@ public sealed class OcrView
             shown.Add(new(id, current[i].Text, current[i].Box));
         }
         _shown = shown;
+        // Nothing to show from regions read in full: a picture, not text. They wait before the next capture.
+        _quietUntil = shown.Count == 0 && unread.Count == 0 ? nowMs + QuietMs : 0;
         if (_known.Count > MaxKnown)
             foreach (var old in _known.Keys.Where(id => !_shown.Any(k => k.Id == id)).ToList()) { _known.Remove(old); _keys.Remove(old); }
-        return new Outcome(fused.Added, read, unread.Count, fused);
+        return new Outcome(fused.Added, done.Count, unread.Count, fused);
     }
+
+    /// <summary>
+    /// The last read of the same regions (within the tolerance) showed nothing, less than <see cref="QuietMs"/> ago:
+    /// observe skips the capture. A change in the tree that moves the regions ends it.
+    /// </summary>
+    public bool Quiet(Coverage.Plan plan, Rect window, long nowMs)
+    {
+        if (nowMs >= _quietUntil || _grid is null) return false;
+        var frame = new Rect(0, 0, _w, _h);
+        return SameRegions(_regions, plan.Regions.Select(r => Move(r, -window.X, -window.Y).Intersect(frame)).Where(r => !r.IsEmpty).ToList());
+    }
+
+    static bool SameRegions(IReadOnlyList<Rect> a, IReadOnlyList<Rect> b) =>
+        a.Count == b.Count && a.Zip(b).All(p => Math.Abs(p.First.X - p.Second.X) <= RegionTolerance
+            && Math.Abs(p.First.Y - p.Second.Y) <= RegionTolerance && Math.Abs(p.First.Right - p.Second.Right) <= RegionTolerance
+            && Math.Abs(p.First.Bottom - p.Second.Bottom) <= RegionTolerance);
 
     /// <summary>
     /// Changed tile rows across each region's full width (lines run horizontally: a crop that cut one would misread
@@ -132,6 +162,16 @@ public sealed class OcrView
 
     /// <param name="Point">Screen point to act on: the fresh line's centre (null unless Ok).</param>
     public readonly record struct Verified(Rebind.Check Check, (int X, int Y)? Point, string? Text);
+
+    /// <summary>Window pixels a re-read line may drift from the spot the user approved.</summary>
+    public const int MaxDrift = 8;
+
+    /// <summary>
+    /// After the user's confirmation, which may take minutes: a second re-read must still show the text the dialog
+    /// showed, at the same spot (window-relative points), or the approved click would land on whatever replaced it.
+    /// </summary>
+    public static bool StillApproved(string approved, (int X, int Y) at, string seen, (int X, int Y) now) =>
+        Rebind.Similarity(approved, seen) >= Rebind.Same && Math.Abs(at.X - now.X) <= MaxDrift && Math.Abs(at.Y - now.Y) <= MaxDrift;
 
     /// <summary>Where a fresh read for id has to look (frame pixels), null when the id is unknown to this view.</summary>
     public Rect? RecheckArea(int id, int width, int height)

@@ -39,14 +39,20 @@ public static class TileHash
         return crc;
     }
 
-    /// <summary>Hashes of the frame's tiles, row-major; edge tiles are the partial remainder.</summary>
-    public static uint[] Grid(ReadOnlySpan<byte> px, int width, int height, int stride, int bpp, int tile = Tile)
+    /// <summary>
+    /// Hashes of the frame's tiles, row-major; edge tiles are the partial remainder. With <paramref name="only"/>, just
+    /// the tiles touching those boxes are hashed; the rest stay 0, so they never count as changed.
+    /// </summary>
+    public static uint[] Grid(ReadOnlySpan<byte> px, int width, int height, int stride, int bpp, IReadOnlyList<Rect>? only = null, int tile = Tile)
     {
         int cols = (width + tile - 1) / tile, rows = (height + tile - 1) / tile;
         var h = new uint[cols * rows];
         for (int j = 0; j < rows; j++)
         for (int i = 0; i < cols; i++)
-            h[j * cols + i] = Of(px, width, height, stride, bpp, new Rect(i * tile, j * tile, tile, tile));
+        {
+            var t = new Rect(i * tile, j * tile, tile, tile);
+            if (only is null || only.Any(r => !r.Intersect(t).IsEmpty)) h[j * cols + i] = Of(px, width, height, stride, bpp, t);
+        }
         return h;
     }
 

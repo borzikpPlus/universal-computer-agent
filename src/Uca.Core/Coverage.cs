@@ -13,6 +13,8 @@ public static class Coverage
     public const int MinW = 24, MinH = 12;
     /// <summary>Leaves at least this big are blind even when named: a canvas's accessible name does not describe its content.</summary>
     public const int LargeArea = 200 * 100;
+    /// <summary>A small unnamed box is worth OCR only at this size, and only twice as wide as tall (a line of text, not an icon).</summary>
+    public const int MinTextW = 48, MinTextArea = 2000;
     /// <summary>More regions are merged pairwise (cheapest union first), so OCR runs over a few boxes, not hundreds.</summary>
     public const int MaxRegions = 16;
     /// <summary>Candidates kept before merging (largest first): bounds the quadratic merge on huge anonymous trees.</summary>
@@ -67,15 +69,23 @@ public static class Coverage
     internal static bool HasMeaningfulChildren(ElementNode n) =>
         n.Children.Any(c => c.Src != ElementSource.Ocr && !Roles.Skipped.Contains(c.Role));
 
-    /// <summary>A leaf whose pixels hold content the tree does not: no text of its own, or too big for its name to be the content.</summary>
+    /// <summary>
+    /// A leaf whose pixels hold content the tree does not: a large surface (its name does not describe its content),
+    /// or a small unnamed box shaped like a line of text (an owner-drawn label or button). Not blind: text hosts and
+    /// value controls (UI Automation reads them through their patterns; an empty one is empty and its placeholder is
+    /// no content), pictures, and small square boxes (icon buttons, avatars).
+    /// </summary>
     internal static bool IsBlindLeaf(ElementNode n)
     {
         if (HasMeaningfulChildren(n) || n.Has(ElementFlags.Offscreen) || n.Has(ElementFlags.Password)) return false;
         if (!Big(n.Bounds) || Roles.Skipped.Contains(n.Role)) return false;
         if (!string.IsNullOrEmpty(n.Value)) return false;
-        if (n.Name.Length == 0) return true;
-        // A named text or edit is its text (an empty edit is empty; its name is the placeholder).
-        return (long)n.Bounds.W * n.Bounds.H >= LargeArea && n.Role is not ("text" or "edit");
+        if (n.Role is "text" or "edit" or "image" || n.Has(ElementFlags.CanValue) || n.Has(ElementFlags.CanToggle)) return false;
+        // A focusable or read-only document is a text host (console, empty editor): TextPattern serves its content.
+        if (n.Role == "doc" && (n.Has(ElementFlags.Focusable) || n.Has(ElementFlags.ReadOnly))) return false;
+        long area = (long)n.Bounds.W * n.Bounds.H;
+        if (area >= LargeArea) return true;
+        return n.Name.Length == 0 && n.Bounds.W >= MinTextW && n.Bounds.W >= 2 * n.Bounds.H && area >= MinTextArea;
     }
 
     static Rect Inflate(Rect r, int d) => new(r.X - d, r.Y - d, r.W + 2 * d, r.H + 2 * d);

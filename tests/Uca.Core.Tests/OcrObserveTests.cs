@@ -201,6 +201,110 @@ public class OcrViewTests
     }
 
     [Fact]
+    public void AnApprovedActionIsReadOnceMoreAndRefusedWhenItsSpotChanged()
+    {
+        var f = Canvas();
+        var s = CanvasScreen(f);
+        var v = new OcrView();
+        var wb = f.Window.Bounds;
+        var target = Read(v, f, s, new()).Added.Single(n => n.Name == "Layer 3 note");
+        int at = s.Lines.FindIndex(l => l.Text == "Layer 3 note");
+        var line = s.Lines[at];
+        OcrView.Verified Again() => v.Recheck(target.Id, wb, s.Copy(), s.Window.W, s.Window.H, s.Stride, s.Recognize);
+        (int, int) Rel(OcrView.Verified r) => (r.Point!.Value.X - wb.X, r.Point.Value.Y - wb.Y);
+
+        // Read before the dialog: this is the text the user is shown and approves.
+        var shown = Again();
+        Assert.True(shown.Check.Ok);
+        var unchanged = Again();
+        Assert.True(OcrView.StillApproved(shown.Text!, Rel(shown), unchanged.Text!, Rel(unchanged)));
+
+        // The chat scrolled while the user was asked: the line is still near enough for a re-check, not where it was.
+        s.Lines[at] = line with { Box = line.Box with { Y = line.Box.Y + 20 } };
+        var scrolled = Again();
+        Assert.True(scrolled.Check.Ok);
+        Assert.False(OcrView.StillApproved(shown.Text!, Rel(shown), scrolled.Text!, Rel(scrolled)));
+
+        // Something else took the spot: refused as well.
+        s.Lines[at] = line with { Text = "Delete everything" };
+        Assert.False(Again().Check.Ok);
+        Assert.False(OcrView.StillApproved(shown.Text!, Rel(shown), "Delete everything", Rel(shown)));
+
+        // A re-render a pixel off with one glyph misread is still the approved line.
+        s.Lines[at] = line with { Text = "Layer 3 n0te", Box = line.Box with { X = line.Box.X + 2 } };
+        var jitter = Again();
+        Assert.True(OcrView.StillApproved(shown.Text!, Rel(shown), jitter.Text!, Rel(jitter)));
+    }
+
+    [Fact]
+    public void RegionsThatReadAsNothingWaitBeforeTheNextCapture()
+    {
+        var f = Canvas();
+        var wb = f.Window.Bounds;
+        var plan = Coverage.Find(f.Root, wb);
+        var s = new Screen(wb); // a picture: no text anywhere
+        var v = new OcrView();
+        var reg = new ElementRegistry<object>();
+        v.Refresh(f.Root, plan, wb, s.Copy(), wb.W, wb.H, s.Stride, s.Recognize, () => false, (k, n) => reg.Register(k, new object(), n), nowMs: 1000);
+        Assert.True(v.Quiet(plan, wb, 1000 + OcrView.QuietMs - 1));
+        Assert.False(v.Quiet(plan, wb, 1000 + OcrView.QuietMs));
+        Assert.True(v.Quiet(plan with { Regions = [plan.Regions[0] with { X = plan.Regions[0].X + 2 }] }, wb, 1001)); // UIA jitter
+        Assert.False(v.Quiet(plan with { Regions = [new Rect(50, 120, 800, 400)] }, wb, 1001)); // the tree moved it
+
+        // A view that shows text is never quiet.
+        var t = new OcrView();
+        var text = CanvasScreen(f);
+        t.Refresh(f.Root, plan, wb, text.Copy(), wb.W, wb.H, text.Stride, text.Recognize, () => false,
+            (k, n) => reg.Register(k, new object(), n), nowMs: 1000);
+        Assert.False(t.Quiet(plan, wb, 1001));
+    }
+
+    [Fact]
+    public void AFrameSmallerThanTheBoundsNeverSendsCropsOutsideIt()
+    {
+        var f = Canvas();
+        var wb = f.Window.Bounds;
+        var s = new Screen(new Rect(wb.X, wb.Y, 1200, 800)); // PrintWindow clipped the frame
+        s.Lines.Add(new OcrText("visible", new Rect(100, 200, 200, 24)));
+        var frame = new Rect(0, 0, 1200, 800);
+        s.OnCrop = frame.Contains;
+        var reg = new ElementRegistry<object>();
+        var res = new OcrView().Refresh(f.Root, Coverage.Find(f.Root, wb), wb, s.Copy(), 1200, 800, s.Stride, s.Recognize, () => false,
+            (k, n) => reg.Register(k, new object(), n));
+        Assert.NotEmpty(s.Crops);
+        Assert.Equal(["visible"], res.Added.Select(n => n.Name));
+    }
+
+    [Fact]
+    public void LinesOfCropsLeftUnreadKeepTheirIds()
+    {
+        var w = new Rect(0, 0, 800, 600);
+        var root = new ElementNode { Role = "window", Name = "Game", Bounds = w };
+        root.Children.Add(new ElementNode { Role = "button", Name = "Menu", Bounds = new(0, 0, 80, 30), Flags = ElementFlags.CanInvoke, Parent = root });
+        root.Children.Add(new ElementNode { Role = "pane", Bounds = new(0, 40, 800, 200), Parent = root });
+        root.Children.Add(new ElementNode { Role = "pane", Bounds = new(0, 380, 800, 200), Parent = root });
+        var s = new Screen(w);
+        s.Lines.Add(new OcrText("top text", new Rect(20, 60, 200, 20)));
+        s.Lines.Add(new OcrText("bottom text", new Rect(20, 400, 200, 20)));
+        var v = new OcrView();
+        var reg = new ElementRegistry<object>();
+        OcrView.Outcome Go(bool over) => v.Refresh(root, Coverage.Find(root, w), w, s.Copy(), w.W, w.H, s.Stride, s.Recognize, () => over,
+            (k, n) => reg.Register(k, new object(), n));
+        var first = IdsByText(Go(false));
+        Assert.Equal(2, first.Count);
+
+        // Both panes repainted, budget spent after the first crop: the bottom line keeps its ref until it is read.
+        s.Paint(new Rect(20, 60, 200, 20), 0x11);
+        s.Paint(new Rect(20, 400, 200, 20), 0x11);
+        var partial = Go(true);
+        Assert.Equal((1, 1), (partial.Read, partial.Unread));
+        Assert.Equal(first, IdsByText(partial));
+        var rest = Go(false);
+        Assert.Equal((1, 0), (rest.Read, rest.Unread));
+        Assert.Equal(first, IdsByText(rest));
+    }
+
+    [Fact]
     public void AFreshViewNeverReusesAnEarlierViewsIds()
     {
         var f = Canvas();
@@ -245,6 +349,16 @@ public class OcrRiskTests
         Assert.Equal(Kinds.Send, RiskClassifier.Classify(Point("telegram", "Send", "Cancel")).Kind);
     }
 
+    [Theory]
+    [InlineData("telegram", "", "Hello", Risk.R3)] // an unnamed messenger spot asks, whatever the text
+    [InlineData("mstsc", "", "Hello", Risk.R1)]
+    [InlineData("mstsc", "", "Send", Risk.R3)]
+    [InlineData("mstsc", "", "Удалить сообщение", Risk.R3)]
+    [InlineData("mstsc", "Cancel", "Pay now", Risk.R3)]
+    [InlineData("notepad", "Layer 1", "Layer 1", Risk.R1)]
+    public void OcrVerdictsMatchAFixedTable(string app, string name, string ocr, Risk expected) =>
+        Assert.Equal(expected, RiskClassifier.Classify(Point(app, name, ocr)).Risk);
+
     [Fact]
     public void PropertyOcrOnlyRaises()
     {
@@ -260,6 +374,9 @@ public class OcrRiskTests
             var plain = RiskClassifier.Classify(ctx with { OcrText = null });
             var seen = RiskClassifier.Classify(ctx);
             Assert.True(seen.Risk >= plain.Risk, $"{app} {act} '{name}' + ocr '{ocr}': {seen.Risk} < {plain.Risk}");
+            // Against the earlier rule too (the OCR text joined into the name): never below either one, never above both.
+            var joined = RiskClassifier.Classify(ctx with { OcrText = null, Name = $"{name} {ocr}".Trim() });
+            Assert.Equal((Risk)Math.Max((int)plain.Risk, (int)joined.Risk), seen.Risk);
             // A raised verdict's reason is a fixed phrase: the OCR text never rides along into the journal.
             if (seen.Risk > plain.Risk) Assert.StartsWith("the text read by OCR there looks like ", seen.Reason);
         }
