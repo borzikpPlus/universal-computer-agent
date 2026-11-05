@@ -87,6 +87,7 @@ public sealed partial class Agent : IDisposable
         Journal = new Journal(Path.Combine(dataDir, "journal"));
         Ui = new UiThread(Monitor, dataDir, Journal.Directory);
         Ui.WinEvent += State.OnWinEvent;
+        Ui.WindowDestroyed += Uia.Forget; // per-window caches must not outlive the handle value
         Browser.Changed += State.Bump;
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);

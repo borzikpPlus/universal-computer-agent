@@ -69,6 +69,7 @@ internal static class Native
 
     [DllImport("kernel32.dll")] public static extern nint OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(nint h);
+    [DllImport("kernel32.dll")] public static extern bool GetProcessTimes(nint h, out long creation, out long exit, out long kernel, out long user);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageNameW(nint h, uint flags, StringBuilder sb, ref uint size);
     [DllImport("advapi32.dll")] public static extern bool OpenProcessToken(nint process, uint access, out nint token);
     [DllImport("advapi32.dll")] public static extern bool GetTokenInformation(nint token, int cls, out int info, int len, out int retLen);

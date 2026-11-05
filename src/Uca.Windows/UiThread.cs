@@ -32,6 +32,8 @@ public sealed class UiThread : IDisposable
     int _lastX = int.MinValue, _lastY;
 
     public event Action<uint, nint>? WinEvent;
+    /// <summary>A window was destroyed (any window: once gone, its handle no longer tells whether it was top-level).</summary>
+    public event Action<nint>? WindowDestroyed;
     public event Action? ExitRequested;
     public volatile bool ControlDisabled;
     public (int X, int Y) LastPhysicalClick { get; private set; }
@@ -273,6 +275,7 @@ public sealed class UiThread : IDisposable
         if (ev >= EVENT_OBJECT_CREATE)
         {
             if (idObject != 0 || idChild != 0 || hwnd == 0) return; // window objects only
+            if (ev == EVENT_OBJECT_DESTROY) WindowDestroyed?.Invoke(hwnd);
             if (GetAncestor(hwnd, GA_ROOT) != hwnd) return; // top-level only
         }
         WinEvent?.Invoke(ev, hwnd);
