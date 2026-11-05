@@ -86,7 +86,7 @@ public sealed partial class Agent
         if (A.Bool(a, "text"))
         {
             // Read one char past the page, so the footer knows whether more follows.
-            int offset = Math.Max(0, A.Int(a, "offset") ?? 0), take = Math.Clamp(A.Int(a, "max") ?? 6000, 100, Format.TreeChars);
+            int offset = Math.Clamp(A.Int(a, "offset") ?? 0, 0, MaxTextOffset), take = Math.Clamp(A.Int(a, "max") ?? 6000, 100, Format.TreeChars);
             res = await Browser.Page(r.ScopeId, "act", new { id = r.Item == 'e' ? r.ItemId : (int?)null, action = "text", max = offset + take + 1 }, ct);
             RememberDoc(s, r.ScopeId, res);
             sb.Append(Format.TextPage(A.Str(res, "text") ?? "", offset, take)).Append(Delta(s));

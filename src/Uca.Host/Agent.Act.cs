@@ -804,7 +804,8 @@ public sealed partial class Agent
                 if (r.Scope == 't')
                 {
                     ag.Browser.Tab(r.ScopeId); // a tab is no window: HandleOf("t3") failing made gone:"t3" true at once
-                    if (r.HasItem) Page(r.ScopeId, "describe", new { id = r.ItemId });
+                    try { if (r.HasItem) Page(r.ScopeId, "describe", new { id = r.ItemId }); }
+                    catch (UcaException e) when (Transient(e)) { } // a busy or navigating page: cannot tell yet, not gone
                     return true;
                 }
                 var h = ag.Windows.HandleOf(r.ScopeRef);
@@ -843,6 +844,7 @@ public sealed partial class Agent
                 return [.. ag.Uia.Find(hwnd, spec.Element!, within, limit).Select(n => new Match(new Hit(hwnd, n), n.Id, Match.KeyOf(n)))];
             }
             catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound) { return []; }
+            catch (UcaException e) when (spec.Scope.IsTab && Transient(e)) { return []; } // not met yet: keep polling
         }
 
         public ScopeView? View(Ref scope)
@@ -872,7 +874,11 @@ public sealed partial class Agent
                 return new ScopeView(mine, id => new Hit(h, nodes.GetValueOrDefault(id)));
             }
             catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound) { return null; }
+            catch (UcaException e) when (scope.Scope == 't' && Transient(e)) { return null; } // not met yet: keep polling
         }
+
+        /// <summary>A page that did not answer in time or lost its content script mid-navigation: nothing is known yet.</summary>
+        static bool Transient(UcaException e) => e.Code is ErrorCodes.Timeout or ErrorCodes.ActionFailed;
 
         /// <summary>A page call from a condition check, which already runs on a pool thread of its own (WaitFor's Task.Run).</summary>
         JsonElement Page(int tab, string op, object args)

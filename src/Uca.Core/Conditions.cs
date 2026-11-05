@@ -44,6 +44,25 @@ public static class Conditions
         return true;
     }
 
+    /// <summary>Every plain condition inside c, walked as <see cref="Eval"/> reads it, and whether a not encloses it.</summary>
+    public static IEnumerable<(JsonElement Leaf, bool Negated)> Leaves(JsonElement c, bool negated = false)
+    {
+        var list = Get(c, "any") is { ValueKind: JsonValueKind.Array } any ? any
+            : Get(c, "all") is { ValueKind: JsonValueKind.Array } all ? all : (JsonElement?)null;
+        if (list is { } l)
+        {
+            foreach (var x in l.EnumerateArray())
+                foreach (var leaf in Leaves(x, negated)) yield return leaf;
+            yield break;
+        }
+        if (Obj(c, "not") is { } not)
+        {
+            foreach (var leaf in Leaves(not, true)) yield return leaf;
+            yield break;
+        }
+        yield return (c, negated);
+    }
+
     static JsonElement? Get(JsonElement c, string name) =>
         c.ValueKind == JsonValueKind.Object && c.TryGetProperty(name, out var v) && v.ValueKind != JsonValueKind.Null ? v : null;
 

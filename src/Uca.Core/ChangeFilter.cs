@@ -27,7 +27,7 @@ public static partial class ChangeFilter
             var now = Normalize(line);
             if (before.TryGetValue(id, out var old))
             {
-                if (Normalize(old) != now) result.Add(id);
+                if (Normalize(old) != now && !TimeOnly(line)) result.Add(id);
                 continue;
             }
             if (vanished.GetValueOrDefault(now) is > 0 and var n) { vanished[now] = n - 1; continue; }
@@ -47,10 +47,16 @@ public static partial class ChangeFilter
         if (Restless.Contains(RoleOf(line))) return true;
         var name = NameOf(line);
         if (name is null) return false;
-        if (Typing().IsMatch(name)) return true;
-        // Nothing but a relative time ("5 min ago", "вчера"): a separator or stamp re-rendering.
-        return RelativeTime().Replace(name, "").Trim(' ', '.', ',', '·', '•', '-').Length == 0 && name.Trim().Length > 0;
+        return Typing().IsMatch(name);
     }
+
+    /// <summary>
+    /// Nothing but a relative time ("5 min ago", "вчера"): an existing stamp re-rendering. Only for an element that was
+    /// already there: a brand-new line saying just "today" may be the reply itself (a re-created stamp matches its
+    /// vanished twin through Normalize instead).
+    /// </summary>
+    static bool TimeOnly(string line) => NameOf(line) is { } name && name.Trim().Length > 0 &&
+        RelativeTime().Replace(name, "").Trim(' ', '.', ',', '·', '•', '-').Length == 0;
 
     /// <summary>The line without its id, flip-flags or relative times: what the user would see as the same.</summary>
     internal static string Normalize(string line)

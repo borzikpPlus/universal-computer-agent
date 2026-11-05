@@ -102,7 +102,8 @@ public interface IConditionSource
 
 /// <summary>
 /// Evaluates one wait's condition, check after check. new:true and changed compare against what the first check saw,
-/// so a single check (an if step without wait) never finds either.
+/// so a single check (an if step without wait) never finds either. The first check takes every such baseline before
+/// any/all short-circuit, so a leaf behind a branch that is still false does not start late.
 /// </summary>
 public sealed class ConditionWatch(IConditionSource src)
 {
@@ -111,12 +112,29 @@ public sealed class ConditionWatch(IConditionSource src)
 
     readonly Dictionary<string, (HashSet<int> Ids, HashSet<string> Keys)> _old = [];
     readonly Dictionary<string, IReadOnlyDictionary<int, string>> _lines = [];
+    bool _first = true;
 
-    public bool Eval(JsonElement c, List<Hit>? hits) => Conditions.Eval(c, hits, Leaf);
+    public bool Eval(JsonElement c, List<Hit>? hits)
+    {
+        if (!_first) return Conditions.Eval(c, hits, Leaf);
+        foreach (var (leaf, negated) in Conditions.Leaves(c))
+        {
+            var spec = ConditionSpec.Parse(leaf);
+            if (!spec.New && spec.Kind != ConditionKind.Changed) continue;
+            // Under not, the first check (nothing new yet) would make the whole condition true at once.
+            if (negated) throw new UcaException(ErrorCodes.BadArgs, "new:true and changed cannot be inside not");
+            Leaf(leaf, null);
+        }
+        try { return Conditions.Eval(c, hits, Leaf); }
+        finally { _first = false; }
+    }
 
     bool Leaf(JsonElement c, List<Hit>? hits)
     {
         var spec = ConditionSpec.Parse(c);
+        // The baseline was taken a moment ago in this same check: nothing can be new against it.
+        if (_first && (spec.New || spec.Kind == ConditionKind.Changed) && (_old.ContainsKey(c.GetRawText()) || _lines.ContainsKey(c.GetRawText())))
+            return false;
         switch (spec.Kind)
         {
             case ConditionKind.Window: return Add(src.Window(spec.Scope.Window!), hits);

@@ -75,6 +75,11 @@ public sealed record Target(nint Hwnd, WindowInfo? Window, UiaEntry? Element, (i
 /// <summary>Wires the backends together; one instance per daemon, shared by all sessions.</summary>
 public sealed partial class Agent : IDisposable
 {
+    const string CoveredBrowserNote = "(the covered browser hides its content from UI Automation; read pages via tab refs: observe {tabs:true})\n";
+
+    /// <summary>Text paging stops here: each page reads offset + its size through COM or the extension.</summary>
+    const int MaxTextOffset = 10_000_000;
+
     public WindowService Windows { get; } = new();
     public UiaService Uia { get; } = new();
     public CaptureService Capture { get; } = new();
@@ -166,7 +171,7 @@ public sealed partial class Agent : IDisposable
             else
             {
                 // Read one char past the page, so the footer knows whether more follows.
-                int offset = Math.Max(0, A.Int(a, "offset") ?? 0), take = Math.Clamp(A.Int(a, "max") ?? 6000, 100, Format.TreeChars);
+                int offset = Math.Clamp(A.Int(a, "offset") ?? 0, 0, MaxTextOffset), take = Math.Clamp(A.Int(a, "max") ?? 6000, 100, Format.TreeChars);
                 sb.Append(Format.TextPage(Uia.ReadText(e, offset + take + 1), offset, take));
             }
         }
@@ -175,7 +180,11 @@ public sealed partial class Agent : IDisposable
             // The window's visible text, no element tree: the cheap way to re-read a chat or a page without the extension.
             var root = Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds);
             var text = Format.VisibleText(root, new TreeOptions(Viewport: info.Bounds), n => Uia.ReadVisibleText(hwnd, n.Id, Format.TreeChars));
-            if (text.Length == 0) sb.Append("(no readable text: try capture with ocr)\n");
+            if (text.Length == 0)
+                // Covered Firefox flags all content offscreen: the tree path peeks in front or points to the tab refs.
+                sb.Append(UiaService.Count(root) <= 100 || info.Has(WindowFlags.Foreground) ? "(no readable text: try capture with ocr)\n"
+                    : Browser.Tabs().Any(t => t.Browser == info.App) ? CoveredBrowserNote
+                    : "(content hidden while the window is covered: observe without text)\n");
             else sb.Append(Format.TextPage(text, A.Int(a, "offset") ?? 0, Math.Clamp(A.Int(a, "max") ?? Format.TreeChars, 100, Format.TreeChars)));
         }
         else
@@ -195,7 +204,7 @@ public sealed partial class Agent : IDisposable
                 // Some apps (Firefox) flag all content offscreen while their window is covered or minimized. A browser
                 // with the extension is read through its tabs in the background; otherwise peek in front for a moment.
                 if (Browser.Tabs().Any(t => t.Browser == info.App))
-                    note = "(the covered browser hides its content from UI Automation; read pages via tab refs: observe {tabs:true})\n";
+                    note = CoveredBrowserNote;
                 else if (info.Has(WindowFlags.OtherDesktop)) { } // bringing it in front would switch the user's desktop
                 else if (InFront(hwnd, () => Uia.Snapshot(hwnd)) is { } front)
                 {

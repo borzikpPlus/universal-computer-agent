@@ -139,6 +139,31 @@ public class ConditionSpecTests
         Assert.True(new ConditionWatch(src).Eval(J("""{"exists":{"name":"hello"}}"""), null));
     }
 
+    [Fact]
+    public void BaselinesAreTakenWhenTheWaitBeginsEvenBehindAFalseBranch()
+    {
+        // The window w5 closes only after the reply arrived: the reply must still count as new.
+        var src = new Fake { Elements = [Msg(1, "hello", 100)], Lines = new() { [1] = "e1 text \"hello\"" } };
+        src.Refs.Add("w5");
+        var watch = new ConditionWatch(src);
+        var cond = J("""{"all":[{"gone":"w5"},{"exists":{"name~":"o","new":true}},{"changed":"w9"}]}""");
+        Assert.False(watch.Eval(cond, null));
+        src.Elements.Add(Msg(2, "how are you", 120));
+        src.Lines[2] = "e2 text \"how are you\"";
+        Assert.False(watch.Eval(cond, null));
+        src.Refs.Remove("w5");
+        var hits = new List<Hit>();
+        Assert.True(watch.Eval(cond, hits));
+        Assert.Equal(2, hits.Count(h => h.Node?.Id == 2));
+    }
+
+    [Theory]
+    [InlineData("""{"not":{"changed":"w9"}}""")]
+    [InlineData("""{"not":{"exists":{"name":"x","new":true}}}""")]
+    [InlineData("""{"any":[{"gone":"w5"},{"not":{"all":[{"text":"x","new":true}]}}]}""")]
+    public void NewAndChangedAreRejectedUnderNot(string json) =>
+        Assert.Equal(ErrorCodes.BadArgs, Assert.Throws<UcaException>(() => new ConditionWatch(new Fake()).Eval(J(json), null)).Code);
+
     // ---- changed -------------------------------------------------------------------------------------------------
 
     [Fact]
@@ -196,7 +221,14 @@ public class ConditionSpecTests
         Assert.Empty(ChangeFilter.Significant(after, new Dictionary<int, string>()));
         Assert.Empty(ChangeFilter.Significant(new Dictionary<int, string>(), new Dictionary<int, string>
         {
-            [1] = "e1 text \"вчера\"", [2] = "e2 text \"Мария печатает…\"", [3] = "e3 status \"Connecting\"", [4] = "e4 text \"just now\"",
+            [2] = "e2 text \"Мария печатает…\"", [3] = "e3 status \"Connecting\"",
+        }));
+        // A stamp re-rendering is no news, in place or re-created under a new id; a brand-new short reply is.
+        Assert.Empty(ChangeFilter.Significant(new Dictionary<int, string> { [1] = "e1 text \"Sending…\"", [2] = "e2 text \"5 min ago\"" },
+            new Dictionary<int, string> { [1] = "e1 text \"just now\"", [3] = "e3 text \"6 min ago\"" }));
+        Assert.Equal([1, 4], ChangeFilter.Significant(new Dictionary<int, string>(), new Dictionary<int, string>
+        {
+            [1] = "e1 text \"вчера\"", [4] = "e4 text \"today\"",
         }));
         // A message that merely mentions typing is still a message.
         Assert.Equal([5], ChangeFilter.Significant(new Dictionary<int, string>(), new Dictionary<int, string> { [5] = "e5 text \"I was typing when it crashed\"" }));
