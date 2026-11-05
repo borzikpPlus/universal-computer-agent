@@ -21,10 +21,15 @@ internal static class VirtualDesktopProbe
     [ComImport, Guid("aa509086-5ca9-4c25-8f95-589d3c07b48a")]
     class VirtualDesktopManager { }
 
-    sealed record Layout(Guid[] Desktops, Guid Current, long At);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern nint FindWindowW(string? cls, string? title);
+
+    /// <summary>Explorer hung (by the taskbar's window): its desktop service would block every call.</summary>
+    sealed record Layout(Guid[] Desktops, Guid Current, bool ExplorerHung, long At);
 
     static Layout? _layout;
     [ThreadStatic] static IVirtualDesktopManager? _manager; // one per thread: no cross-apartment calls
+
+    const int TYPE_E_ELEMENTNOTFOUND = unchecked((int)0x8002802B); // the manager does not track the window
 
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
     static readonly int SessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId;
@@ -51,7 +56,8 @@ internal static class VirtualDesktopProbe
             }
         }
         catch (Exception ex) when (ex is System.Security.SecurityException or IOException or UnauthorizedAccessException) { }
-        l = new Layout(ids, cur, now);
+        var tray = FindWindowW("Shell_TrayWnd", null);
+        l = new Layout(ids, cur, tray != 0 && IsHungAppWindow(tray), now);
         Volatile.Write(ref _layout, l);
         return l;
     }
@@ -61,16 +67,28 @@ internal static class VirtualDesktopProbe
         int? cloaked = DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int c, 4) == 0 ? c : null;
         if (cloaked != VirtualDesktops.CloakedShell) return VirtualDesktops.Classify(cloaked, [], Guid.Empty, null, null);
         var l = Current();
-        if (l.Desktops.Length < 2) return VirtualDesktops.Classify(cloaked, l.Desktops, l.Current, null, null);
+        // One desktop: nothing to ask. Explorer hung: no untimed call into it; "unknown", the cloak decides.
+        if (l.Desktops.Length < 2 || l.ExplorerHung) return VirtualDesktops.Classify(cloaked, l.Desktops, l.Current, null, null);
         bool? onCurrent = null;
         Guid? desk = null;
         try
         {
             _manager ??= (IVirtualDesktopManager)new VirtualDesktopManager();
-            if (_manager.IsWindowOnCurrentVirtualDesktop(h, out int on) == 0) onCurrent = on != 0;
-            if (_manager.GetWindowDesktopId(h, out var id) == 0) desk = id;
+            int hr = _manager.IsWindowOnCurrentVirtualDesktop(h, out int on);
+            if (hr == 0) onCurrent = on != 0;
+            int hr2 = _manager.GetWindowDesktopId(h, out var id);
+            if (hr2 == 0) desk = id;
+            else if (hr2 == TYPE_E_ELEMENTNOTFOUND) desk = Guid.Empty; // not tracked: hidden shell UI, not another desktop
+            // Any other failure (RPC_E_DISCONNECTED after an Explorer restart...): the next call makes a fresh manager.
+            if (hr is not (0 or TYPE_E_ELEMENTNOTFOUND) || hr2 is not (0 or TYPE_E_ELEMENTNOTFOUND)) Drop();
         }
-        catch (Exception ex) when (ex is COMException or InvalidCastException) { _manager = null; } // "unknown": the cloak decides
+        catch (Exception ex) when (ex is COMException or InvalidCastException) { Drop(); } // "unknown": the cloak decides
         return VirtualDesktops.Classify(cloaked, l.Desktops, l.Current, onCurrent, desk);
+    }
+
+    static void Drop()
+    {
+        if (_manager is { } m && Marshal.IsComObject(m)) Marshal.ReleaseComObject(m);
+        _manager = null;
     }
 }

@@ -51,9 +51,24 @@ public class VirtualDesktopTests
     }
 
     [Fact]
+    public void LiveManagerOutranksAStaleRegistry()
+    {
+        // Just after the user switched away from desk1, the cached CurrentVirtualDesktop still says desk1.
+        Assert.Equal((DesktopPlace.Other, 1), VirtualDesktops.Classify(Shell, Three, D1, false, D1));
+        Assert.Equal((DesktopPlace.Other, 0), VirtualDesktops.Classify(Shell, Three, D1, false, null));
+    }
+
+    [Fact]
+    public void UntrackedWindowIsHiddenShellUi() // TYPE_E_ELEMENTNOTFOUND maps to Guid.Empty
+    {
+        Assert.Equal(DesktopPlace.Hidden, VirtualDesktops.Classify(Shell, Three, D1, null, Guid.Empty).Place);
+        Assert.Equal(DesktopPlace.Hidden, VirtualDesktops.Classify(Shell, Three, D1, false, Guid.Empty).Place);
+    }
+
+    [Fact]
     public void ManagerErrorIsUnknownDesktopNotDropped()
     {
-        Assert.Equal((DesktopPlace.Other, 0), VirtualDesktops.Classify(Shell, Three, D1, null, null)); // 0x8002802B
+        Assert.Equal((DesktopPlace.Other, 0), VirtualDesktops.Classify(Shell, Three, D1, null, null)); // RPC failure, Explorer hung
         Assert.Equal((DesktopPlace.Other, 0), VirtualDesktops.Classify(Shell, Three, Guid.Empty, false, Guid.NewGuid()));
     }
 

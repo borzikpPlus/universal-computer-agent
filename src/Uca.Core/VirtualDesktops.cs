@@ -13,7 +13,7 @@ public enum DesktopPlace
 
 /// <summary>
 /// Virtual desktops (C11). Acting on a window there (even focus or typing) switches the user's desktop, so such
-/// windows are only read. The desktop manager API is unreliable (fails with 0x8002802B on many windows) and desktop
+/// windows are only read. The desktop manager API is unreliable (does not track many windows: 0x8002802B) and desktop
 /// numbering is undocumented: DWM's shell cloak is the main signal, the manager and the registry only refine it.
 /// </summary>
 public static class VirtualDesktops
@@ -35,7 +35,8 @@ public static class VirtualDesktops
     /// <param name="desktops">All desktops in order (VirtualDesktopIDs); fewer than two means nothing is elsewhere.</param>
     /// <param name="current">CurrentVirtualDesktop, Guid.Empty when unknown.</param>
     /// <param name="onCurrent">IVirtualDesktopManager.IsWindowOnCurrentVirtualDesktop, null on error.</param>
-    /// <param name="windowDesktop">IVirtualDesktopManager.GetWindowDesktopId, null on error.</param>
+    /// <param name="windowDesktop">IVirtualDesktopManager.GetWindowDesktopId, null on error, Guid.Empty when the manager
+    /// does not track the window (TYPE_E_ELEMENTNOTFOUND: hidden shell surfaces, suspended UWP frames).</param>
     /// <returns>The place and the 1-based desktop number (0 = unknown).</returns>
     public static (DesktopPlace Place, int Desk) Classify(int? cloaked, IReadOnlyList<Guid> desktops, Guid current,
         bool? onCurrent, Guid? windowDesktop)
@@ -46,12 +47,11 @@ public static class VirtualDesktops
         // A single desktop: every cloaked window stays dropped, exactly as before desktops were known.
         if (desktops.Count < 2) return (DesktopPlace.Hidden, 0);
         if (onCurrent == true) return (DesktopPlace.Hidden, 0);
-        if (windowDesktop is { } id)
-        {
-            if (id == Guid.Empty || (current != Guid.Empty && id == current)) return (DesktopPlace.Hidden, 0); // on no desktop / this one
-            for (int i = 0; i < desktops.Count; i++)
-                if (desktops[i] == id) return (DesktopPlace.Other, i + 1);
-        }
+        if (windowDesktop == Guid.Empty) return (DesktopPlace.Hidden, 0); // on no desktop / not tracked
+        // The live manager outranks the registry (cached, and written late after a switch): its "not here" stands.
+        if (onCurrent is null && windowDesktop is { } id && current != Guid.Empty && id == current) return (DesktopPlace.Hidden, 0);
+        for (int i = 0; i < desktops.Count; i++)
+            if (desktops[i] == windowDesktop) return (DesktopPlace.Other, i + 1);
         return (DesktopPlace.Other, 0); // the manager failed or named a desktop not in the list: elsewhere, number unknown
     }
 

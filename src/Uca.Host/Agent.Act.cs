@@ -653,6 +653,8 @@ public sealed partial class Agent
         if (Ref.TryParse(to, out var r) && r.Scope == 'w' && r.Item == 'e')
         {
             var h = Windows.HandleOf(r.ScopeRef);
+            // On another desktop its screen spot shows one of the user's own windows: the drop would land there.
+            VirtualDesktops.RefuseAct(Windows.Describe(h));
             var e = Uia.Resolve(h, r.ItemId);
             return e.Node.Bounds.Center;
         }
