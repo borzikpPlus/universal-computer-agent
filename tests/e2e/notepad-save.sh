@@ -15,13 +15,13 @@ FILE_J="$(python -c 'import json,sys;print(json.dumps(sys.argv[1])[1:-1])' "$FIL
 {"steps":[
  {"action":"launch","app":"notepad"},
  {"action":"key","keys":"Ctrl+N"},
- {"wait":{"any":[{"fg":{"process":"notepad","title~":"Без имени"}},{"fg":{"process":"notepad","title~":"Безымян"}},{"fg":{"process":"notepad","title~":"Untitled"}}]},"timeoutMs":4000},
+ {"wait":{"any":[{"window":{"process":"notepad","title~":"Без имени"}},{"window":{"process":"notepad","title~":"Безымян"}},{"window":{"process":"notepad","title~":"Untitled"}}]},"timeoutMs":4000},
  {"action":"type","text":"Привет из UCA! Hello 123\nВторая строка."},
  {"action":"key","keys":"Ctrl+S"},
  {"wait":{"any":[{"window":{"title~":"Save"}},{"window":{"title~":"Сохран"}}]},"timeoutMs":6000},
  {"action":"set_value","query":{"role":"edit","name/":"File name|Имя файла"},"text":"$FILE_J"},
  {"action":"key","keys":"Enter"},
- {"wait":{"fg":{"process":"notepad","title~":"note-"}},"timeoutMs":6000},
+ {"wait":{"window":{"process":"notepad","title~":"note-"}},"timeoutMs":6000},
  {"action":"window","op":"close"}
 ],"stopOnError":true}
 EOF
