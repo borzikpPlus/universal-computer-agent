@@ -7,16 +7,23 @@ namespace Uca.Windows;
 /// <summary>Tracks real (non-injected) user input seen by the low-level hooks.</summary>
 public sealed class PhysicalInputMonitor
 {
-    long _last = -1_000_000, _lastClick = -1_000_000, _lastKey = -1_000_000;
+    long _last = -1_000_000, _lastClick = -1_000_000, _lastTakeover = -1_000_000, _lastKey = -1_000_000;
 
     public long LastInputTick => Volatile.Read(ref _last);
     public long LastClickTick => Volatile.Read(ref _lastClick);
     /// <summary>The user's last key press: polls leave the app in front alone while they type (PollPlan).</summary>
     public long LastKeyTick => Volatile.Read(ref _lastKey);
     public bool ActiveWithin(int ms) => Environment.TickCount64 - LastInputTick < ms;
-    public bool Since(long tick) => LastInputTick > tick;
+    /// <summary>The user took over since tick (input that aborts a running action; their live cursor does not).</summary>
+    public bool Since(long tick) => Volatile.Read(ref _lastTakeover) > tick;
 
-    internal void MarkInput() => Volatile.Write(ref _last, Environment.TickCount64);
+    internal void MarkInput()
+    {
+        MarkPresence();
+        Volatile.Write(ref _lastTakeover, Environment.TickCount64);
+    }
+    /// <summary>The user is around (counts for idle), without aborting the action under way.</summary>
+    internal void MarkPresence() => Volatile.Write(ref _last, Environment.TickCount64);
     internal void MarkClick() { MarkInput(); Volatile.Write(ref _lastClick, Environment.TickCount64); }
     internal void MarkKey() { MarkInput(); Volatile.Write(ref _lastKey, Environment.TickCount64); }
 }
@@ -31,10 +38,23 @@ public sealed class InputService(PhysicalInputMonitor monitor)
     public void BeginAction() => _actionStart = Environment.TickCount64;
     public void EndAction() => _actionStart = long.MaxValue;
 
+    /// <summary>
+    /// The burst's shield heartbeat (set by the host): extends the shield while the burst makes progress and returns
+    /// the ms it has left (long.MaxValue without a shield).
+    /// </summary>
+    public Func<long>? Heartbeat { get; set; }
+
+    /// <summary>Progress without input (a launch waiting for its window, a paste being read): keeps the shield up.</summary>
+    public long Beat() => Heartbeat?.Invoke() ?? long.MaxValue;
+
     public void CheckUser()
     {
         if (monitor.Since(_actionStart))
             throw new UcaException(ErrorCodes.PausedByUser, "user touched mouse/keyboard; action aborted. Wait for the user or ask them.");
+        // Sent now, our input could land after the shield expired, interleaved with the user's own going through live.
+        if (Beat() < ShieldState.AbortBelowMs)
+            throw new UcaException(ErrorCodes.ShieldExpired,
+                $"this step held the user's keyboard/mouse too long (a wait without progress, or the {ShieldState.HardCapMs / 1000}s maximum) and was stopped part way; check what it did, then do the rest in shorter steps");
     }
 
     static void Send(INPUT[] inputs)
@@ -193,9 +213,21 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         return (p.X, p.Y);
     }
 
-    public static void SetCursor((int X, int Y) p) => SetCursorPos(p.X, p.Y);
+    /// <summary>
+    /// Puts the cursor back with a marked absolute move: SetCursorPos reaches the hooks as unmarked injected input,
+    /// which now counts as someone else's activity (an on-screen keyboard, a remote tool). Best effort, never throws:
+    /// it runs in a burst's cleanup, before the user's held input is replayed.
+    /// </summary>
+    public static void SetCursor((int X, int Y) p)
+    {
+        var (ax, ay) = Absolute(p.X, p.Y);
+        SendInput(1, [Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)], InputSize);
+    }
 
-    /// <summary>Re-injects the user's held-back input in its original order (keys go to the restored window).</summary>
+    /// <summary>
+    /// Re-injects the user's held-back input in its original order (keys go to the restored window). Every event is
+    /// marked as UCA's: the replay must never count as the user acting again, nor be held by a later shield.
+    /// </summary>
     public void Replay(IReadOnlyList<RawInput> held)
     {
         if (held.Count == 0) return;
@@ -206,7 +238,11 @@ public sealed class InputService(PhysicalInputMonitor monitor)
             {
                 uint flags = (e.Flags & LLKHF_EXTENDED) != 0 ? KEYEVENTF_EXTENDEDKEY : 0;
                 if (e.Msg is WM_KEYUP or WM_SYSKEYUP) flags |= KEYEVENTF_KEYUP;
-                seq.Add(new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = (ushort)e.Vk, wScan = (ushort)e.Scan, dwFlags = flags } } });
+                seq.Add(new INPUT
+                {
+                    type = INPUT_KEYBOARD,
+                    u = new InputUnion { ki = new KEYBDINPUT { wVk = (ushort)e.Vk, wScan = (ushort)e.Scan, dwFlags = flags, dwExtraInfo = UcaInputMarker } },
+                });
                 continue;
             }
             uint button = e.Msg switch
@@ -214,13 +250,21 @@ public sealed class InputService(PhysicalInputMonitor monitor)
                 WM_LBUTTONDOWN => MOUSEEVENTF_LEFTDOWN, WM_LBUTTONUP => MOUSEEVENTF_LEFTUP,
                 WM_RBUTTONDOWN => MOUSEEVENTF_RIGHTDOWN, WM_RBUTTONUP => MOUSEEVENTF_RIGHTUP,
                 WM_MBUTTONDOWN => MOUSEEVENTF_MIDDLEDOWN, WM_MBUTTONUP => MOUSEEVENTF_MIDDLEUP,
+                WM_XBUTTONDOWN => MOUSEEVENTF_XDOWN, WM_XBUTTONUP => MOUSEEVENTF_XUP,
                 WM_MOUSEWHEEL => MOUSEEVENTF_WHEEL, WM_MOUSEHWHEEL => MOUSEEVENTF_HWHEEL,
                 _ => 0,
             };
             if (button == 0) continue;
             var (ax, ay) = Absolute(e.X, e.Y);
             seq.Add(Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay));
-            seq.Add(Mouse(button, data: button is MOUSEEVENTF_WHEEL or MOUSEEVENTF_HWHEEL ? (short)(e.MouseData >> 16) : 0));
+            // The high word of mouseData: the wheel delta (signed), or which X button (XBUTTON1/XBUTTON2).
+            int data = button switch
+            {
+                MOUSEEVENTF_WHEEL or MOUSEEVENTF_HWHEEL => (short)(e.MouseData >> 16),
+                MOUSEEVENTF_XDOWN or MOUSEEVENTF_XUP => (int)(e.MouseData >> 16),
+                _ => 0,
+            };
+            seq.Add(Mouse(button, data: data));
         }
         Send([.. seq]);
     }

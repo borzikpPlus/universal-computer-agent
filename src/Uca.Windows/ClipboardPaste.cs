@@ -37,8 +37,10 @@ public static class ClipboardPaste
             // The app reads the clipboard while handling the paste; restoring too early would paste the old content.
             var until = Environment.TickCount64 + 1200;
             Thread.Sleep(120);
-            while (pasted is not null && !pasted() && Environment.TickCount64 < until) Thread.Sleep(40);
+            // The shield stays up meanwhile: a Ctrl+V of the user's going through live now would paste our text.
+            while (pasted is not null && !pasted() && Environment.TickCount64 < until) { input.Beat(); Thread.Sleep(40); }
             if (pasted is null) Thread.Sleep(180);
+            input.Beat(); // ...and while their clipboard is put back
         }
         finally
         {

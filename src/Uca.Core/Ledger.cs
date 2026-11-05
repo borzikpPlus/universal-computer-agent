@@ -84,7 +84,7 @@ public sealed class DisturbanceRecord
     /// <summary>One shield ended: what was held, what went back to the user, what was lost (non-release events only).</summary>
     public void NoteShield(ShieldMode mode, long holdMs, ShieldResult r, IReadOnlyList<RawInput> replayed)
     {
-        Shield = Shield == ShieldMode.All || mode == ShieldMode.All ? ShieldMode.All : ShieldMode.KeysOnly;
+        Shield = Shield is { } prev && prev > mode ? prev : mode; // the strongest shield of the step (weakest first)
         HoldMs += Math.Max(0, holdMs);
         Held += r.Held.Count;
         Replayed += replayed.Count;
@@ -120,7 +120,7 @@ public sealed class DisturbanceRecord
         e["bursts"] = Bursts;
         e["idle_wait_ms"] = IdleWaitMs;
         e["hold_ms"] = HoldMs;
-        e["shield"] = Shield switch { ShieldMode.All => "all", ShieldMode.KeysOnly => "keys", _ => null };
+        e["shield"] = Shield switch { ShieldMode.Full => "all", ShieldMode.KeysAndButtons => "keys_buttons", ShieldMode.Keys => "keys", _ => null };
         e["held"] = Held;
         e["replayed"] = Replayed;
         e["dropped_keys"] = DroppedKeys;

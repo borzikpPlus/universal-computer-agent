@@ -101,6 +101,7 @@ public sealed partial class Agent : IDisposable
         Browser.Persist(Path.Combine(dataDir, "tab-next.txt"));
         Journal = new Journal(Path.Combine(dataDir, "journal"));
         Ui = new UiThread(Monitor, dataDir, Journal.Directory);
+        Input.Heartbeat = Ui.ShieldHeartbeat; // every input step of a burst extends its shield (up to the hard cap)
         Ui.WinEvent += State.OnWinEvent;
         // Monitor plugged, resolution changed (WM_DISPLAYCHANGE): points from earlier captures no longer map to the screen.
         Ui.DisplayChanged += Windows.Displays.Invalidate;
@@ -108,6 +109,7 @@ public sealed partial class Agent : IDisposable
         Uia.ProcessName = pid => Windows.ProcessInfo(pid).Name;
         Uia.Budget.Settings = PollSettings.Load(Path.Combine(dataDir, "poll.json"));
         Windows.Activated += NoteActivation;
+        Ui.IsElevatedPid = pid => Windows.ProcessInfo(pid).Elevated;
         Browser.Changed += State.Bump;
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);

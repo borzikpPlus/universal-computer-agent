@@ -147,7 +147,7 @@ public class DisturbanceRecordTests
         AssertNoText(Written(d));
         d.BeginBurst(BurstTier.Keys);
         d.IdleWaitMs = 1200;
-        d.NoteShield(ShieldMode.All, 391, new ShieldResult([Key(0x41, false), Key(0x41, true)], 0, false, 0), [Key(0x41, true)]);
+        d.NoteShield(ShieldMode.Full, 391, new ShieldResult([Key(0x41, false), Key(0x41, true)], 0, false, 0), [Key(0x41, true)]);
         d.NoteActivation(ActivationPath.Alt);
         d.NoteGiveBack(360, true);
         d.NoteCursor(true);
@@ -172,7 +172,7 @@ public class DisturbanceRecordTests
         var d = new DisturbanceRecord();
         var held = new List<RawInput> { Key(0x41, false), Key(0x41, true), Button(false), Button(true) };
         var r = new ShieldResult(held, 0, false, 0);
-        d.NoteShield(ShieldMode.All, 200, r, ShieldState.ForReplay(held, intoUserWindow: true));
+        d.NoteShield(ShieldMode.Full, 200, r, ShieldState.ForReplay(held, intoUserWindow: true));
         Assert.Equal((4, 4, 0, 0), (d.Held, d.Replayed, d.DroppedKeys, d.DroppedMouse));
     }
 
@@ -181,7 +181,7 @@ public class DisturbanceRecordTests
     {
         var d = new DisturbanceRecord();
         var held = new List<RawInput> { Key(0x41, false), Key(0x41, true), Key(0x0D, false), Key(0x0D, true), Button(false), Button(true) };
-        d.NoteShield(ShieldMode.All, 200, new ShieldResult(held, 0, false, 3), ShieldState.ForReplay(held, intoUserWindow: false));
+        d.NoteShield(ShieldMode.Full, 200, new ShieldResult(held, 0, false, 3), ShieldState.ForReplay(held, intoUserWindow: false));
         Assert.Equal(6, d.Held);
         Assert.Equal(3, d.Replayed); // the releases only
         Assert.Equal(2, d.DroppedKeys);
@@ -194,11 +194,11 @@ public class DisturbanceRecordTests
     {
         var d = new DisturbanceRecord();
         d.BeginBurst(BurstTier.Quiet);
-        d.NoteShield(ShieldMode.KeysOnly, 80, new ShieldResult([], 0, false, 0), []);
+        d.NoteShield(ShieldMode.Keys, 80, new ShieldResult([], 0, false, 0), []);
         Assert.Equal("keys", Written(d)["shield"]);
         d.BeginBurst(BurstTier.Keys);
         d.Raise(BurstTier.Front); // the keyboard burst needed the real mouse
-        d.NoteShield(ShieldMode.All, 300, new ShieldResult([], 0, false, 0), []);
+        d.NoteShield(ShieldMode.Full, 300, new ShieldResult([], 0, false, 0), []);
         d.BeginBurst(BurstTier.Quiet);
         var e = Written(d);
         Assert.Equal("front", e["tier"]); // the most visible one stands

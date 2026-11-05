@@ -115,6 +115,7 @@ public sealed class UiThread : IDisposable
         _tray = new NotifyIcon { ContextMenuStrip = menu, Visible = true };
         UpdateTray();
 
+        Focus.Reset(GetAncestor(GetForegroundWindow(), GA_ROOT));
         _mouseProc = MouseHook;
         _kbdProc = KeyboardHook;
         var mod = GetModuleHandleW(null);
@@ -129,7 +130,7 @@ public sealed class UiThread : IDisposable
                      (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND),
                      (EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_DIALOGEND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
                      (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE), (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
-                     (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+                     (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED), (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
                  })
             _winHooks.Add(SetWinEventHook(min, max, 0, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
 
@@ -222,16 +223,81 @@ public sealed class UiThread : IDisposable
     // While the agent needs the real cursor/keyboard for a moment, the user's physical input is held back instead of
     // colliding with ours, then replayed where they were working. ShieldState decides; the hooks below only act on it.
 
-    readonly ShieldState _shield = new();
+    // UCA_SHIELD_FOREIGN (default off) also holds unmarked injected input: flipped only after a consented OSK check.
+    readonly ShieldState _shield = new() { HoldForeign = ShieldState.ForeignFromEnv(Environment.GetEnvironmentVariable("UCA_SHIELD_FOREIGN")) };
 
-    /// <param name="keysOnly">Hold only the keyboard (background actions: the cursor is not ours, keys might land in the wrong window).</param>
-    public void ShieldBegin(int maxMs, bool keysOnly = false) => _shield.Begin(maxMs, keysOnly ? ShieldMode.KeysOnly : ShieldMode.All);
+    /// <param name="leaseMs">Held this long without a heartbeat (see <see cref="ShieldState.Heartbeat"/>).</param>
+    /// <param name="kind">Where the user's Esc goes (<see cref="ShieldKind"/>).</param>
+    public void ShieldBegin(int leaseMs, ShieldMode mode, ShieldKind kind) => _shield.Begin(leaseMs, mode, kind);
+
+    /// <summary>The burst made progress: extends the shield (capped); the ms left, long.MaxValue without one.</summary>
+    public long ShieldHeartbeat() => _shield.Heartbeat();
+
+    /// <summary>Holds more from now on (a keyboard burst needs the real mouse); true if the mode changed.</summary>
+    public bool ShieldEscalate(ShieldMode mode) => _shield.Escalate(mode);
+
+    /// <summary>The user's own mouse input went through live during the current shield.</summary>
+    public bool ShieldUserMovedMouse => _shield.UserMovedMouse;
 
     /// <summary>Ends the shield: the user's held-back input (to replay), whether they pressed Esc, what overflowed.</summary>
     public ShieldResult ShieldEnd() => _shield.End();
 
     static InputOrigin OriginOf(bool injected, nint extraInfo) =>
         !injected ? InputOrigin.Physical : extraInfo == UcaInputMarker ? InputOrigin.UcaMarked : InputOrigin.ForeignInjected;
+
+    /// <summary>
+    /// Unmarked input during UCA's own pattern call is the provider's (in-process UIA/MSAA proxies): never held as the
+    /// user's, even with UCA_SHIELD_FOREIGN, or it would be replayed into the user's window.
+    /// </summary>
+    static InputOrigin ShieldOrigin(InputOrigin origin, InputActivity activity) =>
+        activity == InputActivity.Unattributed ? InputOrigin.UcaMarked : origin;
+
+    // ---- Presence: what the user holds, which window is theirs, whose injected input it is ---------------------
+
+    /// <summary>What the user holds down (fed by the hooks; reconciled and reset by the agent before a burst).</summary>
+    public HeldInputs Held { get; } = new();
+    /// <summary>The user's own window, decided in the hooks as clicks, switch gestures and foreground changes arrive.</summary>
+    public UserFocusTracker Focus { get; } = new();
+    /// <summary>Process owner of a window is elevated (set by the host; asked when the foreground changes).</summary>
+    public Func<uint, bool>? IsElevatedPid { get; set; }
+    int _patternCalls, _unattributed;
+    bool _fgElevated;
+
+    /// <summary>
+    /// UCA's own UI Automation pattern call runs: in-process UIA/MSAA proxies may inject unmarked input meanwhile, which
+    /// is then journaled as unattributed instead of counting as the user.
+    /// </summary>
+    public void PatternCallBegin() => Interlocked.Increment(ref _patternCalls);
+    public void PatternCallEnd() => Interlocked.Decrement(ref _patternCalls);
+    /// <summary>Unattributed injected events since the last call (and resets the count).</summary>
+    public int TakeUnattributed() => Interlocked.Exchange(ref _unattributed, 0);
+
+    InputActivity ActivityOf(InputOrigin origin)
+    {
+        var a = Presence.Attribute(origin, Volatile.Read(ref _patternCalls) > 0);
+        if (a == InputActivity.Unattributed) Interlocked.Increment(ref _unattributed);
+        return a;
+    }
+
+    /// <summary>Before the shield decides: a press it holds back is still physically down.</summary>
+    unsafe void NoteHeldMouse(int msg, MSLLHOOKSTRUCT* s)
+    {
+        var (b, down) = ShieldState.ButtonOf((uint)msg, s->mouseData);
+        if (b < 0) Held.OnEvent();
+        else Held.OnButton(b, down);
+    }
+
+    /// <summary>
+    /// After the shield let it through: a click it holds back has not happened yet (its replay is UCA's input, and the
+    /// window it would have picked may be covered by the target by then).
+    /// </summary>
+    unsafe void NoteUserClick(MSLLHOOKSTRUCT* s)
+    {
+        var root = GetAncestor(WindowFromPoint(s->pt), GA_ROOT);
+        char* cls = stackalloc char[64];
+        int n = root == 0 ? 0 : GetClassNameW(root, cls, 64);
+        Focus.OnClick(root, UserFocusTracker.IsShellSurface(new ReadOnlySpan<char>(cls, Math.Max(0, n))));
+    }
 
     // Entry to exit by QPC, around everything the hook does (CallNextHookEx included: Windows waits for all of it).
     nint MouseHook(int code, nint wParam, nint lParam)
@@ -265,19 +331,33 @@ public sealed class UiThread : IDisposable
                 return 1;
             }
             var origin = OriginOf(injected, s->dwExtraInfo);
-            if (_shield.OnMouse(origin, (uint)msg, s->pt.X, s->pt.Y, s->mouseData) is ShieldDecision.Hold or ShieldDecision.Swallow) return 1;
-            if (origin == InputOrigin.Physical)
+            var activity = ActivityOf(origin);
+            if (activity == InputActivity.User) NoteHeldMouse(msg, s);
+            var decision = _shield.OnMouse(ShieldOrigin(origin, activity), (uint)msg, s->pt.X, s->pt.Y, s->mouseData);
+            if (decision is ShieldDecision.Hold or ShieldDecision.Swallow) return 1;
+            if (activity == InputActivity.User)
             {
+                if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN) NoteUserClick(s);
                 if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN)
                 {
-                    LastPhysicalClick = (s->pt.X, s->pt.Y);
-                    _monitor.MarkClick();
+                    // Only a physical click can ever approve a confirmation: injected ones count as activity, nothing more.
+                    if (origin == InputOrigin.Physical)
+                    {
+                        LastPhysicalClick = (s->pt.X, s->pt.Y);
+                        _monitor.MarkClick();
+                    }
+                    else _monitor.MarkInput();
                 }
-                else if (msg == WM_MOUSEWHEEL) _monitor.MarkInput();
+                else if (msg is WM_MOUSEWHEEL or WM_MOUSEHWHEEL or WM_XBUTTONDOWN) _monitor.MarkInput();
                 else if (msg == WM_MOUSEMOVE)
                 {
-                    // Ignore sensor jitter: only a real movement counts as the user taking over.
-                    if (_lastX != int.MinValue && Math.Abs(s->pt.X - _lastX) + Math.Abs(s->pt.Y - _lastY) > 6) _monitor.MarkInput();
+                    // Ignore sensor jitter: only a real movement counts as the user taking over. Under a live-cursor
+                    // shield it is the user's own cursor: they are around, but the keyboard burst goes on.
+                    if (_lastX != int.MinValue && Math.Abs(s->pt.X - _lastX) + Math.Abs(s->pt.Y - _lastY) > 6)
+                    {
+                        if (decision == ShieldDecision.Live) _monitor.MarkPresence();
+                        else _monitor.MarkInput();
+                    }
                     _lastX = s->pt.X; _lastY = s->pt.Y;
                 }
             }
@@ -293,25 +373,43 @@ public sealed class UiThread : IDisposable
             var s = (KBDLLHOOKSTRUCT*)lParam;
             int m = (int)wParam;
             var origin = OriginOf((s->flags & LLKHF_INJECTED) != 0, s->dwExtraInfo);
-            switch (_shield.OnKey(origin, (uint)m, s->vkCode, s->scanCode, s->flags))
+            var activity = ActivityOf(origin);
+            bool down = m is WM_KEYDOWN or WM_SYSKEYDOWN;
+            if (activity == InputActivity.User) Held.OnKey(s->vkCode, down); // a key the shield holds back is still down
+            switch (_shield.OnKey(ShieldOrigin(origin, activity), (uint)m, s->vkCode, s->scanCode, s->flags))
             {
                 case ShieldDecision.Hold or ShieldDecision.Swallow:
                     return 1;
                 case ShieldDecision.Abort:
                     _monitor.MarkInput();
                     return CallNextHookEx(0, code, wParam, lParam);
+                case ShieldDecision.AbortSwallowed: // a burst's Esc stops UCA only: neither the target nor the user's window sees it
+                    _monitor.MarkInput();
+                    return 1;
                 case ShieldDecision.KillSwitch:
                     _monitor.MarkInput();
                     Post(() => { if (!ControlDisabled) SetDisabled(true); });
                     return 1;
             }
-            if (origin == InputOrigin.Physical && m is WM_KEYDOWN or WM_SYSKEYDOWN) _monitor.MarkKey();
+            if (activity == InputActivity.User)
+            {
+                // Only keys that reached the system: an Alt+Tab held back by the shield switched nothing (yet).
+                Focus.OnKey(s->vkCode, down);
+                if (down) _monitor.MarkKey();
+            }
         }
         return CallNextHookEx(0, code, wParam, lParam);
     }
     void OnWinEvent(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {
         _winEventCalls[WinEventKinds.Slot(ev)]++;
+        if (ev == EVENT_SYSTEM_DESKTOPSWITCH)
+        {
+            // Lock, UAC, Ctrl+Alt+Del: releases made there never reach the hooks.
+            Held.Reset();
+            return;
+        }
+        if (ev == EVENT_SYSTEM_FOREGROUND && hwnd != 0) OnForeground(GetAncestor(hwnd, GA_ROOT));
         if (ev >= EVENT_OBJECT_CREATE)
         {
             if (idObject != 0 || idChild != 0 || hwnd == 0) return; // window objects only
@@ -319,6 +417,16 @@ public sealed class UiThread : IDisposable
             if (GetAncestor(hwnd, GA_ROOT) != hwnd) return; // top-level only
         }
         WinEvent?.Invoke(ev, hwnd);
+    }
+
+    void OnForeground(nint root)
+    {
+        GetWindowThreadProcessId(root, out uint pid);
+        bool elevated = IsElevatedPid?.Invoke(pid) == true;
+        // Input to an elevated window is invisible to the hooks: back from one, what they saw held means nothing.
+        if (_fgElevated && !elevated) Held.Reset();
+        _fgElevated = elevated;
+        Focus.OnForeground(root, (int)pid);
     }
 
     // ---- Tray --------------------------------------------------------------------------------------------------

@@ -11,8 +11,9 @@ namespace Uca.Host;
 /// </summary>
 public sealed partial class Agent
 {
-    const int IdleBeforeBurstMs = 1000;
     nint _pinned; // the user's window held on top during a keyboard burst
+    (int X, int Y) _cursorBack; // where the burst puts the cursor back: the user's, as it was when it became ours
+    ShieldMode _burstMode; // the running burst's shield, escalated by BeforeMouse (for the disturbance ledger)
     nint _userWindow; // foreground when the current act/run began
     long _actionStart;
     /// <summary>The user pressed Esc during a burst of the current act/run: the rest of a plan must not run.</summary>
@@ -26,12 +27,19 @@ public sealed partial class Agent
     }
 
     /// <summary>
-    /// The window to give back: the one in front when the action began, so a target that activated itself along the
-    /// way (some apps do on SetValue/Invoke) is never mistaken for the user's. A physical click since then means the
-    /// user picked a window themselves.
+    /// The window to give back: the user's own as the hooks judged it (<see cref="UserFocusTracker"/>), so a target
+    /// that activated itself along the way (some apps do on SetValue/Invoke) is never mistaken for the user's. When
+    /// that window is gone, hidden or minimized: the one in front when the action began, unless a physical click
+    /// since then means the user picked a window themselves.
     /// </summary>
-    nint UserWindow() =>
-        _userWindow != 0 && Monitor.LastClickTick <= _actionStart && Windows.Describe(_userWindow) is not null ? _userWindow : WindowService.Foreground();
+    nint UserWindow()
+    {
+        var tracked = (nint)Ui.Focus.UserWindow;
+        if (tracked != 0 && Windows.Describe(tracked) is { } w && !w.Has(WindowFlags.Minimized) && !w.Has(WindowFlags.OtherDesktop)
+            && WindowService.IsVisible(tracked))
+            return tracked;
+        return _userWindow != 0 && Monitor.LastClickTick <= _actionStart && Windows.Describe(_userWindow) is not null ? _userWindow : WindowService.Foreground();
+    }
 
     /// <summary>
     /// Hands the foreground back to the user's window and keeps it there until it has stayed put for 200 ms (and at
@@ -70,19 +78,28 @@ public sealed partial class Agent
     T Quietly<T>(Func<T> body)
     {
         var user = UserWindow();
+        var trackedBefore = Ui.Focus.UserWindow;
         Dist().BeginBurst(BurstTier.Quiet);
         bool pinned = user != 0 && Pin(user);
         long shieldStart = Environment.TickCount64;
-        Ui.ShieldBegin(3000, keysOnly: true);
+        Ui.ShieldBegin(3000, ShieldMode.Keys, ShieldKind.Guard);
+        Ui.Focus.BurstBegin();
+        Ui.PatternCallBegin();
         try { return body(); }
         finally
         {
+            Ui.PatternCallEnd();
+            // UIA/MSAA proxies inside the target inject unmarked input of their own: not the user, but not provably UCA either.
+            if (Ui.TakeUnattributed() is var n and > 0) Journal.Write(new() { ["kind"] = "unattributed", ["events"] = n, ["during"] = "pattern" });
             // Some providers activate a moment after returning: watch briefly before letting the user's keys through.
             for (int i = 0; i < 4 && WindowService.Foreground() == user; i++) Thread.Sleep(20);
-            if (user != 0 && WindowService.Foreground() != user) GiveBack(user, 0);
+            // The mouse stays live here: a window the user picked meanwhile (the tracker adopted their click or switch)
+            // is their choice, not the provider's grab. A click inside their own pinned window is not: focus goes back.
+            if (user != 0 && WindowService.Foreground() != user && Ui.Focus.UserWindow == trackedBefore) GiveBack(user, 0);
             if (pinned) Unpin(user);
             // Invisible to the user and their Esc reaches their own app: it closes their popup, it does not stop UCA.
-            EndShield(user, ShieldMode.KeysOnly, shieldStart, honourEsc: false);
+            try { EndShield(user, ShieldMode.Keys, shieldStart, honourEsc: false); }
+            finally { Ui.Focus.BurstEnd(); }
         }
     }
 
@@ -97,6 +114,10 @@ public sealed partial class Agent
         if (r.Aborted && honourEsc) _userStopped = true;
         var replay = ShieldState.ForReplay(r.Held, user == 0 || WindowService.Foreground() == user);
         Dist().NoteShield(mode, holdMs, r, replay);
+        // The replay is marked as UCA's, so the hooks do not show it to the tracker: an Alt+Tab of the user's in it
+        // must still count as their switch (noted before it happens).
+        foreach (var e in replay)
+            if (e.Keyboard) Ui.Focus.OnKey(e.Vk, !e.IsRelease);
         Input.Replay(replay);
     }
 
@@ -119,30 +140,48 @@ public sealed partial class Agent
         if (_recheck is { } recheck) await recheck();
         bool restore = !keepFocus; // the user may be watching without touching anything: always give their window back
         var prevFg = UserWindow();
-        var prevCursor = InputService.Cursor();
+        var trackedBefore = Ui.Focus.UserWindow;
+        _cursorBack = InputService.Cursor();
         long shieldStart = Environment.TickCount64;
-        Ui.ShieldBegin(shieldMs);
+        // A keyboard burst leaves the cursor live (nothing of ours moves it), unless focus follows the mouse.
+        // Esc in a burst stops UCA only: swallowed, so it reaches neither the target nor the user's window.
+        _burstMode = ShieldState.ForBurst(keyboard, WindowService.ActiveWindowTracking());
+        Ui.ShieldBegin(shieldMs, _burstMode, ShieldKind.Burst);
+        Ui.Focus.BurstBegin(); // the target activating itself at any point of the burst is never the user's choice
         try
         {
             Input.BeginAction();
             _pinned = keyboard && restore && prevFg != 0 && Pin(prevFg) ? prevFg : 0;
             // Pinned, the target takes focus behind the user's window; unpinned, the user sees it come to the front.
             dist.BeginBurst(peek ? BurstTier.Peek : _pinned != 0 ? BurstTier.Keys : BurstTier.Front);
-            return await body();
+            var result = await body();
+            // The agent showed this window on purpose (window activate, focus, tab activate): the one to keep from now on.
+            if (keepFocus && WindowService.Foreground() is var shown and not 0) Ui.Focus.Reset(shown);
+            return result;
         }
         finally
         {
             try
             {
-                if (restore && prevFg != 0) GiveBack(prevFg, 350);
+                Ui.ShieldHeartbeat(); // the wrap-up below still needs the user's input held (within the cap)
+                // Restored only if the user picked a window themselves meanwhile: a click or switch gesture that the
+                // tracker adopted. A live click inside their own pinned window does not count, nor do keys of theirs
+                // that went through live: those belong in their window, so it is given back.
+                bool userChose = Ui.Focus.UserWindow != trackedBefore;
+                if (restore && prevFg != 0 && !userChose) GiveBack(prevFg, 350);
             }
             finally
             {
                 if (_pinned != 0) Unpin(_pinned); // after its focus is back, so it never drops below the target
                 _pinned = 0;
-                InputService.SetCursor(prevCursor);
-                dist.NoteCursor(InputService.Cursor() == prevCursor);
-                EndShield(prevFg, ShieldMode.All, shieldStart);
+                // Their own cursor (moved live in a keyboard burst, or after the shield expired) stays where they put it.
+                if (!Ui.ShieldUserMovedMouse)
+                {
+                    InputService.SetCursor(_cursorBack);
+                    dist.NoteCursor(InputService.Cursor() == _cursorBack);
+                }
+                try { EndShield(prevFg, _burstMode, shieldStart); }
+                finally { Ui.Focus.BurstEnd(); }
             }
         }
     }
@@ -154,6 +193,8 @@ public sealed partial class Agent
     /// <summary>Real mouse input inside a keyboard burst: the target must really be in front under the cursor.</summary>
     void BeforeMouse(nint hwnd)
     {
+        // The cursor becomes ours: the user's moves are held from here on, and it goes back to where they had it now.
+        if (Ui.ShieldEscalate(ShieldMode.Full)) { _cursorBack = InputService.Cursor(); _burstMode = ShieldMode.Full; }
         if (_pinned == 0) return;
         Unpin(_pinned);
         _pinned = 0;
@@ -217,16 +258,35 @@ public sealed partial class Agent
         catch (Exception ex) { Host.Log.Error(ex, "burst recovery"); } // recovery must never be the next crash
     }
 
+    /// <summary>Waits until <see cref="Presence.Decide"/> admits a burst: a quiet user, nothing held, no admin window in front.</summary>
     async Task WaitUserIdle(int maxMs, CancellationToken ct)
     {
         var until = Environment.TickCount64 + maxMs;
-        while (Monitor.ActiveWithin(IdleBeforeBurstMs))
+        while (true)
         {
+            var v = Presence.Decide(PresenceNow());
+            if (v.Admission == Admission.Admit) return;
+            if (v.Admission == Admission.Refuse) throw new UcaException(v.Code!, v.Reason, retryable: true);
             if (Environment.TickCount64 > until)
-                throw new UcaException(ErrorCodes.UserActive,
-                    $"this step needs the real cursor/keyboard for a moment, but the user kept typing/moving for {maxMs / 1000}s", retryable: true);
+                throw new UcaException(v.Code!, $"this step needs the real cursor/keyboard for a moment, but {v.Reason} for {maxMs / 1000}s", retryable: true);
             await Task.Delay(100, ct);
         }
+    }
+
+    /// <summary>What the hooks and the desktop say about the user right now (see <see cref="PresenceFacts"/>).</summary>
+    PresenceFacts PresenceNow()
+    {
+        bool onDesktop = WindowService.OnInputDesktop();
+        var fg = WindowService.Foreground();
+        bool elevated = fg != 0 && Windows.Describe(fg)?.Has(WindowFlags.Elevated) == true;
+        // GetAsyncKeyState sees the user's keys only from the same integrity level on the input desktop.
+        if (!onDesktop) Ui.Held.Reset();
+        else if (!elevated) Ui.Held.Reconcile(vk => InputService.IsDown((ushort)vk), WindowService.ButtonsSwapped());
+        // A window switch is activity too (Alt goes up long after the last key press): UCA's target coming to the front
+        // right after it would pass for the user's pick.
+        long now = Environment.TickCount64, idle = Math.Min(now - Monitor.LastInputTick, now - Ui.Focus.LastSwitchTick);
+        return new PresenceFacts(idle, Ui.Held.FirstHeld(), elevated, onDesktop,
+            onDesktop ? Windows.InputHelperVisible() : null);
     }
 
     /// <summary>
@@ -236,9 +296,10 @@ public sealed partial class Agent
     T? InFront<T>(nint hwnd, Func<T> read) where T : class
     {
         // A window hidden to the tray would be shown by bringing it in front, which UCA never does.
-        if (Ui.ControlDisabled || Windows.Describe(hwnd) is { } dw && (dw.Has(WindowFlags.OtherDesktop) || dw.Has(WindowFlags.Hidden)) || !_lease.Wait(2000)) return null;
+        if (Ui.ControlDisabled || Windows.Describe(hwnd) is not { } w || w.Has(WindowFlags.OtherDesktop) || w.Has(WindowFlags.Hidden) || !_lease.Wait(2000)) return null;
         try
         {
+            Ui.Focus.NoteActed(w.Pid); // it comes to the front because of UCA, not the user
             return Foreground(() =>
             {
                 Windows.Activate(hwnd, Input);

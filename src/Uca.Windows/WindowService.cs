@@ -324,8 +324,59 @@ public sealed class WindowService
 
     public static nint Foreground() => GetAncestor(GetForegroundWindow(), GA_ROOT);
 
+    public static bool IsVisible(nint h) => IsWindowVisible(h);
+
+    /// <summary>
+    /// Whether the user's default desktop takes input now. False while locked or on a secure desktop (UAC,
+    /// Ctrl+Alt+Del): OpenInputDesktop is denied from there, and SendInput would reach nothing.
+    /// </summary>
+    public static unsafe bool OnInputDesktop()
+    {
+        var d = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+        if (d == 0) return false;
+        try
+        {
+            char* name = stackalloc char[64];
+            return GetUserObjectInformationW(d, UOI_NAME, name, 64 * sizeof(char), out _)
+                && System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpanFromNullTerminated(name).Equals("Default", StringComparison.OrdinalIgnoreCase);
+        }
+        finally { CloseDesktop(d); }
+    }
+
+    public static bool ButtonsSwapped() => GetSystemMetrics(SM_SWAPBUTTON) != 0;
+
+    /// <summary>
+    /// A visible, uncloaked window through which the user enters text (on-screen or touch keyboard, voice typing, IME
+    /// candidates), named by <see cref="Presence.InputHelperName"/>; null when there is none.
+    /// </summary>
+    public string? InputHelperVisible()
+    {
+        string? found = null;
+        var screen = VirtualScreen();
+        EnumWindows((h, _) =>
+        {
+            if (!IsWindowVisible(h) || DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0) return true;
+            // Parked off-screen or collapsed while unused: not in the user's way.
+            if (!GetWindowRect(h, out var r) || r.Right - r.Left < 8 || r.Bottom - r.Top < 8
+                || r.Right <= screen.X || r.Left >= screen.X + screen.W || r.Bottom <= screen.Y || r.Top >= screen.Y + screen.H) return true;
+            GetWindowThreadProcessId(h, out uint pid);
+            if (pid == _ownPid) return true;
+            string cls = ClassName(h), app = ProcessInfo(pid).Name;
+            // Named with what matched, so a misfire can be told from the message.
+            found = Presence.InputHelperName(cls, app) is { } name ? $"{name} ({cls}, {app})" : null;
+            return found is null;
+        }, 0);
+        return found;
+    }
+
     /// <summary>The live SPI_GETFOREGROUNDLOCKTIMEOUT (ms), or -1: how long user input blocks other apps' focus grabs.</summary>
     public static long ForegroundLockTimeout() => SystemParametersInfoW(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, out var ms, 0) ? ms : -1;
+
+    /// <summary>
+    /// The live SPI_GETACTIVEWINDOWTRACKING (focus follows the mouse). Unknown counts as on: a live cursor would then
+    /// activate the windows it crosses, so the safe answer is to hold it.
+    /// </summary>
+    public static bool ActiveWindowTracking() => !SystemParametersInfoW(SPI_GETACTIVEWINDOWTRACKING, 0, out var on, 0) || on != 0;
 
     public static Rect VirtualScreen() => new(GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
         GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
@@ -488,9 +539,9 @@ public sealed class WindowService
 
     /// <summary>
     /// Starts a resolved plan, then waits for a new (or newly focused) top-level window. Returns null if nothing showed
-    /// up within the timeout.
+    /// up within the timeout, or once <paramref name="keepWaiting"/> says the burst's shield cannot hold any longer.
     /// </summary>
-    public WindowInfo? Launch(LaunchPlan plan, int timeoutMs)
+    public WindowInfo? Launch(LaunchPlan plan, int timeoutMs, Func<bool>? keepWaiting = null)
     {
         var before = new HashSet<long>(List().Select(w => w.Handle));
         var fgBefore = GetForegroundWindow();
@@ -502,7 +553,7 @@ public sealed class WindowService
 
         var sw = Stopwatch.StartNew();
         WindowInfo? fallback = null;
-        while (sw.ElapsedMilliseconds < timeoutMs)
+        while (sw.ElapsedMilliseconds < timeoutMs && keepWaiting?.Invoke() != false)
         {
             Thread.Sleep(50);
             var now = List();

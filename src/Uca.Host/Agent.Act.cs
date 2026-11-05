@@ -448,6 +448,8 @@ public sealed partial class Agent
 
         if (t.Hwnd != 0 && action is not ("window" or "launch") && Windows.IsHung(t.Hwnd))
             throw new UcaException(ErrorCodes.AppHung, $"{t.Window?.Id} {t.Window?.App} is not responding", retryable: true);
+        // Before anything can activate it: the target coming to the front from now on is UCA's doing, not the user's choice.
+        if (t.Window is { } acted) Ui.Focus.NoteActed(acted.Pid);
 
         // ---- background: UI Automation patterns and window messages; no cursor, keyboard or focus involved ----
         switch (action)
@@ -531,7 +533,8 @@ public sealed partial class Agent
                 {
                     idleMs = Environment.TickCount64 - Monitor.LastInputTick;
                     var sw = Stopwatch.StartNew();
-                    var w = Windows.Launch(plan, A.Int(a, "timeoutMs") ?? 15000);
+                    // The wait keeps the shield up, but stops while enough of it is left to give the user's window back.
+                    var w = Windows.Launch(plan, A.Int(a, "timeoutMs") ?? 15000, () => Input.Beat() > ShieldState.WrapUpMs);
                     ms = sw.ElapsedMilliseconds;
                     tookFocus = w is not null && WindowService.Foreground() == (nint)w.Handle;
                     return w;

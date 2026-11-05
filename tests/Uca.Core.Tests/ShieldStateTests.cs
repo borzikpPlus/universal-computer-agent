@@ -8,7 +8,7 @@ sealed class ShieldRig
 {
     public long Now = 1_000;
     public readonly ShieldState S;
-    public ShieldRig() => S = new ShieldState(() => Now);
+    public ShieldRig(bool holdForeign = false) => S = new ShieldState(() => Now) { HoldForeign = holdForeign };
 
     public ShieldDecision Key(uint vk, bool down, InputOrigin o = InputOrigin.Physical, bool sys = false) =>
         S.OnKey(o, down ? (sys ? SysKeyDown : KeyDown) : (sys ? SysKeyUp : KeyUp), vk, vk + 0x100, 0);
@@ -71,7 +71,7 @@ public class ShieldStateTests
     public void KeysOnlyLetsTheMouseThrough()
     {
         var r = new ShieldRig();
-        r.S.Begin(3000, ShieldMode.KeysOnly);
+        r.S.Begin(3000, ShieldMode.Keys);
         Assert.Equal(Pass, r.Mouse(MouseMove));
         Assert.Equal(Pass, r.Mouse(LButtonDown));
         Assert.Equal(Pass, r.Mouse(LButtonUp));
@@ -190,6 +190,131 @@ public class ShieldStateTests
         r.S.Begin(3000);
         Assert.Equal(ShieldDecision.Abort, r.Key(Esc, false));
         Assert.True(r.S.End().Aborted);
+    }
+
+    [Fact]
+    public void GuardEscGoesThroughToTheUsersWindow()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.Keys, ShieldKind.Guard);
+        Assert.Equal(Hold, r.Key(A, true));
+        Assert.Equal(ShieldDecision.Abort, r.Key(Esc, true)); // closes their popup
+        r.Now += 600;
+        Assert.Equal(Pass, r.Key(Esc, true)); // autorepeat
+        Assert.Equal(Pass, r.Key(Esc, false));
+        var end = r.S.End();
+        Assert.True(end.Aborted);
+        Assert.Equal([(KeyDown, A)], Keys(end.Held));
+    }
+
+    [Theory]
+    [InlineData(ShieldMode.KeysAndButtons)]
+    [InlineData(ShieldMode.Full)]
+    public void BurstEscStopsUcaOnlyWithItsRepeatsAndRelease(ShieldMode mode)
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, mode, ShieldKind.Burst);
+        Assert.Equal(Hold, r.Key(A, true));
+        Assert.Equal(ShieldDecision.AbortSwallowed, r.Key(Esc, true));
+        Assert.Equal(Pass, r.Key(A, false)); // the shield is over
+        r.Now += 900; // keyboard delay, then autorepeat: still the same press, after the shield too
+        Assert.Equal(Swallow, r.Key(Esc, true));
+        r.Now += 30;
+        Assert.Equal(Swallow, r.Key(Esc, true));
+        var end = r.S.End();
+        Assert.True(end.Aborted);
+        Assert.Equal([(KeyDown, A), (KeyUp, A)], Keys(end.Held)); // Esc is never replayed
+        r.Now += 30;
+        Assert.Equal(Swallow, r.Key(Esc, false));
+        Assert.Equal(Pass, r.Key(Esc, true)); // the next press is the user's again
+        Assert.Equal(Pass, r.Key(Esc, false));
+    }
+
+    [Fact]
+    public void BurstEscReleaseOfAPressMadeBeforeGoesThrough()
+    {
+        var r = new ShieldRig();
+        Assert.Equal(Pass, r.Key(Esc, true)); // the system saw the press: an up leaves nothing down
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        Assert.Equal(ShieldDecision.Abort, r.Key(Esc, false));
+        Assert.True(r.S.End().Aborted);
+    }
+
+    [Fact]
+    public void BurstSwallowsARepeatOfAnEarlierPressOnceAndLetsItsReleaseThrough()
+    {
+        var r = new ShieldRig();
+        Assert.Equal(Pass, r.Key(Esc, true));
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        Assert.Equal(ShieldDecision.AbortSwallowed, r.Key(Esc, true)); // the repeat would reach the target
+        Assert.Equal(Pass, r.Key(Esc, true));
+        Assert.Equal(Pass, r.Key(Esc, false)); // the system saw the press: it gets its release
+        Assert.True(r.S.End().Aborted);
+    }
+
+    [Fact]
+    public void BurstEscAfterTheLeaseRanOutIsStillSwallowedUntilEnd()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(1000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        r.Now += 1500; // the lease ran out mid-burst or in the wrap-up: the target may have the focus
+        Assert.Equal(Pass, r.Key(A, true));
+        Assert.Equal(ShieldDecision.AbortSwallowed, r.Key(Esc, true));
+        Assert.Equal(Swallow, r.Key(Esc, false));
+        Assert.True(r.S.End().Aborted);
+        Assert.Equal(Pass, r.Key(Esc, true)); // after End it is the user's again
+        Assert.Equal(Pass, r.Key(Esc, false));
+        r.S.Begin(1000, ShieldMode.Keys, ShieldKind.Guard);
+        r.Now += 1500;
+        Assert.Equal(Pass, r.Key(Esc, true)); // a guard's Esc reaches the user's own window
+    }
+
+    [Fact]
+    public void BurstEscWhoseReleaseWasMissedIsNotSwallowedForever()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        Assert.Equal(ShieldDecision.AbortSwallowed, r.Key(Esc, true));
+        r.S.End();
+        r.Now += ShieldState.EscHeldGapMs + 1; // its release never reached the hook (a desktop switch)
+        Assert.Equal(Pass, r.Key(Esc, true));
+        Assert.Equal(Pass, r.Key(Esc, false));
+    }
+
+    [Fact]
+    public void BurstKillSwitchAndInjectedEscAreAsInAGuard()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        Assert.Equal(Pass, r.Key(Esc, true, InputOrigin.UcaMarked));
+        Assert.Equal(Pass, r.Key(Esc, true, InputOrigin.ForeignInjected));
+        Assert.Equal(Hold, r.Key(LCtrl, true));
+        Assert.Equal(Hold, r.Key(LAlt, true, sys: true));
+        Assert.Equal(ShieldDecision.KillSwitch, r.Key(Esc, true, sys: true));
+        Assert.True(r.S.End().Aborted);
+    }
+
+    [Fact]
+    public void BurstHoldsForeignEscOnlyWithTheSwitch()
+    {
+        var r = new ShieldRig(holdForeign: true);
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        Assert.Equal(ShieldDecision.AbortSwallowed, r.Key(Esc, true, InputOrigin.ForeignInjected)); // an on-screen keyboard's Esc
+        Assert.Equal(Swallow, r.Key(Esc, false, InputOrigin.ForeignInjected));
+        Assert.True(r.S.End().Aborted);
+    }
+
+    [Fact]
+    public void AGuardAfterABurstLetsEscThroughAgain()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.KeysAndButtons, ShieldKind.Burst);
+        r.Key(Esc, true);
+        r.Key(Esc, false);
+        r.S.End();
+        r.S.Begin(3000, ShieldMode.Keys, ShieldKind.Guard);
+        Assert.Equal(ShieldDecision.Abort, r.Key(Esc, true));
+        Assert.Equal(Pass, r.Key(Esc, false));
     }
 
     [Theory]
@@ -354,6 +479,249 @@ public class ShieldStateTests
         };
         Assert.Same(held, ShieldState.ForReplay(held, intoUserWindow: true));
         Assert.Equal([KeyUp, MButtonUp, SysKeyUp], ShieldState.ForReplay(held, intoUserWindow: false).Select(e => e.Msg));
+    }
+
+    // ---- Modes ----------------------------------------------------------------------------------------------
+
+    [Fact]
+    public void KeysAndButtonsLeavesTheCursorLiveAndHoldsTheRest()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.KeysAndButtons);
+        Assert.Equal(ShieldDecision.Live, r.Mouse(MouseMove, 1, 1));
+        Assert.Equal(Hold, r.Mouse(LButtonDown, 5, 6));
+        Assert.Equal(Hold, r.Mouse(LButtonUp, 5, 6));
+        Assert.Equal(Hold, r.Mouse(MouseWheel, 7, 8)); // it may follow the focus into the agent's target
+        Assert.Equal(Hold, r.Key(A, true));
+        Assert.Equal(Hold, r.Key(A, false));
+        Assert.True(r.S.UserMovedMouse);
+        Assert.False(r.S.UserClicked);
+        var end = r.S.End();
+        Assert.Equal([LButtonDown, LButtonUp, MouseWheel, KeyDown, KeyUp], end.Held.Select(e => e.Msg));
+    }
+
+    [Fact]
+    public void FullFreezesTheCursorAndNothingGoesLive()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.Full);
+        Assert.Equal(Swallow, r.Mouse(MouseMove));
+        Assert.Equal(Hold, r.Mouse(RButtonDown));
+        Assert.Equal(Hold, r.Key(A, true));
+        Assert.False(r.S.UserMovedMouse);
+        Assert.False(r.S.UserClicked);
+    }
+
+    [Fact]
+    public void KeysModeClickCountsAsTheUsersChoice()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.Keys);
+        Assert.Equal(Pass, r.Mouse(MouseWheel));
+        Assert.True(r.S.UserMovedMouse);
+        Assert.False(r.S.UserClicked);
+        Assert.Equal(Pass, r.Mouse(LButtonDown));
+        Assert.True(r.S.UserClicked);
+    }
+
+    [Fact]
+    public void AfterExpiryTheUsersMouseIsLiveAndCounts()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(1000);
+        r.Now += 1000;
+        Assert.Equal(Pass, r.Key(A, true)); // a live key is not a choice of window
+        Assert.False(r.S.UserClicked);
+        Assert.Equal(Pass, r.Mouse(MouseMove));
+        Assert.True(r.S.UserMovedMouse);
+        Assert.Equal(Pass, r.Mouse(MButtonDown));
+        Assert.True(r.S.UserClicked);
+    }
+
+    [Fact]
+    public void LiveFlagsOnlyCountWhileTheShieldIsOpen()
+    {
+        var r = new ShieldRig();
+        r.Mouse(LButtonDown);
+        r.Mouse(LButtonUp);
+        r.S.Begin(3000, ShieldMode.Keys);
+        Assert.False(r.S.UserClicked); // before Begin
+        r.Mouse(LButtonDown);
+        r.S.End();
+        r.S.Begin(3000, ShieldMode.Keys);
+        Assert.False(r.S.UserClicked); // Begin starts clean
+        Assert.False(r.S.UserMovedMouse);
+        r.S.End();
+        r.Mouse(LButtonUp);
+        r.Mouse(LButtonDown);
+        Assert.False(r.S.UserClicked); // after End
+    }
+
+    [Fact]
+    public void InjectedMouseNeverCountsAsTheUsers()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.Keys);
+        r.Mouse(LButtonDown, o: InputOrigin.UcaMarked);
+        r.Mouse(MouseMove, o: InputOrigin.ForeignInjected);
+        Assert.False(r.S.UserMovedMouse);
+        Assert.False(r.S.UserClicked);
+    }
+
+    [Fact]
+    public void EscalateToFullFreezesTheCursorFromThere()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.KeysAndButtons);
+        Assert.Equal(ShieldDecision.Live, r.Mouse(MouseMove));
+        Assert.True(r.S.UserMovedMouse);
+        Assert.True(r.S.Escalate(ShieldMode.Full));
+        Assert.False(r.S.UserMovedMouse); // the cursor was theirs until now: it goes back to where it is
+        Assert.Equal(Swallow, r.Mouse(MouseMove));
+        Assert.False(r.S.UserMovedMouse);
+        Assert.False(r.S.Escalate(ShieldMode.Full)); // already
+        Assert.False(r.S.Escalate(ShieldMode.Keys)); // never down
+        Assert.Equal(Swallow, r.Mouse(MouseMove));
+        r.S.End();
+        Assert.False(r.S.Escalate(ShieldMode.Full)); // no shield
+    }
+
+    [Theory]
+    [InlineData(true, false, ShieldMode.KeysAndButtons)]
+    [InlineData(true, true, ShieldMode.Full)] // focus follows the mouse: a live cursor would activate windows
+    [InlineData(false, false, ShieldMode.Full)]
+    [InlineData(false, true, ShieldMode.Full)]
+    public void BurstModes(bool keyboard, bool tracking, ShieldMode mode) => Assert.Equal(mode, ShieldState.ForBurst(keyboard, tracking));
+
+    // ---- Heartbeat and cap --------------------------------------------------------------------------------
+
+    [Fact]
+    public void HeartbeatExtendsByTheLease()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000);
+        r.Now += 2000;
+        Assert.Equal(3000, r.S.Heartbeat());
+        r.Now += 2999;
+        Assert.Equal(Hold, r.Key(A, true)); // 4999 ms in: the original lease would have expired
+        r.Now += 1;
+        Assert.Equal(Pass, r.Key(B, true));
+    }
+
+    [Fact]
+    public void HeartbeatsNeverPassTheHardCap()
+    {
+        var r = new ShieldRig();
+        long start = r.Now;
+        r.S.Begin(3000);
+        while (r.Now - start < 7900)
+        {
+            r.Now += 100;
+            Assert.True(r.S.Heartbeat() <= ShieldState.HardCapMs - (r.Now - start));
+        }
+        Assert.Equal(100, r.S.Heartbeat());
+        r.Now += 60;
+        Assert.True(r.S.Heartbeat() < ShieldState.AbortBelowMs); // the agent's next input step aborts here
+        Assert.Equal(Hold, r.Key(A, true));
+        r.Now = start + ShieldState.HardCapMs;
+        Assert.Equal(0, r.S.Heartbeat());
+        Assert.Equal(Pass, r.Key(B, true));
+    }
+
+    [Fact]
+    public void LeaseLongerThanTheCapIsCapped()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(60_000);
+        r.Now += ShieldState.HardCapMs - 1;
+        Assert.Equal(Hold, r.Key(A, true));
+        r.Now += 1;
+        Assert.Equal(Pass, r.Key(B, true));
+    }
+
+    [Fact]
+    public void AnExpiredShieldStaysExpired()
+    {
+        // The user's input has gone through live since: holding again mid-way would split their keystrokes.
+        var r = new ShieldRig();
+        r.S.Begin(1000);
+        r.Now += 1500;
+        Assert.Equal(0, r.S.Heartbeat());
+        Assert.Equal(Pass, r.Key(A, true));
+        Assert.Equal(0, r.S.Heartbeat());
+    }
+
+    [Fact]
+    public void EscEndsItForTheHeartbeatToo()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000);
+        r.Key(Esc, true);
+        Assert.Equal(0, r.S.Heartbeat());
+    }
+
+    [Fact]
+    public void WithoutAShieldTheHeartbeatSaysUnlimited()
+    {
+        var r = new ShieldRig();
+        Assert.Equal(long.MaxValue, r.S.Heartbeat());
+        r.S.Begin(3000);
+        r.S.End();
+        Assert.Equal(long.MaxValue, r.S.Heartbeat());
+    }
+
+    // ---- Foreign injected input (UCA_SHIELD_FOREIGN) --------------------------------------------------------
+
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("true", true)]
+    [InlineData(" ON ", true)]
+    [InlineData("yes", true)]
+    [InlineData("0", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    [InlineData("off", false)]
+    public void ForeignSwitch(string? value, bool on) => Assert.Equal(on, ShieldState.ForeignFromEnv(value));
+
+    [Fact]
+    public void ForeignOnHoldsUnmarkedInjectedInOrderWithPhysical()
+    {
+        long now = 1000;
+        var s = new ShieldState(() => now) { HoldForeign = true };
+        s.Begin(3000);
+        Assert.Equal(Hold, s.OnKey(InputOrigin.ForeignInjected, KeyDown, A, 1, 0));
+        Assert.Equal(Hold, s.OnKey(InputOrigin.Physical, KeyDown, B, 2, 0));
+        Assert.Equal(Hold, s.OnKey(InputOrigin.ForeignInjected, KeyUp, A, 1, 0));
+        Assert.Equal(Hold, s.OnMouse(InputOrigin.ForeignInjected, LButtonDown, 3, 4, 0));
+        Assert.Equal(Swallow, s.OnMouse(InputOrigin.ForeignInjected, MouseMove, 3, 4, 0));
+        Assert.Equal(Pass, s.OnKey(InputOrigin.UcaMarked, KeyDown, A, 1, 0)); // ours (and our replay) always passes
+        Assert.Equal(Pass, s.OnMouse(InputOrigin.UcaMarked, LButtonDown, 3, 4, 0));
+        var end = s.End();
+        Assert.Equal([(KeyDown, A), (KeyDown, B), (KeyUp, A), (LButtonDown, 0u)], Keys(end.Held));
+    }
+
+    [Fact]
+    public void ForeignOnClosesAForeignPressReleasedLive()
+    {
+        long now = 1000;
+        var s = new ShieldState(() => now) { HoldForeign = true };
+        s.Begin(1000);
+        Assert.Equal(Hold, s.OnKey(InputOrigin.ForeignInjected, KeyDown, LCtrl, 5, 0));
+        now += 1500;
+        Assert.Equal(Pass, s.OnKey(InputOrigin.ForeignInjected, KeyUp, LCtrl, 5, 0));
+        var end = s.End();
+        Assert.Equal([(KeyDown, LCtrl), (KeyUp, LCtrl)], Keys(end.Held));
+        Assert.Equal(1, end.Synthesized);
+    }
+
+    [Fact]
+    public void ForeignOffLetsItThroughAsBefore()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000);
+        Assert.Equal(Pass, r.Key(A, true, InputOrigin.ForeignInjected));
+        Assert.Equal(Pass, r.Mouse(LButtonDown, o: InputOrigin.ForeignInjected));
+        Assert.Empty(r.S.End().Held);
     }
 
     [Fact]
