@@ -731,10 +731,13 @@ public sealed partial class Agent
         {
             ct.ThrowIfCancellationRequested();
             var checkedAt = Environment.TickCount64;
-            if (Eval(s, cond)) return;
+            string? undecided = null;
+            // A busy or hung app answers neither yes nor no: keep polling until the wait's own deadline.
+            try { if (Eval(s, cond)) return; }
+            catch (UcaException e) when (e.Code is ErrorCodes.AppBusy or ErrorCodes.AppHung) { undecided = e.Code; }
             long now = Environment.TickCount64, checkMs = now - checkedAt;
             if (now >= deadline)
-                throw new UcaException(ErrorCodes.Timeout, $"condition not met in {timeoutMs}ms: {Format.Clip(cond.GetRawText(), 160)}", retryable: true);
+                throw new UcaException(ErrorCodes.Timeout, $"condition not met in {timeoutMs}ms{(undecided is null ? "" : $" (last check: {undecided})")}: {Format.Clip(cond.GetRawText(), 160)}", retryable: true);
             // Window-level changes wake us immediately; element-level ones are polled — fast at first, when most UIs
             // react, slower in long waits (a chat reply). Each check is work on the app's UI thread (a full search in
             // Telegram takes ~300 ms), so checks never take more than a fifth of its time, wake-ups included.
@@ -795,6 +798,7 @@ public sealed partial class Agent
             if (p.Item == 'e') Uia.Resolve(h, p.ItemId);
             return true;
         }
-        catch (UcaException) { return false; }
+        // Only a vanished window or element is gone; APP_BUSY / APP_HUNG mean "not known yet" and reach WaitFor.
+        catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound) { return false; }
     }
 }

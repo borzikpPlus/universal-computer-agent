@@ -84,7 +84,9 @@ public sealed class ElementRegistry<TEl>
     {
         lock (_lock)
         {
-            var hit = _entries[hitId];
+            // The hit can be gone already: a call abandoned past its deadline may still commit to this window.
+            if (!_entries.TryGetValue(hitId, out var hit))
+                throw new UcaException(ErrorCodes.StaleRef, $"e{id} changed while it was looked up again; call observe");
             _entries.Remove(hitId);
             _idsByRuntime[hit.RuntimeKey] = id;
             hit.Node.Id = id;

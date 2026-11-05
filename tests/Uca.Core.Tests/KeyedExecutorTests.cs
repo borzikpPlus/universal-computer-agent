@@ -116,7 +116,7 @@ public class KeyedExecutorTests
     }
 
     [Fact]
-    public void AQueuedCallPastItsDeadlineTimesOutAndNamesTheCallAhead()
+    public void AQueuedCallPastItsDeadlineFailsBusyAndNamesTheCallAhead()
     {
         var ex = new KeyedExecutor(2, 4, "t");
         var gate = new ManualResetEventSlim();
@@ -124,7 +124,8 @@ public class KeyedExecutorTests
         {
             _ = ex.RunAsync(Win(1, 1), "slow snapshot", Long, () => { gate.Wait(); return 0; });
             var err = Fails(() => ex.Run(Win(1, 1), "find", Short, () => 1));
-            Assert.Equal(ErrorCodes.Timeout, err.Code);
+            Assert.Equal(ErrorCodes.AppBusy, err.Code); // not TIMEOUT: plan conditions read that as "condition false"
+            Assert.True(err.Retryable);
             Assert.Contains("call #1 slow snapshot", err.Message);
             Assert.Equal(0, ex.Stats.Stuck); // nothing ran, so no thread was given up
             Assert.Equal(0, ex.Stats.Quarantined);
@@ -190,22 +191,52 @@ public class KeyedExecutorTests
     }
 
     [Fact]
-    public void AHealthProbeLiftsTheQuarantineEarly()
+    public void AHungAppHoldsOneThreadHoweverOftenItIsRetried()
     {
-        bool healthy = false;
-        var probed = new ConcurrentBag<long>();
-        var ex = new KeyedExecutor(2, 4, "t", healthy: pid => { probed.Add(pid); return Volatile.Read(ref healthy); });
+        // The provider never returns, although the app's UI thread would answer a ping: retries must not drain the pool.
+        var ex = new KeyedExecutor(2, 4, "t");
         var gate = new ManualResetEventSlim();
         try
         {
             Fails(() => ex.Run(Win(1, 9), "snapshot", Short, () => { gate.Wait(); return 0; }));
-            Assert.Equal(ErrorCodes.AppHung, Fails(() => ex.Run(Win(1, 9), "find", Long, () => 1)).Code);
-            Volatile.Write(ref healthy, true);
-            Assert.Equal(1, ex.Run(Win(1, 9), "find", Long, () => 1)); // runs although the hung call is still stuck
-            Assert.Equal(0, ex.Stats.Quarantined);
-            Assert.All(probed, p => Assert.Equal(9, p));
+            for (int i = 0; i < 20; i++)
+            {
+                var sw = Stopwatch.StartNew();
+                var err = Fails(() => ex.Run(Win(1 + i % 3, 9), "find", Short, () => { gate.Wait(); return 0; }));
+                Assert.Equal(ErrorCodes.AppHung, err.Code);
+                Assert.True(sw.ElapsedMilliseconds < 1000); // refused up front, never queued
+            }
+            Assert.Equal(new ExecutorStats(2, 1, 3, 0, 1), ex.Stats);
+            for (int pid = 10; pid < 15; pid++) Assert.Equal(pid, ex.Run(Win(pid, pid), "other app", Long, () => pid));
         }
         finally { gate.Set(); }
+        Eventually(() => ex.Stats == new ExecutorStats(2, 0, 2, 0, 0));
+    }
+
+    [Fact]
+    public void TheQuarantineLastsUntilEveryHungCallOfTheProcessReturns()
+    {
+        var ex = new KeyedExecutor(2, 4, "t");
+        var g1 = new ManualResetEventSlim();
+        var g2 = new ManualResetEventSlim();
+        try
+        {
+            var a = ex.RunAsync(Win(1, 9), "snapshot", Short, () => { g1.Wait(); return 0; });
+            var b = ex.RunAsync(Win(2, 9), "snapshot", Short, () => { g2.Wait(); return 0; }); // its other window
+            Assert.Equal(ErrorCodes.AppHung, Assert.Throws<UcaException>(() => a.GetAwaiter().GetResult()).Code);
+            Assert.Equal(ErrorCodes.AppHung, Assert.Throws<UcaException>(() => b.GetAwaiter().GetResult()).Code);
+            Assert.Equal((2, 1), (ex.Stats.Stuck, ex.Stats.Quarantined));
+
+            g1.Set();
+            Eventually(() => ex.Stats.Stuck == 1);
+            Assert.Equal(1, ex.Stats.Quarantined); // window 2's call is still stuck in the app
+            Assert.Equal(ErrorCodes.AppHung, Fails(() => ex.Run(Win(1, 9), "find", Long, () => 1)).Code);
+
+            g2.Set();
+            Eventually(() => ex.Stats.Quarantined == 0);
+            Assert.Equal(1, ex.Run(Win(1, 9), "find", Long, () => 1));
+        }
+        finally { g1.Set(); g2.Set(); }
     }
 
     [Fact]
@@ -267,8 +298,8 @@ public class KeyedExecutorTests
         var ex = new KeyedExecutor(1, 4, "t");
         var gate = new ManualResetEventSlim();
         var slow = ex.RunAsync(Win(1, 1), "slow", Long, () => { gate.Wait(); return 1; });
-        Assert.Equal(ErrorCodes.Timeout, Fails(() => ex.Run(Win(1, 1), "a", Short, () => 2)).Code);
-        Assert.Equal(ErrorCodes.Timeout, Fails(() => ex.Run(Win(2, 2), "b", Short, () => 3)).Code); // the only worker is busy
+        Assert.Equal(ErrorCodes.AppBusy, Fails(() => ex.Run(Win(1, 1), "a", Short, () => 2)).Code);
+        Assert.Equal(ErrorCodes.AppBusy, Fails(() => ex.Run(Win(2, 2), "b", Short, () => 3)).Code); // the only worker is busy
         gate.Set();
         Assert.Equal(1, await slow);
         Assert.Equal(4, ex.Run(Win(1, 1), "again", Long, () => 4));

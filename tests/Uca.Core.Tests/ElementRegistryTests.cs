@@ -90,7 +90,7 @@ public class ElementRegistryTests
     {
         var r = new ElementRegistry<string>();
         r.Register("k", "a", Node());
-        Assert.Throws<KeyNotFoundException>(() => r.Rebind(1, 7));
+        Assert.Equal(ErrorCodes.StaleRef, Assert.Throws<UcaException>(() => r.Rebind(1, 7)).Code);
         Assert.NotNull(r.Get(1));
     }
 
