@@ -250,6 +250,10 @@ public class GateBypassTests
     [InlineData("C:\\Program Files\\Git\\cmd\\git.exe", "-c core.hooksPath=C:\\x commit -m x")]
     [InlineData("explorer", "C:\\Users\\me\\run.bat")]
     [InlineData("C:\\Windows\\explorer.exe", "\"C:\\My Dir\\setup.msi\"")]
+    [InlineData("explorer", "steam://install/440")]
+    [InlineData("explorer", "ms-settings:windowsupdate-action")]
+    [InlineData("C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\WindowsTerminal.exe", "cmd /c del C:\\x")]
+    [InlineData("C:\\Program Files\\Git\\git-bash.exe", "-c \"rm -rf ~\"")]
     public void ShellsWithArgumentsAsk(string app, string args) => Assert.Equal(Kinds.Command, V("launch", app: null, text: args, launch: app).Kind);
 
     [Theory]
@@ -272,6 +276,8 @@ public class GateBypassTests
     [InlineData("git", null)]
     [InlineData("explorer", "C:\\Users\\me\\Documents")] // a folder
     [InlineData("C:\\Windows\\explorer.exe", "\"C:\\My Dir\\report.pdf\"")] // a document
+    [InlineData("explorer", "https://example.com")] // a web page, as when launched directly
+    [InlineData("explorer", "/select,C:\\x\\run.bat")] // only selects the file
     public void EverydayLaunchStaysAutomatic(string what, string? args) => Assert.Equal(Risk.R2, V("launch", app: null, text: args, launch: what).Risk);
 
     [Fact]
