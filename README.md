@@ -9,7 +9,7 @@ dotnet build src\Uca.Host -c Release
 src\Uca.Host\bin\Release\net10.0-windows10.0.26100.0\uca.exe install
 ```
 
-`install` копирует сборку в `%LOCALAPPDATA%\UCA\bin`, регистрирует native host `com.uca.bridge` для Firefox/Chrome/Edge/Brave (HKCU) и MCP-сервер `uca` в Claude Code (user scope). Новые сессии Claude Code увидят инструменты `mcp__uca__*`. Откат: `uca uninstall`.
+`install` копирует сборку в `%LOCALAPPDATA%\UCA\bin`, регистрирует native host `com.uca.bridge` для Firefox/Chrome/Edge/Brave (HKCU) и MCP-сервер `uca` в Claude Code (user scope). Новые сессии Claude Code увидят инструменты `mcp__uca__*`. Откат: `uca uninstall`. Предыдущая установленная версия сохраняется в `%LOCALAPPDATA%\UCA\bin.prev`; вернуть её: `uca install --rollback`.
 
 Расширение браузера (один раз):
 - Chrome / Edge / Brave: `chrome://extensions` → режим разработчика → «Загрузить распакованное» → `%LOCALAPPDATA%\UCA\bin\extension`.

@@ -28,6 +28,7 @@ internal static class Native
     [DllImport("user32.dll")] public static extern bool IsHungAppWindow(nint hwnd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
     [DllImport("user32.dll")] public static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(nint hwnd);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(nint hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(nint hwnd, int cmd);

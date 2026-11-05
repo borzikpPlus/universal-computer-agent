@@ -55,7 +55,7 @@ static class Program
                 "stop" => Stop(),
                 "bench" => Bench.Run(args.Skip(1).ToArray()),
                 "dev" => Dev.Run(args.Skip(1).ToArray()),
-                "install" => Install.Run(),
+                "install" => Install.Run(args.Skip(1).ToArray()),
                 "log" => Report.RunLog(args.Skip(1).ToArray()),
                 "report" => Report.RunReport(args.Skip(1).ToArray()),
                 "uninstall" => Install.Uninstall(),
@@ -71,14 +71,14 @@ static class Program
 
     static int Usage()
     {
-        Console.Error.WriteLine("uca [daemon|mcp|stdio|stop|install|uninstall|log|report [days]|bench|dev]");
+        Console.Error.WriteLine("uca [daemon|mcp|stdio|stop|install [--rollback]|uninstall|log|report [days]|bench|dev]");
         return 2;
     }
 
     /// <summary>Self-contained server on stdio (tests, or when the daemon split is unwanted).</summary>
     static int RunStdio()
     {
-        using var agent = new Agent(Paths.Data);
+        using var agent = new Agent(Paths.Data, burstOnDisk: false);
         var session = new Session();
         var transport = new StdioServerTransport("uca", NullLoggerFactory.Instance);
         var server = McpServer.Create(transport, McpTools.Options(agent, session), NullLoggerFactory.Instance);
@@ -111,6 +111,12 @@ static class Daemon
         stop.Reset(); // a stop request aimed at the previous daemon (still signalled during updates) is not for us
         using var cts = new CancellationTokenSource();
         using var agent = new Agent(Paths.Data);
+        agent.RecoverBurst(); // only the mutex owner: nobody else can be mid-burst now
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            if (e.ExceptionObject is Exception ex) Log.Error(ex, "unhandled");
+            agent.AfterCrash();
+        };
         agent.Ui.ExitRequested += () =>
         {
             try { File.WriteAllText(Paths.ExitFlag, DateTime.Now.ToString("O")); } catch (IOException) { }

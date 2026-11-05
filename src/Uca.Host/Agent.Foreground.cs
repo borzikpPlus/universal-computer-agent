@@ -63,7 +63,7 @@ public sealed partial class Agent
     T Quietly<T>(Func<T> body)
     {
         var user = UserWindow();
-        bool pinned = user != 0 && Windows.PinOnTop(user);
+        bool pinned = user != 0 && Pin(user);
         Ui.ShieldBegin(3000, keysOnly: true);
         try { return body(); }
         finally
@@ -71,7 +71,7 @@ public sealed partial class Agent
             // Some providers activate a moment after returning: watch briefly before letting the user's keys through.
             for (int i = 0; i < 4 && WindowService.Foreground() == user; i++) Thread.Sleep(20);
             if (user != 0 && WindowService.Foreground() != user) GiveBack(user, 0);
-            if (pinned) WindowService.Unpin(user);
+            if (pinned) Unpin(user);
             // Invisible to the user and their Esc reaches their own app: it closes their popup, it does not stop UCA.
             EndShield(user, honourEsc: false);
         }
@@ -105,7 +105,7 @@ public sealed partial class Agent
         try
         {
             Input.BeginAction();
-            _pinned = keyboard && restore && prevFg != 0 && Windows.PinOnTop(prevFg) ? prevFg : 0;
+            _pinned = keyboard && restore && prevFg != 0 && Pin(prevFg) ? prevFg : 0;
             return await body();
         }
         finally
@@ -116,7 +116,7 @@ public sealed partial class Agent
             }
             finally
             {
-                if (_pinned != 0) WindowService.Unpin(_pinned); // after its focus is back, so it never drops below the target
+                if (_pinned != 0) Unpin(_pinned); // after its focus is back, so it never drops below the target
                 _pinned = 0;
                 InputService.SetCursor(prevCursor);
                 EndShield(prevFg);
@@ -132,9 +132,65 @@ public sealed partial class Agent
     void BeforeMouse(nint hwnd)
     {
         if (_pinned == 0) return;
-        WindowService.Unpin(_pinned);
+        Unpin(_pinned);
         _pinned = 0;
         WindowService.Raise(hwnd);
+    }
+
+    /// <summary>
+    /// Pins the user's window on top, noted in the burst record first so a crash cannot leave it TOPMOST. A window
+    /// already topmost is the user's own choice: never pinned, so never unpinned either.
+    /// </summary>
+    bool Pin(nint h)
+    {
+        if (Windows.Describe(h) is not { } w || w.Has(WindowFlags.Topmost)) return false;
+        Burst.Pin(h, w.Pid);
+        if (Windows.PinOnTop(h, w)) return true;
+        Burst.Unpin(h);
+        return false;
+    }
+
+    void Unpin(nint h)
+    {
+        WindowService.Unpin(h);
+        Burst.Unpin(h);
+    }
+
+    /// <summary>
+    /// On daemon start: undoes what a crashed predecessor left behind (pinned window, keys down) and tells the user
+    /// once if their clipboard was swapped for the agent's text, which cannot be brought back.
+    /// </summary>
+    public void RecoverBurst()
+    {
+        if (_burstFile is null) return;
+        var left = BurstRecord.Load(_burstFile);
+        if (left.IsEmpty) return;
+        Host.Log.Write($"recovering after a crash mid-burst: {left.Serialize().ReplaceLineEndings("; ")}");
+        ReleaseBurst(left, notify: true);
+    }
+
+    /// <summary>Unhandled exception: the process is going down, undo what can be undone while it still runs.</summary>
+    public void AfterCrash() => ReleaseBurst(Burst.State, notify: false);
+
+    /// <summary>
+    /// Unpins and releases what the record names (judged by <see cref="BurstRecovery"/>). Without a tray to tell the
+    /// user (shutdown, crash), the clipboard part stays recorded for the next start.
+    /// </summary>
+    void ReleaseBurst(BurstState s, bool notify)
+    {
+        if (s.IsEmpty) return;
+        try
+        {
+            var plan = BurstRecovery.Plan(s, h => Windows.Describe((nint)h)?.Pid, h => Windows.Describe((nint)h)?.Has(WindowFlags.Topmost) == true,
+                InputService.IsDown);
+            if (plan.Unpin != 0) WindowService.Unpin((nint)plan.Unpin);
+            foreach (var vk in plan.KeyUps)
+                try { Input.Release(vk); } catch (UcaException) { /* secure desktop: nothing more to do */ }
+            if (plan.ClipboardNote && notify)
+                Ui.Notify("UCA", "UCA перезапустился посреди вставки текста: в буфере обмена может быть текст агента вместо вашего.");
+            Burst.Set(notify ? BurstState.None : s.Leftover);
+        }
+        catch (Exception ex) { Host.Log.Error(ex, "burst recovery"); } // recovery must never be the next crash
     }
 
     async Task WaitUserIdle(int maxMs, CancellationToken ct)

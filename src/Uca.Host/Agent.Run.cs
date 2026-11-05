@@ -72,7 +72,7 @@ public sealed partial class Agent
         if (rc.Assigned.Count > 0)
             rc.Out.Append("vars: ").Append(string.Join(", ", rc.Assigned.Select(k => $"{k}=\"{Format.Fence(Format.Clip(rc.Vars[k], 60))}\""))).Append('\n');
         rc.Out.Append(await Effects(s, ct));
-        return head + rc.Out + Delta(s);
+        return head + rc.Out + SafeDelta(s);
     }
 
     /// <summary>Returns false when execution must stop (failure with stopOnError, or the user took over).</summary>

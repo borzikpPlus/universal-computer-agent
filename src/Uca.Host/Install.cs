@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
+using Uca.Core;
 
 namespace Uca.Host;
 
@@ -24,23 +25,47 @@ static class Install
         @"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\" + HostName,
     ];
 
-    public static int Run()
+    /// <summary>`install --rollback`: bin.prev (the version before the last install) goes back into bin.</summary>
+    public static int Run(string[] args)
     {
         bool own = ConsoleWindow.Ensure(); // a GUI-subsystem exe: without this, a terminal shows none of the output below
+        bool rollback = args.Contains("--rollback", StringComparer.OrdinalIgnoreCase);
         var bin = Path.Combine(Paths.Data, "bin");
-        var exe = Path.Combine(bin, "uca.exe");
+        var exe = Path.Combine(bin, BinStore.Exe);
         var src = AppContext.BaseDirectory.TrimEnd('\\');
         // Run from the installed copy itself: copying a folder onto itself would rename its own files away.
         bool inPlace = string.Equals(Path.GetFullPath(src), Path.GetFullPath(bin), StringComparison.OrdinalIgnoreCase);
         Directory.CreateDirectory(Paths.Data);
         File.WriteAllText(Paths.UpdatingFlag, DateTime.Now.ToString("O"));
+        bool restored = false, kept = false;
         try
         {
             Program.Stop();
-            if (!inPlace) CopyDir(src, bin);
+            if (rollback) restored = BinStore.Rollback(bin);
+            else if (!inPlace)
+            {
+                // The version being replaced worked well enough to be installed: keep it for `install --rollback`.
+                if (BinStore.ShouldKeepPrevious(src, bin))
+                    try { BinStore.KeepPrevious(bin); kept = true; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // The snapshot is a safety net, not the install: go ahead without it.
+                        Console.WriteLine($"warning: previous version not kept ({ex.Message}); `install --rollback` may have nothing to restore");
+                    }
+                BinStore.Mirror(src, bin, prune: false);
+            }
         }
         finally { File.Delete(Paths.UpdatingFlag); }
-        Console.WriteLine(inPlace ? $"already in {bin}: files kept, registrations renewed" : $"copied to {bin}");
+        if (rollback && !restored)
+        {
+            Console.WriteLine($"nothing to roll back to: no complete previous version in {BinStore.Prev(bin)}");
+            Pause(own);
+            return 1;
+        }
+        // Registrations are renewed below either way: the restored extension may carry another manifest key.
+        Console.WriteLine(rollback ? $"rolled back: {BinStore.Prev(bin)} restored into {bin}"
+                        : inPlace ? $"already in {bin}: files kept, registrations renewed"
+                        : $"copied to {bin}" + (kept ? $" (previous version kept in {BinStore.Prev(bin)})" : ""));
 
         var ext = Path.Combine(bin, "extension");
         var chromiumId = ChromiumId(Path.Combine(ext, "manifest.json"));
@@ -112,25 +137,6 @@ static class Install
 
     static void WriteJson(string path, object o) =>
         File.WriteAllText(path, JsonSerializer.Serialize(o, new JsonSerializerOptions { WriteIndented = true }));
-
-    /// <summary>Files held open by a running native host are renamed aside (Windows allows that) and replaced.</summary>
-    static void CopyDir(string from, string to)
-    {
-        Directory.CreateDirectory(to);
-        foreach (var old in Directory.EnumerateFiles(to, "*.old-*", SearchOption.AllDirectories))
-            try { File.Delete(old); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-        foreach (var src in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
-        {
-            var dst = Path.Combine(to, Path.GetRelativePath(from, src));
-            Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
-            try { File.Copy(src, dst, overwrite: true); }
-            catch (IOException)
-            {
-                File.Move(dst, dst + ".old-" + DateTime.Now.Ticks);
-                File.Copy(src, dst);
-            }
-        }
-    }
 
     static (bool Ok, string Output) Claude(string args, bool quiet = false)
     {

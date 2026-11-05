@@ -20,7 +20,7 @@ public sealed partial class Agent
     public async Task<string> Act(Session s, JsonElement a, CancellationToken ct)
     {
         var line = await ActCore(s, a, leaseHeld: false, ct);
-        return line + "\n" + await Effects(s, ct) + Delta(s);
+        return line + "\n" + await Effects(s, ct) + SafeDelta(s);
     }
 
     async Task<string> ActCore(Session s, JsonElement a, bool leaseHeld, CancellationToken ct)

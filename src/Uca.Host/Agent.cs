@@ -84,11 +84,17 @@ public sealed partial class Agent : IDisposable
     public UiThread Ui { get; }
     public Journal Journal { get; }
     public PolicyStore Policy { get; }
+    /// <summary>What the current burst changed outside UCA, on disk so a crash can be undone (see RecoverBurst).</summary>
+    public BurstRecord Burst { get; }
+    readonly string? _burstFile;
     readonly SemaphoreSlim _lease = new(1, 1);
 
-    public Agent(string dataDir)
+    /// <param name="burstOnDisk">False outside the daemon: burst.txt is the daemon's, a second writer would overwrite it.</param>
+    public Agent(string dataDir, bool burstOnDisk = true)
     {
-        Input = new InputService(Monitor);
+        _burstFile = burstOnDisk ? Path.Combine(dataDir, "burst.txt") : null;
+        Burst = new BurstRecord(_burstFile);
+        Input = new InputService(Monitor) { Burst = Burst };
         Windows.Persist(Path.Combine(dataDir, "window-ids.json"));
         Browser.Persist(Path.Combine(dataDir, "tab-next.txt"));
         Journal = new Journal(Path.Combine(dataDir, "journal"));
@@ -108,6 +114,7 @@ public sealed partial class Agent : IDisposable
 
     public void Dispose()
     {
+        ReleaseBurst(Burst.State, notify: false); // a session may still be mid-burst while the daemon shuts down
         Policy.Dispose();
         Ui.Dispose();
         Journal.Dispose();
