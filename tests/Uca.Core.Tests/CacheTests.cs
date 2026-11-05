@@ -104,32 +104,80 @@ public class SnapshotPolicyTests
     public void SettledWindowReSettlesOnlyOnCollapse(int settled, int nodes, bool needs) =>
         Assert.Equal(needs, SnapshotPolicy.NeedsSettle(settled, nodes));
 
-    /// <summary>The settle loop of UiaService.SnapshotSettled, replayed against scripted read results.</summary>
-    static int Reads(ReuseSafeCache<nint, int> settled, nint hwnd, long pid, params int[] reads)
+    static SettleRead Full(int n) => new(n, false);
+    static SettleRead Vis(int n) => new(n, true);
+
+    /// <summary>Runs the production settle loop against scripted reads; re-reads are full reads, as in UiaService.</summary>
+    static (int Pauses, SettleRead Used, SettleRead? Remember) Settle(SettleRead? settled, SettleRead first, params int[] rereads)
     {
-        int? known = settled.TryGet(hwnd, pid, out var n) ? n : null;
-        int i = 0, count = reads[0];
-        while (i < 4 && i + 1 < reads.Length && SnapshotPolicy.NeedsSettle(known, count)) count = reads[++i];
-        settled.Set(hwnd, pid, count);
-        return i; // re-reads, each after a 250 ms sleep
+        int pauses = 0, next = 0;
+        var (tree, remember) = SnapshotPolicy.Settle(settled, first, r => r, () => Full(rereads[next++]), () => pauses++);
+        return (pauses, tree, remember);
     }
 
     [Fact]
-    public void SettleLoopRunsOnFirstContactAndCollapseOnly()
+    public void FirstContactSettlesWhileTheTreeIsBuilt()
     {
-        var settled = new ReuseSafeCache<nint, int>();
-        Assert.Equal(2, Reads(settled, 5, 10, 12, 40, 900)); // first contact: tree still being built
-        Assert.Equal(0, Reads(settled, 5, 10, 880));          // re-observe: no sleeps
-        Assert.Equal(0, Reads(settled, 5, 10, 600));
-        Assert.Equal(1, Reads(settled, 5, 10, 20, 700));      // collapsed below a quarter of 600: rebuilt
-        Assert.Equal(1, Reads(settled, 5, 20, 20, 700));      // handle reused by another process: first contact again
+        var (pauses, used, remember) = Settle(null, Full(10), 12, 40, 900);
+        Assert.Equal(3, pauses);
+        Assert.Equal(Full(900), used);
+        Assert.Equal(Full(900), remember);
+    }
+
+    [Fact]
+    public void ReObserveOfASettledWindowDoesNotSleep()
+    {
+        Assert.Equal((0, Full(880), (SettleRead?)Full(880)), Settle(Full(900), Full(880)));
+        Assert.Equal(0, Settle(Full(900), Full(600)).Pauses);
+    }
+
+    [Fact]
+    public void VisibleWalkIsNotComparedWithAFullReadBaseline()
+    {
+        // Settled at 5000 by a full read; the visible walk of the same big window sees 600: not a collapse.
+        var (pauses, _, remember) = Settle(Full(5000), Vis(600));
+        Assert.Equal(0, pauses);
+        Assert.Equal(Vis(600), remember);
+        // The next visible walk is compared with that one.
+        Assert.Equal(0, Settle(remember, Vis(580)).Pauses);
+        Assert.Equal(1, Settle(remember, Vis(20), 700).Pauses);
+    }
+
+    [Fact]
+    public void CollapseIsRebuilt()
+    {
+        var (pauses, used, remember) = Settle(Full(600), Full(20), 700);
+        Assert.Equal(1, pauses);
+        Assert.Equal(Full(700), used);
+        Assert.Equal(Full(700), remember);
+    }
+
+    [Fact]
+    public void FailedRecoveryKeepsTheBaseline()
+    {
+        var baseline = Full(800);
+        var (pauses, used, remember) = Settle(baseline, Full(5), 5, 5, 5, 5);
+        Assert.Equal(SnapshotPolicy.MaxSettleRereads, pauses);
+        Assert.Equal(Full(5), used);
+        Assert.Null(remember); // the collapsed count must not become the new baseline
+        Assert.Equal(SnapshotPolicy.MaxSettleRereads, Settle(baseline, Full(5), 5, 5, 5, 900).Pauses); // so the next observe tries again
+    }
+
+    [Fact]
+    public void StableSmallerTreeStopsAfterOneSleep()
+    {
+        // Heavy page to a light one: 3000 to 400 looks like a collapse, but the re-read returns 400 again.
+        var (pauses, _, remember) = Settle(Full(3000), Full(400), 400, 400, 400, 400);
+        Assert.Equal(1, pauses);
+        Assert.Equal(Full(400), remember);
     }
 
     [Fact]
     public void PersistentlySmallTreeSleepsOnce()
     {
-        var settled = new ReuseSafeCache<nint, int>();
-        Assert.Equal(4, Reads(settled, 9, 1, 30, 30, 30, 30, 30));
-        Assert.Equal(0, Reads(settled, 9, 1, 30));
+        var (pauses, _, remember) = Settle(null, Full(30), 30, 30, 30, 30);
+        Assert.Equal(4, pauses);
+        Assert.Equal(Full(30), remember); // a never-settled window remembers what it has
+        Assert.Equal(0, Settle(remember, Full(30)).Pauses);
     }
 }

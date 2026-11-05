@@ -108,13 +108,16 @@ public sealed class UiaService
 
     // Keyed by (HWND, owner PID): a handle value reused by another app starts over instead of inheriting the plan.
     readonly ReuseSafeCache<nint, (WalkPlan Plan, long FullMs)> _walks = new(64);
-    readonly ReuseSafeCache<nint, int> _settled = new(64); // Chromium/Electron: node count of the last settled read
+    readonly ReuseSafeCache<nint, SettleRead> _settled = new(64); // Chromium/Electron: the last settled read
 
     static long Owner(nint hwnd)
     {
         Native.GetWindowThreadProcessId(hwnd, out uint pid);
         return pid;
     }
+
+    /// <summary>After a read: the window still exists with the same owner, so a Forget did not run meanwhile.</summary>
+    static bool StillOwned(nint hwnd, long pid) => pid != 0 && Owner(hwnd) == pid;
 
     static bool Alive(nint hwnd) => Native.IsWindow(hwnd);
 
@@ -131,9 +134,12 @@ public sealed class UiaService
     /// descending only into what intersects the window. First sight returns its full read; a big slow tree is
     /// measured against the visible walk on the next read, so first contact never pays for three reads.
     /// </summary>
-    public ElementNode SnapshotAuto(nint hwnd, Rect viewport)
+    public ElementNode SnapshotAuto(nint hwnd, Rect viewport) => SnapshotAuto(hwnd, viewport, out _);
+
+    ElementNode SnapshotAuto(nint hwnd, Rect viewport, out bool visible)
     {
         long pid = Owner(hwnd);
+        visible = true;
         if (!_walks.TryGet(hwnd, pid, out var walk))
         {
             if (Native.ClassName(hwnd).StartsWith("Qt", StringComparison.Ordinal))
@@ -145,40 +151,41 @@ public sealed class UiaService
             }
             var sw = Stopwatch.StartNew();
             var full = Snapshot(hwnd);
-            _walks.Set(hwnd, pid, (SnapshotPolicy.AfterFirstRead(sw.ElapsedMilliseconds, Count(full)), sw.ElapsedMilliseconds), Alive);
+            if (StillOwned(hwnd, pid))
+                _walks.Set(hwnd, pid, (SnapshotPolicy.AfterFirstRead(sw.ElapsedMilliseconds, Count(full)), sw.ElapsedMilliseconds), Alive);
+            visible = false;
             return full;
         }
         if (walk.Plan == WalkPlan.Visible) return SnapshotBounded(hwnd, 6000, viewport);
+        visible = false;
         if (walk.Plan == WalkPlan.Full) return Snapshot(hwnd);
 
         var probe = Stopwatch.StartNew();
         var vis = SnapshotBounded(hwnd, 6000, viewport);
         var plan = SnapshotPolicy.AfterProbe(walk.FullMs, probe.ElapsedMilliseconds);
-        _walks.Set(hwnd, pid, (plan, walk.FullMs), Alive);
-        return plan == WalkPlan.Visible ? vis : Snapshot(hwnd); // re-read so the element registry matches the tree we return
+        if (StillOwned(hwnd, pid)) _walks.Set(hwnd, pid, (plan, walk.FullMs), Alive);
+        visible = plan == WalkPlan.Visible;
+        return visible ? vis : Snapshot(hwnd); // re-read so the element registry matches the tree we return
     }
 
     /// <summary>
     /// Snapshot that copes with Chromium/Electron lazily building their accessibility tree on first UIA contact:
     /// a suspiciously small tree is re-read a few times. A settled window is remembered with its node count, so
     /// re-observing it does not sleep, unless its tree fell below a quarter of that count: Chromium's
-    /// AutoDisableAccessibility tore it down, and it is rebuilt like on first contact.
+    /// AutoDisableAccessibility tore it down, and it is rebuilt like on first contact. Full reads and visible
+    /// walks are compared only with their own kind (see <see cref="SnapshotPolicy.Settle"/>).
     /// </summary>
     public ElementNode SnapshotSettled(nint hwnd, string windowClass, Rect? viewport = null)
     {
-        var root = viewport is { } v ? SnapshotAuto(hwnd, v) : Snapshot(hwnd);
-        if (!windowClass.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal)) return root;
         long pid = Owner(hwnd);
-        int? settled = _settled.TryGet(hwnd, pid, out var n) ? n : null;
-        int count = Count(root);
-        for (int i = 0; i < 4 && SnapshotPolicy.NeedsSettle(settled, count); i++)
-        {
-            Thread.Sleep(250);
-            root = Snapshot(hwnd);
-            count = Count(root);
-        }
-        _settled.Set(hwnd, pid, count, Alive);
-        return root;
+        bool visible = false;
+        var root = viewport is { } v ? SnapshotAuto(hwnd, v, out visible) : Snapshot(hwnd);
+        if (!windowClass.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal)) return root;
+        SettleRead? settled = _settled.TryGet(hwnd, pid, out var s) ? s : null;
+        var (tree, remember) = SnapshotPolicy.Settle<(ElementNode Root, bool Visible)>(settled, (root, visible),
+            t => new SettleRead(Count(t.Root), t.Visible), () => (Snapshot(hwnd), false), () => Thread.Sleep(250));
+        if (remember is { } r && StillOwned(hwnd, pid)) _settled.Set(hwnd, pid, r, Alive);
+        return tree.Root;
     }
 
     /// <summary>Alternative for huge trees: breadth-first, one round trip per container, stops at a node budget.</summary>
