@@ -98,6 +98,9 @@ public sealed partial class Agent
         if (Ui.ControlDisabled)
             throw new UcaException(ErrorCodes.Disabled, "the user disabled computer control (tray / Ctrl+Alt+Esc); ask them to re-enable");
         if (_userStopped) throw new UcaException(ErrorCodes.PausedByUser, "the user pressed Esc; action not started. Wait for the user or ask them.");
+        // An approved act is re-checked here, after the idle wait and right before any input: the check ActCore made
+        // before Perform is up to 90 s old by now (keep this order: _recheck).
+        if (_recheck is { } recheck) await recheck();
         bool restore = !keepFocus; // the user may be watching without touching anything: always give their window back
         var prevFg = UserWindow();
         var prevCursor = InputService.Cursor();

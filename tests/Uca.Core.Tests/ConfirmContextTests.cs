@@ -43,6 +43,25 @@ public class ConfirmContextTests
     }
 
     [Fact]
+    public void StaleMessageNamesNoAddress()
+    {
+        // The message is journaled: fragments carry chat ids and OAuth tokens.
+        var why = ConfirmContext.Stale(WebTg, WebTg, "https://ex.com/cb#access_token=SECRET1", "https://ex.com/cb#access_token=SECRET2");
+        Assert.NotNull(why);
+        Assert.DoesNotContain("SECRET", why);
+        Assert.DoesNotContain("/cb", why);
+    }
+
+    [Theory]
+    [InlineData("Telegram", "telegram", true)]
+    [InlineData("(3) WhatsApp", "whatsapp.root", true)]
+    [InlineData("", "telegram", true)]
+    [InlineData("#general | Коллега - Discord", "discord", false)]
+    [InlineData("Коллега – Telegram", "firefox", false)]
+    public void TitleWithoutTheChatIsRecognised(string title, string app, bool justApp) =>
+        Assert.Equal(justApp, ConfirmContext.TitleIsJustTheApp(title, app));
+
+    [Fact]
     public void QueryChangeIsStaleButNotShown()
     {
         // watch?v=A and watch?v=B are different videos; the dialog shows only that a query exists.

@@ -38,7 +38,7 @@ public sealed partial class Agent
         string? app = null;
         var risk = Risk.R1;
         Ui.SetBusy(true);
-        (_approved, _approvedOnFocus) = (null, false);
+        (_approved, _approvedOnFocus, _recheck) = (null, false, null);
         try
         {
             var target = A.Str(a, "target");
@@ -65,7 +65,11 @@ public sealed partial class Agent
                     $"{action} on a bare window would press its centre unjudged; use an element ref (observe {t.Window?.Id}) or at:[x,y]");
             // A drag that ends on the element it started from is a press+release on it: judge it as a click.
             risk = await Gate(s, action == "drag" && DragEndsOnSource(a, t) ? "click" : action, a, t, ct);
-            if (_approved is { } ok) Recheck(ok, t);
+            if (_approved is { } ok)
+            {
+                Recheck(ok, t); // the background (pattern) paths act right away
+                _recheck = () => { Recheck(ok, t); return Task.CompletedTask; }; // a burst first waits for the user to go idle
+            }
             var (via, extra) = await Perform(s, action, a, t, risk, ct);
             if (_userStopped) extra += " (the user pressed Esc during this step: stop and ask them)";
             if (A.Obj(a, "expect") is { } exp)
@@ -86,6 +90,7 @@ public sealed partial class Agent
         }
         finally
         {
+            _recheck = null;
             Input.EndAction();
             Ui.SetBusy(false);
             if (!leaseHeld)
@@ -298,6 +303,11 @@ public sealed partial class Agent
     string? _approvedUrl;
     /// <summary>The approval named the element that had the focus: the burst checks it still has it (GuardFocus).</summary>
     bool _approvedOnFocus;
+    /// <summary>
+    /// The re-check of an approved act, run again by ForegroundAsync after its wait for the user to go idle (up to 90 s,
+    /// and the approving click itself is activity): the chat or tab may have been switched meanwhile.
+    /// </summary>
+    Func<Task>? _recheck;
 
     /// <summary>
     /// Right before Perform, after a dialog: the window, its page and the element are read again and must still be
@@ -346,8 +356,11 @@ public sealed partial class Agent
         if (approved == Risk.R3)
         {
             // Approved on the element that had the focus then: it must still have it, or the keys go somewhere unseen.
-            if (_approved is { } ok && _approvedOnFocus && !focusMoved && Uia.FocusedElement(out _) is { } now)
-                ThrowIfStale(ConfirmContext.Stale(ok, ok with { Role = now.Role, Name = now.Name, TargetIsPassword = now.Has(ElementFlags.Password) }),
+            // An unreadable focus counts as changed.
+            if (_approved is { } ok && _approvedOnFocus && !focusMoved)
+                ThrowIfStale(Uia.FocusedElement(out _) is { } now
+                        ? ConfirmContext.Stale(ok, ok with { Role = now.Role, Name = now.Name, TargetIsPassword = now.Has(ElementFlags.Password) })
+                        : "the focused element could not be read",
                     t.Window?.Id ?? t.Label);
             return;
         }
@@ -407,7 +420,10 @@ public sealed partial class Agent
         }
         if (ctx.Keys is not null) details.Append("Клавиши: ").Append(ctx.Keys).Append('\n');
         if (fieldValue is { Length: > 0 } fv) details.Append("В поле сейчас: «").Append(Format.ClipBlock(fv, 300, 6)).Append("»\n");
-        if (ctx.Launch is null) details.Append("Перед действием UCA сверит окно и цель ещё раз: если они сменятся, ничего не будет сделано.\n");
+        if (ctx.Launch is null)
+            details.Append(ConfirmContext.TitleIsJustTheApp(ctx.WindowTitle, ctx.App)
+                ? "Открытый чат UCA не видит в заголовке окна и не сверит: проверьте получателя сами.\n"
+                : "Перед действием UCA сверит окно и цель ещё раз: если они сменятся, ничего не будет сделано.\n");
 
         var answer = await Ui.ConfirmAsync($"Агент хочет выполнить: {ctx.Action} {Format.Clip(ctx.Name ?? ctx.Keys ?? ctx.Launch ?? "", 40)}",
             details.ToString(), TimeSpan.FromMinutes(5), ct);

@@ -19,8 +19,9 @@ public static partial class ConfirmContext
     {
         if (!string.Equals(approved.App, now.App, StringComparison.OrdinalIgnoreCase)) return Changed("app", approved.App, now.App);
         if (!string.Equals(approved.Host, now.Host, StringComparison.OrdinalIgnoreCase)) return Changed("site", approved.Host, now.Host);
-        // The whole address, query included: watch?v=A and watch?v=B are different videos to comment under.
-        if (approvedUrl != nowUrl) return Changed("page", Address(approvedUrl), Address(nowUrl));
+        // The whole address, query included: watch?v=A and watch?v=B are different videos to comment under. The message
+        // is journaled, so it names no address: paths and fragments carry chat ids and OAuth tokens (#access_token=…).
+        if (approvedUrl != nowUrl) return "the page address changed (same site)";
         if (Title(approved.WindowTitle) != Title(now.WindowTitle)) return Changed("window title", approved.WindowTitle, now.WindowTitle);
         if (approved.Role != now.Role || approved.Name != now.Name)
             return Changed("target", $"{approved.Role} \"{approved.Name}\"", $"{now.Role} \"{now.Name}\"");
@@ -39,6 +40,16 @@ public static partial class ConfirmContext
     /// "Report (2).docx" and "Report (3).docx" are different files.
     /// </summary>
     public static string Title(string? title) => title is null ? "" : TitleNoise().Replace(title, "").Trim();
+
+    /// <summary>
+    /// The window title names only the app ("Telegram", "(3) WhatsApp"): it does not show the open chat, so a chat
+    /// switch changes nothing the re-check can read (the conversation header is not read yet).
+    /// </summary>
+    public static bool TitleIsJustTheApp(string? title, string? app)
+    {
+        var t = Title(title);
+        return t.Length == 0 || app is not null && app.StartsWith(t, StringComparison.OrdinalIgnoreCase);
+    }
 
     [GeneratedRegex(@"^\s*(?:[*●•]\s*)?(?:[(\[]\d+\+?[)\]]\s*)?|\s*[(\[]\d+\+?[)\]]\s*$")]
     private static partial Regex TitleNoise();
