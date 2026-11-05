@@ -20,6 +20,8 @@ public static class ErrorCodes
     public const string PolicyBlocked = "POLICY_BLOCKED";
     public const string Busy = "BUSY";
     public const string CaptureFailed = "CAPTURE_FAILED";
+    public const string CaptureBlocked = "CAPTURE_BLOCKED";
+    public const string Occluded = "OCCLUDED";
     public const string ActionFailed = "ACTION_FAILED";
     public const string Internal = "INTERNAL";
 }
