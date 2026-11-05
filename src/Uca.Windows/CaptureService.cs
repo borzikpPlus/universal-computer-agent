@@ -57,7 +57,10 @@ public sealed class CaptureService
                 : throw new UcaException(ErrorCodes.StaleRef, $"capture c{id} expired (the last 60 are kept; UCA restarts clear them); capture again");
     }
 
-    /// <summary>Copies a screen region (what the user sees, any app, incl. canvas/GPU content).</summary>
+    /// <summary>
+    /// Copies a screen region (what the user sees, any app, incl. canvas/GPU content). For a window target only after
+    /// Route said Screen: otherwise these are the pixels of whatever covers it.
+    /// </summary>
     public static Bitmap GrabScreen(Rect r)
     {
         var bmp = new Bitmap(r.W, r.H, PixelFormat.Format32bppArgb);
@@ -66,7 +69,31 @@ public sealed class CaptureService
         return bmp;
     }
 
-    /// <summary>Window content even when covered by other windows. Some GPU apps return black; caller falls back.</summary>
+    /// <summary>Whether a screen grab of <paramref name="region"/> would show the window's own pixels (see CaptureRoute).</summary>
+    public static CaptureRoute.Verdict Route(nint hwnd, Rect region)
+    {
+        if (!GetWindowDisplayAffinity(hwnd, out uint affinity)) affinity = 0;
+        var above = new List<CaptureRoute.Layer>();
+        // The step cap only guards against a z-order that keeps changing under the walk.
+        nint h = GetWindow(hwnd, GW_HWNDPREV);
+        for (int n = 0; h != 0 && n < 4096; h = GetWindow(h, GW_HWNDPREV), n++)
+        {
+            if (!IsWindowVisible(h) || IsIconic(h)) continue;
+            if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0) continue;
+            above.Add(new(h, WindowService.Bounds(h)));
+        }
+        return CaptureRoute.Decide(affinity, region, WindowService.VirtualScreen(), above, WindowService.WindowAt, w => OwnedBy(w, hwnd));
+    }
+
+    /// <summary>The window itself or a popup it owns, directly or through other owned popups.</summary>
+    static bool OwnedBy(nint h, nint target)
+    {
+        for (int i = 0; h != 0 && i < 16; h = GetWindow(h, GW_OWNER), i++)
+            if (h == target) return true;
+        return false;
+    }
+
+    /// <summary>Window content even when covered by other windows. Some GPU apps return black (null).</summary>
     public static Bitmap? GrabWindow(nint hwnd, Rect bounds)
     {
         GetWindowRect(hwnd, out var outer);

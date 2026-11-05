@@ -225,8 +225,7 @@ public sealed partial class Agent : IDisposable
         bool image = A.Bool(a, "image", dflt: true);
 
         Rect src;
-        System.Drawing.Bitmap? bmp = null;
-        nint capHwnd = 0;
+        WindowInfo? win = null;
         string what;
         if (region is { Length: 4 })
         {
@@ -243,27 +242,15 @@ public sealed partial class Agent : IDisposable
         {
             var winSel = A.Obj(a, "window") is { } ws ? WindowSelector.FromJson(ws) : null;
             var (hwnd, elem) = ResolveScope(s, target is "screen" ? null : target, winSel);
-            capHwnd = hwnd;
-            var info = Windows.Describe(hwnd)!;
-            if (info.Has(WindowFlags.Minimized)) throw new UcaException(ErrorCodes.NotInteractable, $"{info.Id} is minimized; restore it first");
-            src = elem is int eid ? Uia.Resolve(hwnd, eid).Node.Bounds.Intersect(info.Bounds) : info.Bounds;
-            what = elem is null ? info.Id : $"{info.Id}.e{elem}";
-            // A covered window is read from its own surface: the user's screen never changes. Only an app that cannot
-            // render itself that way (all-black result) is peeked at in front for a moment.
-            if (!info.Has(WindowFlags.Foreground))
-            {
-                var area = src;
-                bmp = CaptureService.GrabWindow(hwnd, src);
-                if (bmp is null) bmp = InFront(hwnd, () => CaptureService.GrabScreen(area));
-                // Chromium/Electron and Firefox stop repainting while fully covered: their picture may be old.
-                else if (info.ClassName == "MozillaWindowClass" || info.ClassName.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal))
-                    what += " (covered: may be an old frame; observe reads it live)";
-            }
+            win = Windows.Describe(hwnd)!;
+            if (win.Has(WindowFlags.Minimized)) throw new UcaException(ErrorCodes.NotInteractable, $"{win.Id} is minimized; restore it first");
+            src = elem is int eid ? Uia.Resolve(hwnd, eid).Node.Bounds.Intersect(win.Bounds) : win.Bounds;
+            what = elem is null ? win.Id : $"{win.Id}.e{elem}";
         }
         if (src.IsEmpty) throw new UcaException(ErrorCodes.CaptureFailed, "empty capture area");
-        bmp ??= CaptureService.GrabScreen(src);
+        var bmp = win is null ? CaptureService.GrabScreen(src) : CaptureWindow(win, src, ref what);
         Capture cap;
-        using (bmp) cap = Capture.Store(bmp, src, maxSide, ocr, png: A.Str(a, "format") == "png", hwnd: capHwnd);
+        using (bmp) cap = Capture.Store(bmp, src, maxSide, ocr, png: A.Str(a, "format") == "png", hwnd: (nint)(win?.Handle ?? 0));
 
         var sb = new StringBuilder();
         sb.Append('c').Append(cap.Id).Append(' ').Append(what).Append(' ').Append(cap.Width).Append('x').Append(cap.Height)
@@ -279,6 +266,35 @@ public sealed partial class Agent : IDisposable
         sb.Append(Delta(s));
         Log(s, "capture", what, sw, extra: new() { ["px"] = cap.Width * cap.Height, ["ocr"] = ocr });
         return (sb.ToString(), image ? cap.Bytes : null, cap.Mime);
+    }
+
+    /// <summary>
+    /// A window's pixels and nothing else. The screen is grabbed only where the window is verifiably on top (live frame,
+    /// GPU and elevated apps too); otherwise its own surface, which leaves the user's screen untouched. No peek in
+    /// front: that steals focus.
+    /// </summary>
+    System.Drawing.Bitmap CaptureWindow(WindowInfo w, Rect src, ref string what)
+    {
+        nint hwnd = (nint)w.Handle;
+        var route = CaptureService.Route(hwnd, src);
+        if (route.Kind == CaptureRoute.Kind.Blocked)
+            throw new UcaException(ErrorCodes.CaptureBlocked, $"{w.Id} is excluded from capture by its app (display affinity)");
+        if (route.Kind == CaptureRoute.Kind.Screen)
+        {
+            what += " (screen grab)";
+            return CaptureService.GrabScreen(src);
+        }
+        if (CaptureService.GrabWindow(hwnd, src) is not { } bmp)
+        {
+            if (route.Cover != 0 && Windows.Describe(route.Cover) is { } c)
+                throw new UcaException(ErrorCodes.Occluded,
+                    $"{w.Id} renders nothing while covered by {c.Id} {c.App} \"{Format.Fence(Format.Clip(c.Title, 40))}\"; observe reads its text", retryable: true);
+            throw new UcaException(ErrorCodes.CaptureFailed, $"{w.Id} renders nothing while covered or off screen; observe reads its text");
+        }
+        // Chromium/Electron and Firefox stop repainting while fully covered: their picture may be old.
+        if (w.ClassName == "MozillaWindowClass" || w.ClassName.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal))
+            what += " (covered: may be an old frame; observe reads it live)";
+        return bmp;
     }
 
     // ---- deltas ------------------------------------------------------------------------------------------------

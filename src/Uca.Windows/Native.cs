@@ -46,6 +46,7 @@ internal static class Native
     [DllImport("user32.dll")] public static extern bool PrintWindow(nint hwnd, nint hdc, uint flags);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(nint hwnd);
     [DllImport("user32.dll")] public static extern nint WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] public static extern bool GetWindowDisplayAffinity(nint hwnd, out uint affinity);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -78,7 +79,7 @@ internal static class Native
     public const int GWL_STYLE = -16, GWL_EXSTYLE = -20;
     public const long WS_POPUP = 0x80000000L, WS_CAPTION = 0x00C00000L, WS_DISABLED = 0x08000000L;
     public const long WS_EX_TOOLWINDOW = 0x80, WS_EX_TOPMOST = 0x8, WS_EX_NOACTIVATE = 0x08000000L, WS_EX_APPWINDOW = 0x40000;
-    public const uint GW_OWNER = 4;
+    public const uint GW_OWNER = 4, GW_HWNDPREV = 3;
     public const uint GA_ROOT = 2, GA_ROOTOWNER = 3;
     public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9, DWMWA_CLOAKED = 14;
     public const int SW_MINIMIZE = 6, SW_MAXIMIZE = 3, SW_RESTORE = 9, SW_SHOW = 5;
