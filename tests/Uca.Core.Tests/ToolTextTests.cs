@@ -18,6 +18,35 @@ public class ToolTextTests
          "stopOnError:false. Condition: {window:{process,title~}} exists | {fg:{...}} | {gone:\"w9\"|{...}} | " +
          "{exists:{window?:\"w9\"|{...},role,name~,...}} | {text:\"Saved\",window?} | {stable:ms} | {any:[..]} | {all:[..]} | {not:{..}}",
          "stopOnError:false. cond: grammar in wait."),
+        // P1.T18: the rows below spend the dedupe saving above on behaviour the model cannot guess.
+        ("P1.T18 (pays: moved shell hint below): files and CLI go to the model's own shell first",
+         "user's own sessions. Cheapest path first:", "user's own sessions. Files/CLI: your shell first. GUI, cheapest path:"),
+        ("P1.T18 saving: the shell hint moved to the first line", " Files/shell: use your own tools.\n", "\n"),
+        ("P1.T18 (pays: dedupe): wait results carry their evidence, so no observe after wait",
+         "act/run results already show what changed", "act/run/wait results already show what changed"),
+        ("P1.T18 (pays: dedupe): wait shows what matched",
+         "new page heads): do not observe", "new page heads; wait: what matched): do not observe"),
+        ("P1.T18 (pays: dedupe): minimized windows are read in place too",
+         "works on covered windows\n", "works on covered and minimized windows\n"),
+        ("P1.T18 (pays: dedupe): windows on other virtual desktops are read-only (OTHER_DESKTOP)",
+         "Read UI state. No args: windows + active", "Read UI state. No args: windows (deskN: read-only) + active"),
+        ("P1.T18 (pays: dedupe): text:true pages by char offset; changes:true returns only the diff",
+         "text:true: text content of element/page.",
+         "text:true: plain text (offset = char). changes:true: only what changed since your last look."),
+        ("P1.T18 (pays: dedupe): a press needs an element ref or at:[x,y], never a bare window",
+         "select/focus on a target;", "select/focus on a ref (or w9/c7 + at);"),
+        ("P1.T18 (pays: dedupe): a partial Start-menu name works when unique (else AMBIGUOUS_TARGET)",
+         "app = Start-menu name, exe", "app = Start-menu name or unique part, exe"),
+        ("P1.T18 (pays: dedupe): element/tab scopes, new:true and changed conditions",
+         "{exists:{window?:\"w9\"|{...},role,name~,...}} | {text:\"Saved\",window?} | {stable:ms}",
+         "{exists:{window?:\"w9\"|\"w9.e4\"|\"t3\"|{...},role,name~,...,new?}} | {text:\"Saved\",window?,new?} | " +
+         "{changed:\"w9\"|\"w9.e4\"|\"t3\",role?} | {stable:ms}"),
+        ("P1.T18 (pays: dedupe): what new:true means", "{not:{..}}", "{not:{..}}. new:true = appeared during the wait"),
+        ("P1.T18 (pays: dedupe, and 'works when covered'): covered/protected windows may refuse (OCCLUDED, " +
+         "CAPTURE_BLOCKED); screen is your window's monitor",
+         "Screenshot of a window (works when covered), element, region or screen, for UI observe cannot read.",
+         "Screenshot of a window, element, region or screen (your window's monitor), for UI observe cannot read; " +
+         "covered/protected windows may refuse."),
     ];
 
     static string Baseline() =>
@@ -83,6 +112,22 @@ public class ToolTextTests
             Assert.DoesNotContain('%', d.Schema); // placeholders substituted
         }
         Assert.DoesNotContain('\r', ToolText.Instructions);
+    }
+
+    // The grammar in wait promises these forms (P1.T18): each must parse to what it says, or the text lies.
+    [Theory]
+    [InlineData("{\"exists\":{\"window\":\"w9.e4\",\"role\":\"listitem\",\"new\":true}}", ConditionKind.Exists, true)]
+    [InlineData("{\"exists\":{\"window\":\"t3\",\"name~\":\"Pay\"}}", ConditionKind.Exists, false)]
+    [InlineData("{\"text\":\"Saved\",\"window\":\"t3\",\"new\":true}", ConditionKind.Text, true)]
+    [InlineData("{\"changed\":\"w9.e4\",\"role\":\"text\"}", ConditionKind.Changed, false)]
+    [InlineData("{\"changed\":\"t3\"}", ConditionKind.Changed, false)]
+    public void DocumentedConditionFormsParse(string json, ConditionKind kind, bool isNew)
+    {
+        Assert.Contains("{changed:\"w9\"|\"w9.e4\"|\"t3\",role?}", Current());
+        using var doc = JsonDocument.Parse(json);
+        var spec = ConditionSpec.Parse(doc.RootElement);
+        Assert.Equal(kind, spec.Kind);
+        Assert.Equal(isNew, spec.New);
     }
 
     [Fact]
