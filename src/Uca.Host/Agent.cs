@@ -134,7 +134,7 @@ public sealed partial class Agent : IDisposable
         {
             var hits = Uia.Find(hwnd, query, elemId, limit: max);
             if (hits.Count == 0) sb.Append("no match for ").Append(query).Append('\n');
-            foreach (var h in hits) sb.Append(Format.ElementLine(h, bounds)).Append('\n');
+            else sb.Append(Format.Untrusted("ui", string.Concat(hits.Select(h => Format.ElementLine(h, bounds) + "\n"))));
         }
         else if (elemId is int eid && A.Bool(a, "text"))
         {
@@ -148,21 +148,23 @@ public sealed partial class Agent : IDisposable
             var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds);
             var (text, emitted, _) = Format.Tree(root, opts);
             if (elemId is null && !opts.Full) RememberWindow(s, hwnd, root, info);
+            string? note = null; // UCA's own hints stay outside the untrusted block
             if (emitted < 3 && elemId is null && UiaService.Count(root) > 100 && !info.Has(WindowFlags.Foreground))
             {
                 // Some apps (Firefox) flag all content offscreen while their window is covered or minimized. A browser
                 // with the extension is read through its tabs in the background; otherwise peek in front for a moment.
                 if (Browser.Tabs().Any(t => t.Browser == info.App))
-                    text += "(the covered browser hides its content from UI Automation; read pages via tab refs: observe {tabs:true})\n";
+                    note = "(the covered browser hides its content from UI Automation; read pages via tab refs: observe {tabs:true})\n";
                 else if (InFront(hwnd, () => Uia.Snapshot(hwnd)) is { } front)
                 {
                     text = Format.Tree(front, opts).Text;
                     RememberWindow(s, hwnd, front, info);
                     sb.Append("(window was covered; read it in front for a moment)\n");
                 }
-                else text += "(content hidden while the window is covered/minimized; act {action:\"window\",op:\"activate\"})\n";
+                else note = "(content hidden while the window is covered/minimized; act {action:\"window\",op:\"activate\"})\n";
             }
-            sb.Append(text.Length == 0 ? "(no accessible elements: try capture with ocr)\n" : text);
+            if (text.Length > 0) sb.Append(Format.Untrusted("ui", text));
+            sb.Append(note ?? (text.Length == 0 ? "(no accessible elements: try capture with ocr)\n" : ""));
         }
         sb.Append(Delta(s));
         Log(s, "observe", info.Id, sw);

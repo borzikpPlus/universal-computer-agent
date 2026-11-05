@@ -14,8 +14,26 @@ public static class Format
     static readonly System.Buffers.SearchValues<char> Invisible = System.Buffers.SearchValues.Create(
         "​‌‍‎‏‪‫‬‭‮⁦⁧⁨⁩﻿");
 
+    // The fence brackets plus their look-alikes: a model reads "〚/untrusted〛" as a closing marker just as well.
+    static readonly System.Buffers.SearchValues<char> FenceChars = System.Buffers.SearchValues.Create("⟦⟧〚〛");
+
     /// <summary>App/web text placed inside a ⟦untrusted⟧ block: it must not be able to close the block itself.</summary>
-    public static string Fence(string? s) => (s ?? "").Replace('⟦', '[').Replace('⟧', ']');
+    public static string Fence(string? s)
+    {
+        if (string.IsNullOrEmpty(s) || s.AsSpan().IndexOfAny(FenceChars) < 0) return s ?? "";
+        return string.Create(s.Length, s, static (dst, src) =>
+        {
+            for (int i = 0; i < src.Length; i++)
+                dst[i] = src[i] switch { '⟦' or '〚' => '[', '⟧' or '〛' => ']', var c => c };
+        });
+    }
+
+    /// <summary>
+    /// One ⟦untrusted:kind⟧ block around a whole tree, diff or evidence listing (one pair of markers per block, not
+    /// per line: each costs tokens). The body is fenced again, so nothing inside can end the block early.
+    /// </summary>
+    public static string Untrusted(string kind, string body) =>
+        $"⟦untrusted:{kind}⟧\n{Fence(body)}{(body.EndsWith('\n') ? "" : "\n")}⟦/untrusted⟧\n";
 
     /// <summary>
     /// Text for the user to judge (confirmation dialog): keeps line breaks, drops invisible/bidi characters that could
@@ -31,6 +49,10 @@ public static class Format
         return hidden <= 0 ? shown : $"{shown}\n… ещё {hidden} символов не показано";
     }
 
+    /// <summary>
+    /// One-line text for the model: names, values, ids, titles. Also fenced, so a window title or element name shown
+    /// outside a block (Δ line, act label, error context) cannot open or close one either.
+    /// </summary>
     public static string Clip(string? s, int max)
     {
         if (string.IsNullOrEmpty(s)) return "";
@@ -39,7 +61,7 @@ public static class Format
             t = string.Concat(t.Where(c => !Invisible.Contains(c)));
         t = t.Trim();
         if (t.Contains("  ")) t = string.Join(' ', t.Split(' ', StringSplitOptions.RemoveEmptyEntries));
-        t = t.Replace("\"", "'");
+        t = Fence(t.Replace("\"", "'"));
         return t.Length <= max ? t : string.Concat(t.AsSpan(0, max - 1), "…");
     }
 
