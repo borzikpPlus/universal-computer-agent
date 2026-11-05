@@ -6,25 +6,14 @@ using Uca.Core;
 namespace Uca.Core.Tests;
 
 /// <summary>
-/// Token estimate per script: Claude's tokenizer packs Latin far denser than Cyrillic, and a lone non-Latin symbol
-/// (…, ⟦, Δ) is about one token. Provisional ratios until P0.T5 calibrates them; changing them changes
-/// <see cref="Calibration"/>, which makes the gate ask for re-recorded baselines instead of comparing apples to pears.
+/// The gate measures with <see cref="Uca.Core.Tokens"/> (P0.T5's per-script calibration). Its ratios are part of
+/// <see cref="Calibration"/>, so changing them makes the gate ask for re-recorded baselines instead of comparing
+/// apples to pears.
 /// </summary>
-static class Tokens
+static class TokenCalibration
 {
-    const double Ascii = 3.5, Cyrillic = 2.0, Other = 1.0;
-    public const string Calibration = "chars/token ascii=3.5 cyrillic=2.0 other=1.0";
-
-    public static int Estimate(string s)
-    {
-        int ascii = 0, cyrillic = 0, other = 0;
-        foreach (var c in s)
-            if (c < 128) ascii++;
-            else if (c is >= 'Ѐ' and <= 'ӿ') cyrillic++;
-            else other++;
-        // Counted per script first, divided once: no float drift pushing a whole number over the next ceiling.
-        return (int)Math.Ceiling(ascii / Ascii + cyrillic / Cyrillic + other / Other);
-    }
+    public static readonly string Calibration = FormattableString.Invariant(
+        $"chars/token latin={Tokens.Latin} cyrillic={Tokens.Cyrillic} symbol={Tokens.Symbol} other={Tokens.Other}");
 }
 
 /// <summary>
@@ -51,13 +40,13 @@ public class TokenGateTests
 
         if (Environment.GetEnvironmentVariable("UCA_REBASELINE") == "1")
         {
-            File.WriteAllText(path, JsonSerializer.Serialize(new Baselines(Tokens.Calibration, current), json) + "\n");
+            File.WriteAllText(path, JsonSerializer.Serialize(new Baselines(TokenCalibration.Calibration, current), json) + "\n");
             return;
         }
 
         Assert.True(File.Exists(path), $"no baselines at {path}: record them with UCA_REBASELINE=1");
         var b = JsonSerializer.Deserialize<Baselines>(File.ReadAllText(path), json)!;
-        Assert.True(b.Calibration == Tokens.Calibration, $"baselines were recorded with '{b.Calibration}', the estimate is now '{Tokens.Calibration}': re-record with UCA_REBASELINE=1");
+        Assert.True(b.Calibration == TokenCalibration.Calibration, $"baselines were recorded with '{b.Calibration}', the estimate is now '{TokenCalibration.Calibration}': re-record with UCA_REBASELINE=1");
         var failures = new List<string>();
         foreach (var (name, tokens) in current)
         {
@@ -89,9 +78,9 @@ public class TokenGateTests
     [Fact]
     public void EstimateWeighsScripts()
     {
-        Assert.Equal(2, Tokens.Estimate("abcdefg"));       // 7 / 3.5
-        Assert.Equal(4, Tokens.Estimate("абвгдеж"));       // 7 / 2.0, rounded up
-        Assert.Equal(3, Tokens.Estimate("⟦…⟧"));
+        Assert.Equal(2, Tokens.Estimate("abcdefg"));       // 7 / 4.5, rounded up
+        Assert.Equal(3, Tokens.Estimate("абвгдеж"));       // 7 / 2.5, rounded up
+        Assert.Equal(5, Tokens.Estimate("⟦…⟧"));           // 3 / 0.6
     }
 }
 
