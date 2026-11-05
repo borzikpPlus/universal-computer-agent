@@ -43,9 +43,9 @@ public sealed partial class Agent
         var lat = Ui.Latency;
         _latency = new HookLatencyLedger(lat.Read(), lat.ToUs(Stopwatch.GetTimestamp()), fixture);
         // GC event timestamps are UTC built from QPC at the session's start: one calibration pair puts them on the QPC
-        // timeline the hook samples use.
+        // timeline the hook samples use, and the receipt times correct what that pair gets wrong (GcPauseTracker.OffsetUs).
         long qpc0 = Stopwatch.GetTimestamp(), utc0 = DateTime.UtcNow.Ticks;
-        _gcListener = new GcPauseListener(_sampler.Gc, t => Interlocked.Add(ref _selfTicks, t), lat.ToUs(qpc0) * 10, utc0);
+        _gcListener = new GcPauseListener(_sampler.Gc, t => Interlocked.Add(ref _selfTicks, t), lat.ToUs, lat.ToUs(qpc0) * 10, utc0);
         Ui.StartLatencyPings(fixture);
         if (fixture) Host.Log.Write("hook latency: fixture mode (end-to-end probes every 2 s)");
         Uia.Touching = ProbeFirstContact;
@@ -84,7 +84,7 @@ public sealed partial class Agent
             if (e is not null) Journal.Write(e);
             var lat = Ui.Latency;
             var (slow, lost) = lat.Slow.Drain();
-            var le = _latency?.Tick(lat.Read(), slow, lost, _sampler.Gc.TakeSpans(), lat.ToUs(Stopwatch.GetTimestamp()));
+            var le = _latency?.Tick(lat.Read(), slow, lost, _sampler.Gc.TakeSpans(), lat.ToUs(Stopwatch.GetTimestamp()), _sampler.Gc.OffsetUs);
             if (le is not null) Journal.Write(le);
         }
         catch (Exception ex) { Host.Log.Error(ex, "resource sampler"); }
@@ -145,9 +145,10 @@ public sealed partial class Agent
     /// <summary>
     /// GC pauses (GCSuspendEEBegin..GCRestartEEEnd) from the runtime's own events, in-process: the GC keyword at
     /// Informational level only (no per-allocation events). Timestamps go to the tracker on the QPC timeline, in 100 ns
-    /// ticks: <paramref name="qpc0Ticks"/> and <paramref name="utc0Ticks"/> were read together.
+    /// ticks: <paramref name="qpc0Ticks"/> and <paramref name="utc0Ticks"/> were read together; each event's receipt time
+    /// goes along, so the tracker can correct the calibration.
     /// </summary>
-    sealed class GcPauseListener(GcPauseTracker gc, Action<long> self, long qpc0Ticks, long utc0Ticks) : EventListener
+    sealed class GcPauseListener(GcPauseTracker gc, Action<long> self, Func<long, long> toUs, long qpc0Ticks, long utc0Ticks) : EventListener
     {
         const int SuspendEEBegin = 9, RestartEEEnd = 3;
 
@@ -158,9 +159,9 @@ public sealed partial class Agent
 
         protected override void OnEventWritten(EventWrittenEventArgs e)
         {
-            long t0 = Stopwatch.GetTimestamp();
-            if (e.EventId == SuspendEEBegin) gc.Begin(Qpc(e.TimeStamp));
-            else if (e.EventId == RestartEEEnd) gc.End(Qpc(e.TimeStamp));
+            long t0 = Stopwatch.GetTimestamp(), received = toUs(t0) * 10;
+            if (e.EventId == SuspendEEBegin) gc.Begin(Qpc(e.TimeStamp), received);
+            else if (e.EventId == RestartEEEnd) gc.End(Qpc(e.TimeStamp), received);
             else return;
             self(Stopwatch.GetTimestamp() - t0);
         }

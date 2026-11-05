@@ -746,8 +746,9 @@ public sealed partial class Agent
             var checkedAt = Environment.TickCount64;
             var read = t_read = [];
             bool met;
+            UiaService.Polling = true;
             try { met = Eval(s, cond); }
-            finally { t_read = null; }
+            finally { t_read = null; UiaService.Polling = false; }
             long now = Environment.TickCount64, checkMs = now - checkedAt;
             stats.NoteCheck(checkMs);
             if (met) return;
@@ -820,7 +821,11 @@ public sealed partial class Agent
         {
             var p = Ref.Parse(r);
             var h = Windows.HandleOf(p.ScopeRef);
-            if (p.Item == 'e') Uia.Resolve(h, p.ItemId);
+            if (p.Item == 'e')
+            {
+                t_read?.Add(h); // a re-created element costs a rebind (a full FindAll): the next check waits for it
+                Uia.Resolve(h, p.ItemId);
+            }
             return true;
         }
         catch (UcaException) { return false; }

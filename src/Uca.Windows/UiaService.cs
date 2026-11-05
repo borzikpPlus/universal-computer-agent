@@ -94,6 +94,12 @@ public sealed class UiaService
         return PollPlan.DelayMs(budget, Environment.TickCount64, lastCheck, typedThere ? lastKeyTick : null);
     }
 
+    /// <summary>
+    /// Set by a poll-based wait around its check, on the checking thread: those reads run into debt and the next check
+    /// waits for it. Every other read is urgent (see <see cref="UiaBudget.Charge"/>).
+    /// </summary>
+    [ThreadStatic] public static bool Polling;
+
     /// <summary>Raised with the window and its owner pid before every metered read: the host samples an app before UCA first reads it.</summary>
     public Action<nint, long>? Touching { get; set; }
 
@@ -112,7 +118,7 @@ public sealed class UiaService
             if (pid == 0) return;
             var cls = Native.ClassName(hwnd);
             var app = cls.StartsWith("Chrome_WidgetWin", StringComparison.Ordinal) ? uia.ProcessName?.Invoke((uint)pid) : null;
-            uia.Budget.Charge(pid, AppClasses.Classify(app, cls), (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+            uia.Budget.Charge(pid, AppClasses.Classify(app, cls), (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds, urgent: !Polling);
         }
     }
 
@@ -416,6 +422,7 @@ public sealed class UiaService
     /// Search for waits: a lean request (6 properties, no element references) instead of the full one, and FindFirst
     /// when one match is enough and the provider alone decides it. Qt answers on its UI thread, so every property per
     /// element is felt there. The nodes are not registered (no eN, no flags): evidence, never something to act on.
+    /// Always from the window root: scoping a regex wait to its list container needs the P1.T3 condition spec (follow-up).
     /// </summary>
     public List<ElementNode> FindLean(nint hwnd, Selector sel, int limit = 1)
     {

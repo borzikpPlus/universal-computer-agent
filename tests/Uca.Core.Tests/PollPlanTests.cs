@@ -140,6 +140,19 @@ public class UiaBudgetTests
     }
 
     [Fact]
+    public void UrgentWorkSpendsTheBurstButLeavesNoDebt()
+    {
+        var b = Budget();
+        b.Charge(9, AppClass.Qt, 4000, urgent: true); // a 4 s observe of Telegram
+        Assert.Equal(0, b.DelayMs(9));                // the wait after it checks at once
+        Assert.Equal(4000, b.SpentMs(9));
+        b.Charge(9, AppClass.Qt, 300);                // that check
+        Assert.Equal(3000, b.DelayMs(9));             // then the usual 10% pace
+        b.Charge(9, AppClass.Qt, 1000, urgent: true); // urgent work never adds to a wait's debt
+        Assert.Equal(3000, b.DelayMs(9));
+    }
+
+    [Fact]
     public void ProcessesHaveSeparateBuckets()
     {
         var b = Budget();

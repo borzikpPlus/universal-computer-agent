@@ -189,7 +189,11 @@ public sealed class HookLatencyLedger
     public const long SlowUs = 1_000;
     /// <summary>A slow sample waits this long before it is judged: GC events reach the listener late.</summary>
     public const long SettleUs = 5_000_000;
-    /// <summary>Clock slack when matching spans (the GC events' timestamps are converted onto the QPC timeline).</summary>
+    /// <summary>
+    /// Clock slack when matching spans. GC event timestamps are converted onto the QPC timeline and corrected by the
+    /// receipt offset (<see cref="GcPauseTracker.OffsetUs"/>, journaled as gc_offset_us): what remains is the fastest
+    /// delivery, by which pauses look late. Confirm on the fixture run before slow_gc decides anything.
+    /// </summary>
     public const long SlackUs = 1_000;
     /// <summary>Slow samples waiting to be judged; past it the oldest are judged without waiting.</summary>
     public const int MaxPending = 1024;
@@ -204,7 +208,7 @@ public sealed class HookLatencyLedger
         var k = new List<string> { "kind", "window_s", "fixture", "slow_us" };
         foreach (var p in Prefix)
             foreach (var s in new[] { "n", "p50_us", "p99_us", "max_us", "hist", "slow", "slow_gc" }) k.Add($"{p}_{s}");
-        k.AddRange(["slow_lost", "gc_spans"]);
+        k.AddRange(["slow_lost", "gc_spans", "gc_offset_us"]);
         return [.. k];
     }
 
@@ -215,6 +219,7 @@ public sealed class HookLatencyLedger
     readonly List<SlowSample> _pending = [];
     readonly List<PauseSpan> _pauses = [];
     long _startUs, _lost, _spans;
+    long? _gcOffsetUs;
     int _minutes;
 
     public HookLatencyLedger(LatencyReading[] first, long nowUs, bool fixture)
@@ -227,9 +232,11 @@ public sealed class HookLatencyLedger
     /// <summary>
     /// One minute tick: the meters' cumulative reads, the slow samples and GC pauses since the previous tick, and now on
     /// the same µs timeline. Returns the window's entry every <see cref="ResourceSampler.MinutesPerWindow"/> ticks.
+    /// <paramref name="gcOffsetUs"/> is the correction the pauses carry (<see cref="GcPauseTracker.OffsetUs"/>).
     /// </summary>
-    public Dictionary<string, object?>? Tick(LatencyReading[] now, IEnumerable<SlowSample> slow, long lost, IEnumerable<PauseSpan> pauses, long nowUs)
+    public Dictionary<string, object?>? Tick(LatencyReading[] now, IEnumerable<SlowSample> slow, long lost, IEnumerable<PauseSpan> pauses, long nowUs, long? gcOffsetUs = null)
     {
+        _gcOffsetUs = gcOffsetUs;
         for (int i = 0; i < _window.Length; i++) _window[i] = _window[i].Plus(now[i].Since(_prev[i]));
         _prev = now;
         _lost += Math.Max(0, lost);
@@ -295,6 +302,7 @@ public sealed class HookLatencyLedger
         }
         e["slow_lost"] = _lost;
         e["gc_spans"] = _spans;
+        e["gc_offset_us"] = _gcOffsetUs;
         return e;
     }
 }

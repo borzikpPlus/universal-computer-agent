@@ -190,12 +190,21 @@ public class HookLatencyLedgerTests
             "cb_n", "cb_p50_us", "cb_p99_us", "cb_max_us", "cb_hist", "cb_slow", "cb_slow_gc",
             "pump_n", "pump_p50_us", "pump_p99_us", "pump_max_us", "pump_hist", "pump_slow", "pump_slow_gc",
             "e2e_n", "e2e_p50_us", "e2e_p99_us", "e2e_max_us", "e2e_hist", "e2e_slow", "e2e_slow_gc",
-            "slow_lost", "gc_spans",
+            "slow_lost", "gc_spans", "gc_offset_us",
         }, HookLatencyLedger.Keys);
         var l = new HookLatencyLedger(Zero(), 0, false);
         Dictionary<string, object?>? e = null;
         for (int i = 1; i <= ResourceSampler.MinutesPerWindow; i++) e = l.Tick(Zero(), [], 0, [], i * M);
         Assert.Equal(HookLatencyLedger.Keys, e!.Keys);
+    }
+
+    [Fact]
+    public void TheOffsetIsJournaled()
+    {
+        var l = new HookLatencyLedger(Zero(), 0, false);
+        Dictionary<string, object?>? e = null;
+        for (int i = 1; i <= ResourceSampler.MinutesPerWindow; i++) e = l.Tick(Zero(), [], 0, [], i * M, 12_300);
+        Assert.Equal(12_300L, e!["gc_offset_us"]);
     }
 
     [Fact]
@@ -332,6 +341,24 @@ public class GcPauseSpanTests
         Assert.Equal(new PauseSpan(1_000, 2_500), Assert.Single(gc.TakeSpans()));
         Assert.Empty(gc.TakeSpans());
         Assert.Equal(1, gc.Take().Count); // the histogram is a separate take
+    }
+
+    [Fact]
+    public void ReceiptTimesCorrectACoarseCalibration()
+    {
+        // The converted stamps run 12 ms early (a coarse UTC sync time); delivery takes 0.3 ms at best, 40 ms at worst.
+        var gc = new GcPauseTracker();
+        Assert.Null(gc.OffsetUs);
+        const long Early = 120_000, Fast = 3_000, Slow = 400_000; // 100 ns ticks
+        gc.Begin(1_000_000 - Early, 1_000_000 + Slow); // a begin is delivered only after the pause
+        gc.End(1_005_000 - Early, 1_005_000 + Fast);
+        Assert.Equal((Early + Fast) / 10, gc.OffsetUs);
+        // Spans are corrected when taken: on the true timeline, late by the fastest delivery only.
+        Assert.Equal(new PauseSpan(100_000 + Fast / 10, 100_500 + Fast / 10), Assert.Single(gc.TakeSpans()));
+        gc.Begin(2_000_000 - Early, 2_000_000 + Slow);
+        gc.End(2_002_000 - Early, 2_002_000 + Slow); // a slower delivery never raises the estimate
+        Assert.Equal((Early + Fast) / 10, gc.OffsetUs);
+        Assert.Equal(new PauseSpan(200_000 + Fast / 10, 200_200 + Fast / 10), Assert.Single(gc.TakeSpans()));
     }
 
     [Fact]

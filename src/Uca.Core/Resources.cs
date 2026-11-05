@@ -67,19 +67,29 @@ public sealed class GcPauseTracker
     PauseHistogram _hist = new();
     List<PauseSpan> _spans = [];
     long _begin = -1;
+    long _offset = long.MaxValue;
 
     /// <summary>Spans kept for the hook latency ledger between two takes; past it newer ones are dropped (a minute
     /// with that many pauses has bigger problems than which one a slow hook call overlapped).</summary>
     public const int MaxSpans = 1024;
 
     /// <param name="ticks">Event timestamp in <see cref="TimeSpan"/> ticks (100 ns).</param>
-    public void Begin(long ticks) { lock (_lock) _begin = ticks; }
-
-    /// <summary>The pause ended; an end without its begin (listener started mid-pause) is ignored.</summary>
-    public void End(long ticks)
+    /// <param name="receivedTicks">When the listener got the event, on the timeline the spans are wanted on (same unit).</param>
+    public void Begin(long ticks, long? receivedTicks = null)
     {
         lock (_lock)
         {
+            Received(ticks, receivedTicks);
+            _begin = ticks;
+        }
+    }
+
+    /// <summary>The pause ended; an end without its begin (listener started mid-pause) is ignored.</summary>
+    public void End(long ticks, long? receivedTicks = null)
+    {
+        lock (_lock)
+        {
+            Received(ticks, receivedTicks);
             if (_begin < 0) return;
             long d = ticks - _begin;
             _begin = -1;
@@ -89,13 +99,35 @@ public sealed class GcPauseTracker
         }
     }
 
-    /// <summary>The pauses' spans in µs since the last call (the same 100 ns clock the events were given in, / 10).</summary>
+    /// <summary>
+    /// The correction <see cref="TakeSpans"/> adds to event timestamps, in µs; null before the first event with a receipt
+    /// time. Event stamps are converted with a calibration that may be off by a clock tick (~15.6 ms: the runtime may
+    /// take its UTC sync time from the coarse system clock). An event is never received before it happened, so the
+    /// smallest receipt-minus-stamp seen is that error plus the fastest delivery: corrected stamps are late by at most
+    /// that delivery time, whatever the calibration was.
+    /// </summary>
+    public long? OffsetUs { get { lock (_lock) return _offset == long.MaxValue ? null : _offset / 10; } }
+
+    void Received(long ticks, long? receivedTicks)
+    {
+        if (receivedTicks is long r) _offset = Math.Min(_offset, r - ticks);
+    }
+
+    /// <summary>
+    /// The pauses' spans in µs since the last call (the same 100 ns clock the events were given in, / 10), corrected by
+    /// <see cref="OffsetUs"/> as estimated now.
+    /// </summary>
     public List<PauseSpan> TakeSpans()
     {
         lock (_lock)
         {
             var s = _spans;
             _spans = [];
+            if (_offset != long.MaxValue)
+            {
+                long o = _offset / 10;
+                for (int i = 0; i < s.Count; i++) s[i] = new PauseSpan(s[i].BeginUs + o, s[i].EndUs + o);
+            }
             return s;
         }
     }

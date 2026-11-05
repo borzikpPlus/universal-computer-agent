@@ -58,7 +58,10 @@ public sealed class DisturbanceRecord
     /// <summary>The costliest activation path of the step (Fail beats Attach beats Alt...); null if nothing was activated.</summary>
     public ActivationPath? ActPath { get; private set; }
     public int Activations { get; private set; }
-    /// <summary>Taskbar flashes (HSHELL_FLASH) seen during the step: refused focus requests the user can see.</summary>
+    /// <summary>
+    /// Taskbar flashes (HSHELL_FLASH) from any app while the step ran: unattributed, so other apps' notifications and
+    /// parallel calls count too. An upper bound on the refused focus requests UCA caused (attribution: P1.T20/S18).
+    /// </summary>
     public int FlashSeen { get; set; }
     public long GiveBackMs { get; private set; }
     /// <summary>Whether every give-back left the user's window in front; null if none was needed.</summary>
@@ -110,7 +113,7 @@ public sealed class DisturbanceRecord
 
     public void NoteCursor(bool restored) => CursorRestored = (CursorRestored ?? true) && restored;
 
-    /// <summary>Adds the record to a journal entry. Absent facts are written as null (the journal leaves them out).</summary>
+    /// <summary>Adds the record to a journal entry. Absent facts are written as null: every entry carries the whole schema.</summary>
     public void WriteTo(IDictionary<string, object?> e)
     {
         e["tier"] = Name(Tier);

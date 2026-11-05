@@ -47,7 +47,9 @@ public sealed record PollSettings
 /// budgets per wait call add up). A token bucket in milliseconds of UIA work: it refills at the app's duty cap and
 /// holds a short burst, so the first checks of a wait are quick. Work is charged after it ran (its cost is only
 /// known then), so the level can go negative; non-urgent reads wait until it is back at zero. Urgent work (acts,
-/// observe) is never delayed, only charged, so waits make room for it.
+/// observe) is never delayed, only charged: it spends the burst but never pushes the level below zero, so a wait right
+/// after a heavy observe (a 2-4 s Telegram snapshot) checks at once and then at its usual pace, instead of waiting out
+/// tens of seconds of debt. The cap therefore bounds poll work; urgent work comes on top of it.
 /// </summary>
 public sealed class UiaBudget(Func<long> clock)
 {
@@ -61,14 +63,14 @@ public sealed class UiaBudget(Func<long> clock)
 
     public PollSettings Settings { get; set; } = PollSettings.Defaults;
 
-    /// <summary>Records <paramref name="ms"/> of UIA work done on the process.</summary>
-    public void Charge(long pid, AppClass cls, long ms)
+    /// <summary>Records <paramref name="ms"/> of UIA work done on the process; urgent work spends at most what is left.</summary>
+    public void Charge(long pid, AppClass cls, long ms, bool urgent = false)
     {
         if (pid == 0 || ms < 0) return;
         lock (_lock)
         {
             var b = Refill(pid, cls);
-            b.Level -= ms;
+            b.Level = urgent ? Math.Min(b.Level, Math.Max(b.Level - ms, 0)) : b.Level - ms;
             b.Spent += ms;
         }
     }
