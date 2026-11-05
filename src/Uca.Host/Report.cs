@@ -175,6 +175,30 @@ static class Report
         Console.ForegroundColor = old;
     }
 
+    // ---- uca journal scrub ---------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// `uca journal scrub`: rewrites the journal files already on disk so that what older builds kept of typed text
+    /// (up to 120 characters) becomes {len, sha8}, like new entries. Never run implicitly: the user asks for it.
+    /// Today's file stays locked while the daemon runs (`uca stop` first to include it).
+    /// </summary>
+    public static int RunJournal(string[] args)
+    {
+        if (args.FirstOrDefault()?.ToLowerInvariant() != "scrub")
+        {
+            Console.Error.WriteLine("uca journal scrub");
+            return 2;
+        }
+        bool own = ConsoleWindow.Ensure();
+        var r = JournalRedact.ScrubDirectory(Dir);
+        var sb = new StringBuilder();
+        sb.Append($"журнал: файлов {r.Files}, переписано {r.ChangedFiles} (записей {r.ChangedLines})\n");
+        if (r.Skipped.Count > 0)
+            sb.Append($"пропущены (заняты, сначала uca stop): {string.Join(", ", r.Skipped)}\n");
+        Finish(sb, own);
+        return r.Skipped.Count > 0 ? 1 : 0;
+    }
+
     /// <summary>Removes journal days older than the retention window (runs at daemon start).</summary>
     public static void Prune(int keepDays = 30)
     {

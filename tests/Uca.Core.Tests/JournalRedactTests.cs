@@ -1,0 +1,152 @@
+using System.Text.Json.Nodes;
+using Uca.Core;
+
+namespace Uca.Core.Tests;
+
+/// <summary>Typed text reaches the journal as {len, sha8} only, and old files can be rewritten the same way.</summary>
+public class JournalRedactTests
+{
+    static string Redact(string json, bool secret = false) => JournalRedact.Args(JsonNode.Parse(json), secret)!.ToJsonString();
+
+    static string Sha8(string s) => JournalRedact.Digest(s)["sha8"]!.GetValue<string>();
+
+    [Fact]
+    public void TypedTextBecomesLengthAndHash()
+    {
+        var r = Redact("""{"action":"type","target":"w3.e7","text":"Привет, мама, я дома"}""");
+        Assert.DoesNotContain("мама", r);
+        Assert.Contains("\"target\":\"w3.e7\"", r);
+        Assert.Contains($"\"text\":{{\"len\":20,\"sha8\":\"{Sha8("Привет, мама, я дома")}\"}}", r);
+        Assert.Matches("^[0-9a-f]{8}$", Sha8("x"));
+        Assert.Equal(Sha8("same"), Sha8("same")); // repeats stay recognisable
+    }
+
+    [Fact]
+    public void ValueQueryNamesAndPlanStepsAreHidden()
+    {
+        var r = Redact("""
+            {"steps":[{"action":"set_value","target":"e4","value":"card 4111"},
+                      {"wait":{"text":"Сообщение отправлено"}},
+                      {"action":"click","query":{"role":"button","name~":"Ответить Анне"}}],
+             "vars":{"msg":"secret plan"}}
+            """);
+        foreach (var leak in new[] { "4111", "отправлено", "Анне", "secret plan" }) Assert.DoesNotContain(leak, r);
+        Assert.Contains("\"role\":\"button\"", r); // UI vocabulary stays for diagnostics
+        Assert.Contains("\"action\":\"set_value\"", r);
+    }
+
+    [Fact]
+    public void PasswordTextIsMaskedWithoutHash()
+    {
+        var r = Redact("""{"action":"type","text":"hunter2","vars":{"pw":"hunter2"},"target":"e2"}""", secret: true);
+        Assert.Equal("""{"action":"type","text":"***","vars":{"pw":"***"},"target":"e2"}""", r);
+    }
+
+    [Fact]
+    public void OtherLongStringsStayClippedAndArgsCapped()
+    {
+        var url = "https://example.com/" + new string('a', 300);
+        var r = JsonNode.Parse(Redact($$"""{"action":"navigate","url":"{{url}}"}"""))!;
+        Assert.Equal(120, r["url"]!.GetValue<string>().Length);
+
+        var big = new JsonArray();
+        for (int i = 0; i < 100; i++) big.Add(new JsonObject { ["action"] = "click", ["target"] = $"w1.e{i}", ["url"] = url });
+        Assert.IsAssignableFrom<JsonValue>(JournalRedact.Args(new JsonObject { ["steps"] = big }, false));
+    }
+
+    [Fact]
+    public void ScrubRewritesOldEntriesAndIsIdempotent()
+    {
+        var old = """{"kind":"call","tool":"act","args":{"action":"type","text":"мой пароль от почты"},"ok":true,"ts":"2026-10-01T10:00:00+03:00"}""";
+        var once = JournalRedact.ScrubLine(old);
+        Assert.DoesNotContain("пароль", once);
+        Assert.Contains("\"ts\":\"2026-10-01T10:00:00+03:00\"", once);
+        Assert.StartsWith("""{"kind":"call","tool":"act","args":{"action":"type","text":{"len":19""", once);
+        Assert.Same(once, JournalRedact.ScrubLine(once));
+    }
+
+    [Fact]
+    public void ScrubLeavesCleanAndMaskedLinesAlone()
+    {
+        foreach (var line in new[]
+        {
+            """{"kind":"step","tool":"act","target":"w3.e7","ok":true}""",
+            """{"kind":"call","args":{"action":"type","text":"***"}}""",
+            """{"kind":"policy","msg":"правило добавлено"}""",
+            "",
+        })
+            Assert.Same(line, JournalRedact.ScrubLine(line));
+    }
+
+    [Fact]
+    public void ScrubDigestsCappedArgsAndUnreadableLines()
+    {
+        var capped = """{"kind":"call","args":"{'steps':[{'text':'частная переписка…","ok":true}""";
+        var r = JournalRedact.ScrubLine(capped);
+        Assert.DoesNotContain("переписка", r);
+        Assert.Contains("\"args\":{\"len\":", r);
+
+        var torn = """{"kind":"call","args":{"text":"обрыв""";
+        Assert.Equal($$"""{"kind":"unreadable","len":{{torn.Length}}}""", JournalRedact.ScrubLine(torn));
+    }
+
+    [Fact]
+    public void ScrubDirectoryRewritesOnlyFilesThatNeedIt()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "uca-scrub-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var dirty = Path.Combine(dir, "2026-10-01.jsonl");
+            var clean = Path.Combine(dir, "2026-10-02.jsonl");
+            var other = Path.Combine(dir, "notes.txt");
+            File.WriteAllLines(dirty,
+            [
+                """{"kind":"call","args":{"action":"type","text":"текст письма"},"ts":"t1"}""",
+                """{"kind":"step","target":"w1","ts":"t2"}""",
+            ]);
+            File.WriteAllText(clean, """{"kind":"step","target":"w1","ts":"t3"}""" + "\n");
+            File.WriteAllText(other, """{"args":{"text":"не журнал"}}""");
+            var cleanStamp = File.GetLastWriteTimeUtc(clean).AddMinutes(-5);
+            File.SetLastWriteTimeUtc(clean, cleanStamp);
+
+            var r = JournalRedact.ScrubDirectory(dir);
+            Assert.Equal((2, 1, 1, 0), (r.Files, r.ChangedFiles, r.ChangedLines, r.Skipped.Count));
+            var lines = File.ReadAllLines(dirty);
+            Assert.Equal(2, lines.Length);
+            Assert.DoesNotContain("письма", lines[0]);
+            Assert.Equal("""{"kind":"step","target":"w1","ts":"t2"}""", lines[1]);
+            Assert.Equal(cleanStamp, File.GetLastWriteTimeUtc(clean)); // untouched
+            Assert.Contains("не журнал", File.ReadAllText(other));
+            Assert.Empty(Directory.EnumerateFiles(dir, "*.scrub"));
+
+            Assert.Equal(0, JournalRedact.ScrubDirectory(dir).ChangedFiles); // second run: nothing left
+
+            File.WriteAllLines(clean, ["""{"kind":"call","args":{"text":"сегодняшний"}}"""]);
+            using (new FileStream(clean, FileMode.Append, FileAccess.Write, FileShare.Read)) // the daemon's writer
+            {
+                var locked = JournalRedact.ScrubDirectory(dir);
+                Assert.Equal(["2026-10-02.jsonl"], locked.Skipped);
+            }
+            Assert.Contains("сегодняшний", File.ReadAllText(clean));
+            Assert.Empty(Directory.EnumerateFiles(dir, "*.scrub"));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public void JournalStillWritesRedactedArgs()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "uca-journal-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var j = new Journal(dir))
+                j.Write(new() { ["kind"] = "call", ["args"] = JournalRedact.Args(JsonNode.Parse("""{"text":"секрет"}"""), false) });
+            var line = File.ReadAllText(Directory.EnumerateFiles(dir).Single());
+            Assert.DoesNotContain("секрет", line);
+            Assert.Contains("\"len\":6", line);
+            Assert.Equal(line.TrimEnd(), JournalRedact.ScrubLine(line.TrimEnd())); // new entries need no scrub
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); }
+    }
+}
