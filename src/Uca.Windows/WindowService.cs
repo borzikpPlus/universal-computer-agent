@@ -290,16 +290,25 @@ public sealed class WindowService
         if (IsForeground(h)) return;
         SetForegroundWindow(h);
         if (WaitForeground(h, 60)) return;
+        StopFlash(h); // the refusal started a taskbar flash the user would see
 
-        // Holding Alt lifts the foreground lock (same mechanism Alt+Tab relies on).
-        input.KeyDownUp(0x12, down: true);
-        try
+        // Holding Alt lifts the foreground lock (same mechanism Alt+Tab relies on). A lone Alt tap, though, puts the
+        // window that gets its release into menu mode (Save As dialog: the next Enter opens the address bar instead
+        // of saving). An unassigned key between down and up masks it (AutoHotkey's menu-mask key). Not when the user
+        // already holds Alt: then their own press is the one in effect.
+        if (!InputService.IsDown(0x12))
         {
-            SetForegroundWindow(h);
-            BringWindowToTop(h);
+            input.KeyDownUp(0x12, down: true);
+            try
+            {
+                input.KeyDownUp(MenuMaskKey, down: true);
+                input.KeyDownUp(MenuMaskKey, down: false);
+                SetForegroundWindow(h);
+                BringWindowToTop(h);
+            }
+            finally { input.KeyDownUp(0x12, down: false); }
+            if (WaitForeground(h, 250)) { StopFlash(h); return; }
         }
-        finally { input.KeyDownUp(0x12, down: false); }
-        if (WaitForeground(h, 250)) return;
 
         uint fgThread = GetWindowThreadProcessId(GetForegroundWindow(), out _), me = GetCurrentThreadId();
         if (AttachThreadInput(me, fgThread, true))
@@ -307,9 +316,13 @@ public sealed class WindowService
             try { BringWindowToTop(h); SetForegroundWindow(h); }
             finally { AttachThreadInput(me, fgThread, false); }
         }
+        StopFlash(h);
         if (!WaitForeground(h, 250))
             throw new UcaException(ErrorCodes.FocusLost, $"could not bring {IdOf(h)} to the foreground", retryable: true);
     }
+
+    /// <summary>Unassigned virtual key (0xE8): pressing it means nothing to any app, but it breaks a lone Alt tap.</summary>
+    const ushort MenuMaskKey = 0xE8;
 
     /// <summary>
     /// Keeps the user's window above everything while another window takes keyboard focus behind it. Only ordinary

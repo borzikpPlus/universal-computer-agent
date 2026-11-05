@@ -61,12 +61,19 @@ internal static class Native
     [StructLayout(LayoutKind.Sequential)]
     public struct FLASHWINFO { public uint cbSize; public nint hwnd; public uint dwFlags, uCount, dwTimeout; }
     [DllImport("user32.dll")] public static extern bool FlashWindowEx(ref FLASHWINFO info);
-    public const uint FLASHW_ALL = 3, FLASHW_TIMERNOFG = 12;
+    public const uint FLASHW_STOP = 0, FLASHW_ALL = 3, FLASHW_TIMERNOFG = 12;
 
     /// <summary>Flashes the taskbar button until the window comes to the foreground.</summary>
     public static void Flash(nint hwnd)
     {
         var fi = new FLASHWINFO { cbSize = (uint)Marshal.SizeOf<FLASHWINFO>(), hwnd = hwnd, dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG };
+        FlashWindowEx(ref fi);
+    }
+
+    /// <summary>Stops a taskbar flash (Windows starts one when it refuses a SetForegroundWindow).</summary>
+    public static void StopFlash(nint hwnd)
+    {
+        var fi = new FLASHWINFO { cbSize = (uint)Marshal.SizeOf<FLASHWINFO>(), hwnd = hwnd, dwFlags = FLASHW_STOP };
         FlashWindowEx(ref fi);
     }
 
