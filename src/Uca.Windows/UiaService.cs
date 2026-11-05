@@ -419,7 +419,7 @@ public sealed class UiaService
     /// element is felt there. The nodes are not registered (no eN, no flags): evidence, never something to act on.
     /// Always from the window root: scoping a regex wait to its list container needs the P1.T3 condition spec (follow-up).
     /// </summary>
-    public List<ElementNode> FindLean(nint hwnd, Selector sel, int limit = 1)
+    public List<ElementNode> FindLean(nint hwnd, Selector sel, int limit = 1) => _exec.Run(hwnd, "find", () =>
     {
         using var meter = Meter(hwnd);
         var cond = Condition(sel, out bool decides);
@@ -439,7 +439,7 @@ public sealed class UiaService
             return result;
         }
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "find"); }
-    }
+    });
 
     static ElementNode LeanNode(IUIAutomationElement el)
     {

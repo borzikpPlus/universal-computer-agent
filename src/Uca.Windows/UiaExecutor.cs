@@ -44,7 +44,15 @@ public sealed class UiaExecutor
             spent = Responsiveness.Admit(what, () => Probe(hwnd, _exec.Load(key.Process).Running > 0), BusyBudget,
                 Thread.Sleep, () => Environment.TickCount64);
         }
-        return _exec.Run(key, what, ReadDeadline - TimeSpan.FromMilliseconds(spent), work);
+        // The read runs on a worker thread: carry the caller's poll flag there, or a wait's checks are charged as urgent.
+        bool polling = UiaService.Polling;
+        return _exec.Run(key, what, ReadDeadline - TimeSpan.FromMilliseconds(spent), () =>
+        {
+            bool prev = UiaService.Polling;
+            UiaService.Polling = polling;
+            try { return work(); }
+            finally { UiaService.Polling = prev; }
+        });
     }
 
     public ExecutorStats Stats => _exec.Stats;
