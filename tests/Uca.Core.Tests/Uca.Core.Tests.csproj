@@ -16,4 +16,8 @@
     <ProjectReference Include="..\..\src\Uca.Core\Uca.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="golden\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

@@ -80,14 +80,16 @@ static class Dev
         if (calls.Length == 0)
         {
             var tools = await client.ListToolsAsync();
-            int schemaChars = 0;
+            int schemaChars = 0, tokens = Tokens.Estimate(client.ServerInstructions);
             foreach (var t in tools)
             {
-                var len = t.Description.Length + t.ProtocolTool.InputSchema.GetRawText().Length;
+                var schema = t.ProtocolTool.InputSchema.GetRawText();
+                var len = t.Description.Length + schema.Length;
                 schemaChars += len;
+                tokens += Tokens.Estimate(t.Description) + Tokens.Estimate(schema);
                 Console.WriteLine($"{t.Name}: {len} chars");
             }
-            Console.WriteLine($"total tool defs {schemaChars} chars (~{schemaChars / 3.5:0} tokens) + instructions");
+            Console.WriteLine($"total tool defs {schemaChars} chars; with instructions ~{tokens} tokens (per-script estimate)");
             return 0;
         }
         for (int i = 0; i + 1 < calls.Length; i += 2)
