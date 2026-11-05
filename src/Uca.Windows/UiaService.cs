@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Interop.UIAutomationClient;
 using Uca.Core;
+using WindowElements = Uca.Core.ElementRegistry<Interop.UIAutomationClient.IUIAutomationElement>;
+using Entry = Uca.Core.ElementRegistry<Interop.UIAutomationClient.IUIAutomationElement>.Entry;
 
 namespace Uca.Windows;
 
@@ -34,30 +36,6 @@ public sealed class UiaService
     readonly object _notSupported;
     readonly Lock _lock = new();
     readonly Dictionary<long, WindowElements> _windows = [];
-
-    public sealed class Entry(IUIAutomationElement el, ElementNode node, string runtimeKey)
-    {
-        public IUIAutomationElement El { get; set; } = el;
-        public ElementNode Node { get; set; } = node;
-        public string RuntimeKey { get; set; } = runtimeKey;
-        public bool Rebound { get; set; }
-    }
-
-    sealed class WindowElements
-    {
-        public readonly Dictionary<string, int> IdsByRuntime = [];
-        public readonly Dictionary<int, Entry> Entries = [];
-        public int NextId = 1;
-
-        /// <summary>
-        /// Before a new snapshot. Refs the agent got earlier stay usable (an action's follow-up read must not void
-        /// them; Resolve refreshes or rebinds each one); only a huge registry is dropped, to bound memory.
-        /// </summary>
-        public void Trim()
-        {
-            if (Entries.Count > 20_000) Entries.Clear();
-        }
-    }
 
     public UiaService()
     {
@@ -201,14 +179,7 @@ public sealed class UiaService
         budget--;
         var node = new ElementNode { Parent = parent };
         Fill(el, node);
-        var key = RuntimeKey(el);
-        if (!reg.IdsByRuntime.TryGetValue(key, out var id))
-        {
-            id = reg.NextId++;
-            reg.IdsByRuntime[key] = id;
-        }
-        node.Id = id;
-        reg.Entries[id] = new Entry(el, node, key);
+        reg.Register(RuntimeKey(el), el, node);
 
         if (withChildren && budget > 0)
         {
@@ -342,8 +313,7 @@ public sealed class UiaService
     public Entry Resolve(nint hwnd, int id)
     {
         var reg = Registry(hwnd);
-        Entry? e;
-        lock (_lock) reg.Entries.TryGetValue(id, out e);
+        var e = reg.Get(id);
         if (e is null) throw new UcaException(ErrorCodes.StaleRef, $"e{id} is unknown in this window; call observe");
         try
         {
@@ -371,16 +341,7 @@ public sealed class UiaService
         var hits = Find(hwnd, sel, limit: 3);
         if (hits.Count != 1)
             throw new UcaException(ErrorCodes.StaleRef, $"e{id} {n.Role} \"{Format.Clip(n.Name, 40)}\" disappeared ({hits.Count} similar now); call observe");
-        lock (_lock)
-        {
-            var hit = reg.Entries[hits[0].Id];
-            reg.Entries.Remove(hits[0].Id);
-            reg.IdsByRuntime[hit.RuntimeKey] = id;
-            hit.Node.Id = id;
-            hit.Rebound = true;
-            reg.Entries[id] = hit;
-            return hit;
-        }
+        return reg.Rebind(id, hits[0].Id);
     }
 
     /// <summary>The element at a screen point (name/role for classifying clicks by coordinates).</summary>
@@ -464,7 +425,7 @@ public sealed class UiaService
             int b = int.MaxValue;
             var nodes = path.Select(el => Convert(el, null, reg, ref b, withChildren: false)).ToList();
             var pick = nodes.LastOrDefault(prefer) ?? nodes.LastOrDefault(n => n.Name.Length > 0) ?? nodes[^1];
-            return reg.Entries[pick.Id];
+            return reg.Get(pick.Id)!; // just registered; a Trim would need _lock
         }
     }
 
