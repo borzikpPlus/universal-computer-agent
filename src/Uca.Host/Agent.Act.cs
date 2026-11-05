@@ -143,6 +143,7 @@ public sealed partial class Agent
             var hw = cap.Hwnd != 0 && Windows.Describe(cap.Hwnd) is { } cw && cw.Bounds.Contains(p.X, p.Y) ? cap.Hwnd : WindowService.WindowAt(p.X, p.Y);
             var hwInfo = Windows.Describe(hw);
             NotOwnWindow(hwInfo);
+            if (action != "read") VirtualDesktops.RefuseAct(hwInfo);
             return PointTarget(action, a, hw, hwInfo, p, $"{target}@({p.X},{p.Y})") with { PointText = ocrText };
         }
 
@@ -164,6 +165,7 @@ public sealed partial class Agent
         if (info.Has(WindowFlags.Elevated))
             throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} {info.App} runs as administrator; UCA cannot control it (by design)");
         NotOwnWindow(info);
+        if (action != "read") VirtualDesktops.RefuseAct(info); // plan read steps resolve through here too
 
         if (query is not null)
         {

@@ -274,7 +274,7 @@ Claude Code ──┬── Windows-MCP (Python, UIA + скриншоты)      
 
 - **Окна (Win32):**
   - `EnumWindows`, реальные границы через `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`;
-  - фильтр скрытых UWP-окон по `DWMWA_CLOAKED`;
+  - фильтр скрытых UWP-окон по `DWMWA_CLOAKED`; окно другого виртуального стола (`DWM_CLOAKED_SHELL`, уточнение через `IVirtualDesktopManager` и `VirtualDesktopIDs`) остаётся в списке с меткой ` desk2` / ` other desktop`, читается, а любое действие на нём → `OTHER_DESKTOP` (оно переключило бы стол пользователя);
   - владельцы и модальность;
   - монитор и DPI окна;
   - проверка зависания: `IsHungAppWindow` и `SendMessageTimeout(WM_NULL, 200 мс)`;
@@ -644,7 +644,7 @@ t3 firefox "Inbox" https://mail.example.com/ v=320
  "context": "w9 dialog \"Export\" … (5 ближайших интерактивных элементов)"}
 ```
 
-**Коды ошибок:** `TARGET_NOT_FOUND`, `AMBIGUOUS_TARGET`, `STALE_REF`, `NOT_INTERACTABLE`, `FOCUS_LOST`, `APP_HUNG`, `ELEVATED_TARGET`, `TIMEOUT`, `CANCELLED`, `PAUSED_BY_USER`, `CONFIRMATION_DENIED`, `CONFIRMATION_TIMEOUT`, `POLICY_BLOCKED`, `BROWSER_NOT_CONNECTED`, `CAPTURE_FAILED`, `LIMIT_EXCEEDED`, `INTERNAL`.
+**Коды ошибок:** `TARGET_NOT_FOUND`, `AMBIGUOUS_TARGET`, `STALE_REF`, `NOT_INTERACTABLE`, `FOCUS_LOST`, `APP_HUNG`, `ELEVATED_TARGET`, `OTHER_DESKTOP`, `TIMEOUT`, `CANCELLED`, `PAUSED_BY_USER`, `CONFIRMATION_DENIED`, `CONFIRMATION_TIMEOUT`, `POLICY_BLOCKED`, `BROWSER_NOT_CONNECTED`, `CAPTURE_FAILED`, `LIMIT_EXCEEDED`, `INTERNAL`.
 
 **При неудаче шага** в ответ сразу кладётся минимальный контекст текущего состояния, чтобы Claude не делал лишний `observe`.
 

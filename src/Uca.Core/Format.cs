@@ -56,6 +56,7 @@ public static class Format
         if (w.Has(WindowFlags.Hung)) sb.Append(" HUNG");
         if (w.Has(WindowFlags.Elevated)) sb.Append(" admin(no-access)");
         if (w.Has(WindowFlags.Topmost)) sb.Append(" top");
+        if (w.Has(WindowFlags.OtherDesktop)) sb.Append(VirtualDesktops.Label(w.Desktop));
         return sb.ToString();
     }
 

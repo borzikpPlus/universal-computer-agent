@@ -119,7 +119,8 @@ public sealed class WindowService
     bool IsCandidate(nint h, bool all)
     {
         if (!IsWindowVisible(h)) return false;
-        if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0) return false;
+        // Cloaked windows stay dropped, except those on another virtual desktop: listed (and read), never acted on.
+        if (VirtualDesktopProbe.Place(h).Place == DesktopPlace.Hidden) return false;
         GetWindowThreadProcessId(h, out uint pid);
         if (pid == _ownPid) return false;
         if (all) return true;
@@ -160,8 +161,10 @@ public sealed class WindowService
         if (IsHungAppWindow(h)) flags |= WindowFlags.Hung;
         if (elevated) flags |= WindowFlags.Elevated;
         if ((ex & WS_EX_TOPMOST) != 0) flags |= WindowFlags.Topmost;
+        var (place, desk) = VirtualDesktopProbe.Place(h);
+        if (place == DesktopPlace.Other) flags |= WindowFlags.OtherDesktop;
         return new WindowInfo(IdOf(h), h, (int)pid, app, WindowText(h), cls, kind, Bounds(h),
-            owner != 0 && IsWindowVisible(owner) ? IdOf(owner) : null, flags);
+            owner != 0 && IsWindowVisible(owner) ? IdOf(owner) : null, flags) { Desktop = desk };
     }
 
     public static Rect Bounds(nint h)

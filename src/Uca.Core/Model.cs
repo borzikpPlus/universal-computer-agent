@@ -81,6 +81,7 @@ public enum WindowFlags
     Disabled = 1 << 4,
     Elevated = 1 << 5,
     Topmost = 1 << 6,
+    OtherDesktop = 1 << 7,
 }
 
 public sealed record WindowInfo(
@@ -88,4 +89,6 @@ public sealed record WindowInfo(
     string Kind, Rect Bounds, string? OwnerId, WindowFlags Flags)
 {
     public bool Has(WindowFlags f) => (Flags & f) != 0;
+    /// <summary>With OtherDesktop: the 1-based virtual desktop number, 0 when unknown.</summary>
+    public int Desktop { get; init; }
 }
