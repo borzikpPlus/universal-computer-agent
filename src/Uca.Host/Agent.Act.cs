@@ -121,7 +121,14 @@ public sealed partial class Agent
 
     Target ResolveCore(Session s, string action, JsonElement a)
     {
-        if (action == "launch") return new Target(0, null, null, null, $"\"{A.Str(a, "app")}\"");
+        if (action == "launch")
+        {
+            // Outside any burst: a Start-menu lookup may take seconds, and the gate must judge this very plan.
+            var app = A.Str(a, "app") ?? throw new UcaException(ErrorCodes.BadArgs, "launch needs app");
+            var plan = Windows.ResolveLaunch(app, A.Str(a, "args"));
+            var label = plan.Entry is { } entry && entry != app ? $"\"{app}\" → \"{entry}\"" : $"\"{app}\"";
+            return new Target(0, null, null, null, label) { Launch = plan };
+        }
 
         var target = A.Str(a, "target");
         var winSel = A.Obj(a, "window") is { } w ? WindowSelector.FromJson(w) : null;
@@ -240,15 +247,9 @@ public sealed partial class Agent
     {
         if (action == "launch")
         {
-            // Judge what will really start: a bare name may be an existing file or a .cmd/.bat script on PATH.
-            var app = A.Str(a, "app") ?? "";
-            var resolved = app.IndexOfAny(['\\', '/', ':', '!']) >= 0 ? app
-                : File.Exists(app) ? Path.GetFullPath(app)
-                : WindowService.ResolveOnPath(app) ?? app;
-            return await Confirm(new ActionContext
-            {
-                Action = action, App = Path.GetFileNameWithoutExtension(resolved).ToLowerInvariant(), Launch = resolved, Text = A.Str(a, "args"),
-            }, t.Label, null, ct);
+            // Judge what will really start (the resolved file, script, link or Start-menu entry), not the name typed.
+            var plan = t.Launch ?? throw new UcaException(ErrorCodes.BadArgs, "launch needs app");
+            return await Confirm(plan.Context(), t.Label, null, ct);
         }
         // The focused element counts only if it is in the target window; otherwise it is the user's own (the target's
         // focus is checked again inside the burst, once its window is in front: GuardFocus).
@@ -433,8 +434,26 @@ public sealed partial class Agent
         {
             case "launch":
             {
-                var app = A.Str(a, "app") ?? throw new UcaException(ErrorCodes.BadArgs, "launch needs app");
-                var win = await Foreground(() => Windows.Launch(app, A.Str(a, "args"), A.Int(a, "timeoutMs") ?? 15000), ct, shieldMs: 6000);
+                var plan = t.Launch ?? throw new UcaException(ErrorCodes.BadArgs, "launch needs app");
+                // The shield and hold stay until spike S9 measures whether launched windows steal focus (C8): each launch
+                // is journaled, with the live foreground-lock timeout, as a sample for it.
+                long idleMs = 0, ms = 0;
+                bool tookFocus = false;
+                var win = await Foreground(() =>
+                {
+                    idleMs = Environment.TickCount64 - Monitor.LastInputTick;
+                    var sw = Stopwatch.StartNew();
+                    var w = Windows.Launch(plan, A.Int(a, "timeoutMs") ?? 15000);
+                    ms = sw.ElapsedMilliseconds;
+                    tookFocus = w is not null && WindowService.Foreground() == (nint)w.Handle;
+                    return w;
+                }, ct, shieldMs: 6000);
+                Journal.Write(new()
+                {
+                    ["kind"] = "launch", ["app"] = plan.App, ["via"] = plan.AppsFolder ? "appsfolder" : "shell", ["window"] = win is not null,
+                    ["ms"] = ms, ["tookFocus"] = tookFocus, ["front"] = win is not null && WindowService.Foreground() == (nint)win.Handle,
+                    ["userIdleMs"] = idleMs, ["fgLockMs"] = WindowService.ForegroundLockTimeout(),
+                });
                 if (win is null) return ("shell", " (started; no window yet)");
                 // The new window becomes the session's working window: later keys/text without a target go there.
                 s.LastWindow = (nint)win.Handle;
