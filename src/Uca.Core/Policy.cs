@@ -242,6 +242,15 @@ public static partial class RiskClassifier
         return Ok(Risk.R2, "launch app");
     }
 
+    /// <summary>
+    /// A press with neither an element nor a point: given a bare window the executor would press its centre, a spot
+    /// nobody named, so the gate could not judge it (whatever lies there: Send, Delete…). The caller refuses it.
+    /// Pattern actions count too: without their pattern they fall back to a real click; a drag presses at its source.
+    /// </summary>
+    public static bool BlindPress(string action, bool hasElement, bool hasPoint) =>
+        !hasElement && !hasPoint
+        && action is "click" or "double_click" or "right_click" or "invoke" or "toggle" or "expand" or "collapse" or "select" or "drag";
+
     public static bool IsMessenger(ActionContext c) =>
         Messengers.Contains(c.App ?? "") || HostIn(c.Host, WebMessengers)
         || c.Host is null && Browsers.Contains(c.App ?? "") && c.WindowTitle is { } t && MessengerTitle().IsMatch(t);
