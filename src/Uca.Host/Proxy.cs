@@ -25,9 +25,13 @@ static class Proxy
         var output = Console.OpenStandardOutput();
         var outLock = new SemaphoreSlim(1, 1);
         var pipeLock = new SemaphoreSlim(1, 1);
-        var pending = new ConcurrentDictionary<string, byte>();
+        // Request id → number of the connection it was written to (0 = not written yet). Only requests written to a
+        // connection that broke get "retry": one still waiting to be sent goes to the next connection instead, and must
+        // not get both an error and, later, a real answer (the client would retry it and run the action twice).
+        var pending = new ConcurrentDictionary<string, int>();
         string? init = null, initialized = null;
-        Stream? pipe = null;
+        Conn? conn = null;
+        int gen = 0;
         var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool firstStart = true;
 
@@ -35,16 +39,18 @@ static class Proxy
         {
             await outLock.WaitAsync();
             try { await output.WriteAsync(Utf8.GetBytes(line + "\n")); await output.FlushAsync(); }
+            catch (IOException) { /* Claude Code went away: the main loop ends on EOF */ }
             finally { outLock.Release(); }
         }
 
-        async Task<bool> ToPipe(string line)
+        /// <summary>Writes to the current connection; returns its number, or 0 if there is none or it broke.</summary>
+        async Task<int> ToPipe(string line)
         {
-            var p = pipe;
-            if (p is null) return false;
+            var c = conn;
+            if (c is null) return 0;
             await pipeLock.WaitAsync();
-            try { await p.WriteAsync(Utf8.GetBytes(line + "\n")); await p.FlushAsync(); return true; }
-            catch (IOException) { return false; }
+            try { await c.Pipe.WriteAsync(Utf8.GetBytes(line + "\n")); await c.Pipe.FlushAsync(); return c.Gen; }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException) { return 0; }
             finally { pipeLock.Release(); }
         }
 
@@ -55,35 +61,56 @@ static class Proxy
         {
             while (true)
             {
-                var p = await Connect(allowStart: firstStart || !File.Exists(Paths.ExitFlag));
-                if (p is null) { await Task.Delay(2000); continue; }
-                if (firstStart) { firstStart = false; try { File.Delete(Paths.ExitFlag); } catch (IOException) { } }
-                pipe = p;
-                if (init is not null)
-                {
-                    await ToPipe(WithId(init, ReinitId));
-                    if (initialized is not null) await ToPipe(initialized);
-                    Log.Write("proxy: reattached to a restarted daemon");
-                }
-                connected.TrySetResult();
+                NamedPipeClientStream? p = null;
                 try
                 {
-                    var reader = new StreamReader(p, Utf8);
-                    string? line;
-                    while ((line = await reader.ReadLineAsync()) is not null)
+                    p = await Connect(allowStart: firstStart || !File.Exists(Paths.ExitFlag));
+                    if (p is null) { await Task.Delay(2000); continue; }
+                    if (firstStart) { firstStart = false; try { File.Delete(Paths.ExitFlag); } catch (IOException) { } }
+                    int my = ++gen;
+                    // The client's own initialize goes out through the main loop on the first connection; only a
+                    // reconnect (daemon restarted) needs the handshake replayed, before any other request can use it.
+                    if (my > 1 && init is not null)
                     {
-                        var (id, method) = Peek(line);
-                        if (id == $"\"{ReinitId}\"") continue; // answer to our replayed handshake
-                        if (id is not null && method is null) pending.TryRemove(id, out _);
-                        await Out(line);
+                        var replay = WithId(init, ReinitId) + "\n" + (initialized is null ? "" : initialized + "\n");
+                        await p.WriteAsync(Utf8.GetBytes(replay));
+                        await p.FlushAsync();
+                        Log.Write("proxy: reattached to a restarted daemon");
                     }
+                    conn = new Conn(p, my);
+                    connected.TrySetResult();
+                    try
+                    {
+                        var reader = new StreamReader(p, Utf8);
+                        string? line;
+                        while ((line = await reader.ReadLineAsync()) is not null)
+                        {
+                            var (id, method) = Peek(line);
+                            if (id == $"\"{ReinitId}\"") continue; // answer to our replayed handshake
+                            if (id is not null && method is null) pending.TryRemove(id, out _);
+                            await Out(line);
+                        }
+                    }
+                    catch (Exception ex) // whatever broke the connection, its requests are swept below
+                    {
+                        if (ex is not IOException) Log.Error(ex, "proxy reader");
+                    }
+                    connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    conn = null;
+                    await pipeLock.WaitAsync(); // a write in progress finishes (or fails) before the sweep below
+                    pipeLock.Release();
+                    await p.DisposeAsync();
+                    foreach (var (id, sentOn) in pending.ToList())
+                        if (sentOn == my && pending.TryRemove(id, out _)) await Fail(id, "UCA daemon restarted during this call; it may or may not have run: check before retrying");
                 }
-                catch (IOException) { }
-                pipe = null;
-                connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                await p.DisposeAsync();
-                foreach (var id in pending.Keys.ToList())
-                    if (pending.TryRemove(id, out _)) await Fail(id, "UCA daemon restarted during this call; retry it");
+                catch (Exception ex)
+                {
+                    // Connecting or replaying the handshake failed (the connection was never published). This loop is
+                    // the only way back to the daemon: never let it die.
+                    Log.Error(ex, "proxy connect");
+                    if (p is not null) try { await p.DisposeAsync(); } catch (Exception) { }
+                    await Task.Delay(2000);
+                }
             }
         });
 
@@ -97,8 +124,17 @@ static class Proxy
             bool request = id is not null && method is not null;
             if (request) pending[id!] = 0;
             var ready = connected.Task;
-            if (!ready.IsCompleted) await Task.WhenAny(ready, Task.Delay(20000));
-            if (!await ToPipe(l) && request && pending.TryRemove(id!, out _))
+            // Starting the daemon can take a while (an update in progress: up to 30 s, then its own start-up).
+            if (!ready.IsCompleted) await Task.WhenAny(ready, Task.Delay(50_000));
+            int sentOn = await ToPipe(l);
+            if (!request) continue;
+            if (sentOn != 0)
+            {
+                // Its connection broke right after the write and was already swept: answer it here, once.
+                if (pending.TryUpdate(id!, sentOn, 0) && conn?.Gen != sentOn && pending.TryRemove(id!, out _))
+                    await Fail(id!, "UCA daemon restarted during this call; it may or may not have run: check before retrying");
+            }
+            else if (pending.TryRemove(id!, out _))
                 await Fail(id!, File.Exists(Paths.ExitFlag)
                     ? "UCA was stopped by the user (tray → Exit); ask them to start it again"
                     : "UCA daemon is not available; retry in a few seconds");
@@ -141,14 +177,17 @@ static class Proxy
         return false;
     }
 
+    sealed record Conn(Stream Pipe, int Gen);
+
     static (string? Id, string? Method) Peek(string line)
     {
         try
         {
             using var doc = JsonDocument.Parse(line);
             var r = doc.RootElement;
+            if (r.ValueKind != JsonValueKind.Object) return (null, null); // batches/scalars: relayed as they are
             string? id = r.TryGetProperty("id", out var i) && i.ValueKind != JsonValueKind.Null ? i.GetRawText() : null;
-            string? method = r.TryGetProperty("method", out var m) ? m.GetString() : null;
+            string? method = r.TryGetProperty("method", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : null;
             return (id, method);
         }
         catch (JsonException) { return (null, null); }

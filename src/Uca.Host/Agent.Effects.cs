@@ -18,7 +18,7 @@ public sealed partial class Agent
     void RememberWindow(Session s, nint hwnd, ElementNode root, WindowInfo info)
     {
         s.WinLines[hwnd] = Format.LinesById(Format.Tree(root, CacheOptions(info)).Text);
-        s.RefWindows.Add(hwnd);
+        s.RefWindows.TryAdd(hwnd, 0);
     }
 
     async Task<string> Effects(Session s, CancellationToken ct)
@@ -30,6 +30,12 @@ public sealed partial class Agent
         }
         catch (UcaException) { return ""; } // best effort: the action itself already succeeded
         catch (OperationCanceledException) { return ""; }
+        catch (Exception ex)
+        {
+            // Never turn a done action (a sent message) into an error the model would "fix" by doing it again.
+            Host.Log.Error(ex, "effects");
+            return "";
+        }
     }
 
     string WindowEffects(Session s, nint hwnd)
@@ -75,7 +81,8 @@ public sealed partial class Agent
             while (info.Url != from && info.Status != "complete" && Environment.TickCount64 < until) { await Task.Delay(100, ct); info = Browser.Tab(tab); }
         }
         var res = await Browser.Page(tab, "snapshot", new { max = 400, offset = 0, full = false }, ct);
-        var after = Format.LinesById(A.Str(res, "text") ?? "");
+        RememberDoc(s, tab, res); // the refs reported below belong to this page
+        var after = Format.LinesById(Format.Fence(A.Str(res, "text")));
         var url = A.Str(res, "url") ?? info.Url;
         bool had = s.TabLines.TryGetValue(tab, out var prev);
         s.TabLines[tab] = (url, after);

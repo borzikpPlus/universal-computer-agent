@@ -10,17 +10,25 @@ namespace Uca.Windows;
 /// </summary>
 public static class ClipboardPaste
 {
-    public static void Paste(InputService input, string text, Func<bool>? pasted)
+    /// <summary>
+    /// Pastes text and puts the user's clipboard back. Returns false, without touching anything, when the user's
+    /// clipboard cannot be saved first (another app holds it or renders slowly): the caller types instead.
+    /// </summary>
+    public static bool Paste(InputService input, string text, Func<bool>? pasted)
     {
         DataObject? saved = null;
-        Sta(() =>
+        bool readable = false;
+        bool ours = Sta(gaveUp =>
         {
-            saved = Snapshot();
+            (readable, saved) = Snapshot();
+            // Never replace a clipboard we could not save, nor one we no longer wait for (it would land after our restore).
+            if (!readable || gaveUp()) return;
             var d = new DataObject();
             d.SetText(text.Replace("\r\n", "\n").Replace("\n", "\r\n"), TextDataFormat.UnicodeText);
             MarkPrivate(d);
             Clipboard.SetDataObject(d, copy: true, retryTimes: 10, retryDelay: 30);
         });
+        if (!ours || !readable) return false;
         try
         {
             input.Keys(KeySyntax.Parse("Ctrl+V"));
@@ -32,24 +40,27 @@ public static class ClipboardPaste
         }
         finally
         {
-            Sta(() =>
+            // Best effort: the text is already pasted, so a busy clipboard here must not turn the paste into an error.
+            Sta(_ =>
             {
                 if (saved is { } s && s.GetFormats(false).Length > 0)
                 {
                     MarkPrivate(s);
                     Clipboard.SetDataObject(s, copy: true, retryTimes: 10, retryDelay: 30);
                 }
-                else Clipboard.Clear();
+                else Clipboard.Clear(); // it was empty before
             });
         }
+        return true;
     }
 
-    static DataObject? Snapshot()
+    /// <summary>(could read, copy): could read = false when the clipboard is locked or unreadable.</summary>
+    static (bool, DataObject?) Snapshot()
     {
         IDataObject? cur;
         try { cur = Clipboard.GetDataObject(); }
-        catch (System.Runtime.InteropServices.ExternalException) { return null; }
-        if (cur is null) return null;
+        catch (System.Runtime.InteropServices.ExternalException) { return (false, null); }
+        if (cur is null) return (true, null);
         var copy = new DataObject();
         foreach (var f in cur.GetFormats(false))
         {
@@ -60,7 +71,7 @@ public static class ClipboardPaste
             catch (Exception ex) when (ex is System.Runtime.InteropServices.ExternalException or OutOfMemoryException or NotSupportedException
                                            or System.Runtime.InteropServices.COMException) { /* exotic format: skip */ }
         }
-        return copy;
+        return (true, copy);
     }
 
     static void MarkPrivate(DataObject d)
@@ -71,17 +82,23 @@ public static class ClipboardPaste
         d.SetData("CanUploadToCloudClipboard", new MemoryStream([0, 0, 0, 0]));
     }
 
-    static void Sta(Action a)
+    /// <summary>
+    /// Runs clipboard work on an STA thread. False when it did not finish in 5 s or failed; the body gets a "caller gave
+    /// up" check so a late finish changes nothing.
+    /// </summary>
+    static bool Sta(Action<Func<bool>> a)
     {
-        Exception? err = null;
+        int gaveUp = 0;
+        bool ok = false;
         var t = new Thread(() =>
         {
-            try { a(); }
-            catch (Exception ex) { err = ex; }
-        });
+            try { a(() => Volatile.Read(ref gaveUp) == 1); ok = true; }
+            catch (Exception) { /* locked by another app: reported as false */ }
+        }) { IsBackground = true };
         t.SetApartmentState(ApartmentState.STA);
         t.Start();
-        t.Join(5000);
-        if (err is not null) throw new UcaException(ErrorCodes.ActionFailed, $"clipboard busy: {err.Message}", retryable: true);
+        if (t.Join(5000)) return ok;
+        Volatile.Write(ref gaveUp, 1);
+        return false;
     }
 }

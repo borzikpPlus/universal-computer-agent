@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Uca.Core;
@@ -6,7 +8,10 @@ using Uca.Windows;
 
 namespace Uca.Host;
 
-/// <summary>Per-MCP-connection state: what this Claude session has already seen.</summary>
+/// <summary>
+/// Per-MCP-connection state: what this Claude session has already seen. The client runs read-only tools in parallel,
+/// so everything here may be touched by several calls at once (acts and plans are serialized by the agent's lease).
+/// </summary>
 public sealed class Session
 {
     public string Id { get; } = Guid.NewGuid().ToString("N")[..6];
@@ -14,14 +19,31 @@ public sealed class Session
     public long SeenFg;
     public nint LastWindow;
     public Dictionary<string, TabInfo>? SeenTabs;
+    /// <summary>Guards the Seen/SeenFg/SeenTabs swap: two parallel calls must not both report the same news.</summary>
+    public readonly Lock DeltaLock = new();
     /// <summary>What this session last saw per window / tab: baseline for the diffs that actions report.</summary>
-    public Dictionary<nint, Dictionary<int, string>> WinLines = [];
-    public Dictionary<int, (string Url, Dictionary<int, string> Lines)> TabLines = [];
+    public readonly ConcurrentDictionary<nint, Dictionary<int, string>> WinLines = new();
+    public readonly ConcurrentDictionary<int, (string Url, Dictionary<int, string> Lines)> TabLines = new();
     public nint LastActWindow;
     public bool ExpectNav;
-    public JsonElement? LastRunSteps;
-    /// <summary>Set when the current call types into a password field: its text never reaches the journal.</summary>
-    public bool Secret;
+    StrongBox<JsonElement>? _lastRun;
+    public JsonElement? LastRunSteps
+    {
+        get => Volatile.Read(ref _lastRun)?.Value;
+        set => Volatile.Write(ref _lastRun, value is { } v ? new StrongBox<JsonElement>(v) : null);
+    }
+    static readonly AsyncLocal<StrongBox<bool>?> CallSecret = new();
+    /// <summary>
+    /// Set when the current call types into a password field: its text never reaches the journal. Each tool call has
+    /// its own flag (started by <see cref="BeginCall"/>), so a parallel call cannot clear it.
+    /// </summary>
+    public bool Secret
+    {
+        get => CallSecret.Value?.Value ?? false;
+        set { if (CallSecret.Value is { } box) box.Value = value; }
+    }
+    /// <summary>Gives the tool call running in this async flow its own <see cref="Secret"/> flag.</summary>
+    public static void BeginCall() => CallSecret.Value = new StrongBox<bool>(false);
     public int LastActTab;
     /// <summary>Text field picked without moving the real focus: type/key with no target go there.</summary>
     public (nint Hwnd, int Id) Field;
@@ -29,7 +51,9 @@ public sealed class Session
     /// Windows whose element refs this connection has been shown. Element numbers start over when UCA restarts, so an
     /// eN of any other window is from before the restart and may now name a different element.
     /// </summary>
-    public HashSet<nint> RefWindows = [];
+    public readonly ConcurrentDictionary<nint, byte> RefWindows = new();
+    /// <summary>Content-script instance per tab when this session last read it: eN of an older page are stale.</summary>
+    public readonly ConcurrentDictionary<int, string> TabDocs = new();
 }
 
 /// <summary>A resolved action target: window, optional element, optional screen point.</summary>
@@ -37,6 +61,8 @@ public sealed record Target(nint Hwnd, WindowInfo? Window, UiaService.Entry? Ele
 {
     /// <summary>What UI Automation reports under Point (names a click by coordinates for the risk check).</summary>
     public ElementNode? AtPoint { get; init; }
+    /// <summary>OCR text at Point (c7.oN targets): also judged by the risk check.</summary>
+    public string? PointText { get; init; }
 }
 
 /// <summary>Wires the backends together; one instance per daemon, shared by all sessions.</summary>
@@ -63,6 +89,7 @@ public sealed partial class Agent : IDisposable
         Ui.WinEvent += State.OnWinEvent;
         Browser.Changed += State.Bump;
         Ui.Start();
+        if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
         Policy = new PolicyStore(Ui, Journal);
         Policy.Start();
     }
@@ -98,7 +125,7 @@ public sealed partial class Agent : IDisposable
 
         var (hwnd, elemId) = ResolveScope(s, target, winSel);
         var info = Windows.Describe(hwnd) ?? throw new UcaException(ErrorCodes.StaleRef, "window closed");
-        s.RefWindows.Add(hwnd);
+        s.RefWindows.TryAdd(hwnd, 0);
         sb.Append(Format.Window(info)).Append('\n');
         if (info.Has(WindowFlags.Elevated))
             throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} runs as administrator; UCA cannot read or control it");
@@ -113,7 +140,7 @@ public sealed partial class Agent : IDisposable
         {
             var e = Uia.Resolve(hwnd, eid);
             var text = Uia.ReadText(e, Math.Clamp(A.Int(a, "max") ?? 6000, 100, 100_000));
-            sb.Append(Format.ElementLine(e.Node)).Append('\n').Append("⟦untrusted:text⟧\n").Append(text).Append("\n⟦/untrusted⟧\n");
+            sb.Append(Format.ElementLine(e.Node)).Append('\n').Append("⟦untrusted:text⟧\n").Append(Format.Fence(text)).Append("\n⟦/untrusted⟧\n");
         }
         else
         {
@@ -162,7 +189,7 @@ public sealed partial class Agent : IDisposable
         else if (winSel is not null) hwnd = (nint)FindWindow(winSel).Handle;
         else hwnd = WindowService.Foreground();
         if (hwnd == 0) throw new UcaException(ErrorCodes.TargetNotFound, "no foreground window");
-        if (elem is int stale && !s.RefWindows.Contains(hwnd))
+        if (elem is int stale && !s.RefWindows.ContainsKey(hwnd))
             throw new UcaException(ErrorCodes.StaleRef,
                 $"e{stale} of {Windows.IdOf(hwnd)} was not shown in this session (after a UCA restart element numbers start over and may name other elements); observe {Windows.IdOf(hwnd)} again");
         s.LastWindow = hwnd;
@@ -196,7 +223,8 @@ public sealed partial class Agent : IDisposable
         string what;
         if (region is { Length: 4 })
         {
-            src = new Rect(region[0], region[1], region[2], region[3]);
+            // Only what is on screen: a huge region would just allocate a giant bitmap in the long-lived daemon.
+            src = new Rect(region[0], region[1], region[2], region[3]).Intersect(WindowService.VirtualScreen());
             what = "region";
         }
         else if (target is null or "screen" && A.Obj(a, "window") is null)
@@ -237,7 +265,7 @@ public sealed partial class Agent : IDisposable
         if (ocr)
         {
             sb.Append("⟦untrusted:ocr⟧\n");
-            foreach (var l in cap.Lines) sb.Append('o').Append(l.Id).Append(" \"").Append(Format.Clip(l.Text, 140)).Append("\"\n");
+            foreach (var l in cap.Lines) sb.Append('o').Append(l.Id).Append(" \"").Append(Format.Fence(Format.Clip(l.Text, 140))).Append("\"\n");
             if (cap.Lines.Count == 0) sb.Append("(no text)\n");
             sb.Append("⟦/untrusted⟧\n");
         }
@@ -254,27 +282,31 @@ public sealed partial class Agent : IDisposable
         var now = Windows.List();
         var map = now.ToDictionary(w => w.Handle);
         var fg = now.FirstOrDefault(w => w.Has(WindowFlags.Foreground));
-        var prev = s.Seen;
-        var prevFg = s.SeenFg;
-        s.Seen = map;
-        s.SeenFg = fg?.Handle ?? 0;
-        if (prev is null) return "";
-
-        var parts = new List<string>();
-        foreach (var w in now)
+        // Parallel calls of one session: each piece of news goes to exactly one of them.
+        lock (s.DeltaLock)
         {
-            if (!prev.TryGetValue(w.Handle, out var p))
-                parts.Add($"+{w.Id} {w.Kind} \"{Format.Clip(w.Title, 50)}\" {w.App}");
-            else if (p.Title != w.Title)
-                parts.Add($"~{w.Id} \"{Format.Clip(w.Title, 50)}\"");
-            if (w.Has(WindowFlags.Hung) && !(p?.Has(WindowFlags.Hung) ?? false)) parts.Add($"!{w.Id} HUNG");
+            var prev = s.Seen;
+            var prevFg = s.SeenFg;
+            s.Seen = map;
+            s.SeenFg = fg?.Handle ?? 0;
+            if (prev is null) return "";
+
+            var parts = new List<string>();
+            foreach (var w in now)
+            {
+                if (!prev.TryGetValue(w.Handle, out var p))
+                    parts.Add($"+{w.Id} {w.Kind} \"{Format.Clip(w.Title, 50)}\" {w.App}");
+                else if (p.Title != w.Title)
+                    parts.Add($"~{w.Id} \"{Format.Clip(w.Title, 50)}\"");
+                if (w.Has(WindowFlags.Hung) && !(p?.Has(WindowFlags.Hung) ?? false)) parts.Add($"!{w.Id} HUNG");
+            }
+            foreach (var (h, p) in prev)
+                if (!map.ContainsKey(h)) parts.Add($"-{p.Id}");
+            if (fg is not null && fg.Handle != prevFg) parts.Add($"fg={fg.Id}");
+            TabDelta(s, parts);
+            if (parts.Count == 0) return "";
+            return "Δ " + string.Join("; ", parts.Take(10)) + (parts.Count > 10 ? $"; +{parts.Count - 10} more" : "") + "\n";
         }
-        foreach (var (h, p) in prev)
-            if (!map.ContainsKey(h)) parts.Add($"-{p.Id}");
-        if (fg is not null && fg.Handle != prevFg) parts.Add($"fg={fg.Id}");
-        TabDelta(s, parts);
-        if (parts.Count == 0) return "";
-        return "Δ " + string.Join("; ", parts.Take(10)) + (parts.Count > 10 ? $"; +{parts.Count - 10} more" : "") + "\n";
     }
 
     void TabDelta(Session s, List<string> parts)

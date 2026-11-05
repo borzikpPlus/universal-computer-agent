@@ -14,6 +14,23 @@ public static class Format
     static readonly System.Buffers.SearchValues<char> Invisible = System.Buffers.SearchValues.Create(
         "​‌‍‎‏‪‫‬‭‮⁦⁧⁨⁩﻿");
 
+    /// <summary>App/web text placed inside a ⟦untrusted⟧ block: it must not be able to close the block itself.</summary>
+    public static string Fence(string? s) => (s ?? "").Replace('⟦', '[').Replace('⟧', ']');
+
+    /// <summary>
+    /// Text for the user to judge (confirmation dialog): keeps line breaks, drops invisible/bidi characters that could
+    /// disguise it, and says plainly how much was not shown.
+    /// </summary>
+    public static string ClipBlock(string? s, int max, int maxLines = 25)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        var t = string.Concat(s.Replace("\r\n", "\n").Replace('\r', '\n').Replace('\t', ' ').Where(c => !Invisible.Contains(c)));
+        var shown = string.Join('\n', t.Split('\n').Take(maxLines));
+        if (shown.Length > max) shown = shown[..max];
+        int hidden = t.Length - shown.Length;
+        return hidden <= 0 ? shown : $"{shown}\n… ещё {hidden} символов не показано";
+    }
+
     public static string Clip(string? s, int max)
     {
         if (string.IsNullOrEmpty(s)) return "";
@@ -96,14 +113,14 @@ public static class Format
         var lines = new List<(int Depth, ElementNode Node)>();
         Collect(root, 0, lines, o, isRoot: true);
         var sb = new StringBuilder();
-        int emitted = 0;
-        for (int i = o.Offset; i < lines.Count && emitted < o.MaxItems; i++, emitted++)
+        int emitted = 0, start = Math.Max(0, o.Offset);
+        for (int i = start; i < lines.Count && emitted < o.MaxItems; i++, emitted++)
         {
             var (d, n) = lines[i];
             sb.Append(' ', d).Append(ElementLine(n, o.Bounds)).Append('\n');
         }
-        int rest = lines.Count - o.Offset - emitted;
-        if (rest > 0) sb.Append("… +").Append(rest).Append(" more (offset=").Append(o.Offset + emitted).Append(")\n");
+        int rest = lines.Count - start - emitted;
+        if (rest > 0) sb.Append("… +").Append(rest).Append(" more (offset=").Append(start + emitted).Append(")\n");
         return (sb.ToString(), emitted, lines.Count);
     }
 

@@ -19,7 +19,11 @@ public sealed class PhysicalInputMonitor
 }
 
 /// <summary>A physical input event held back by the shield (keyboard: vk/scan/flags; mouse: point/data).</summary>
-public readonly record struct RawInput(bool Keyboard, uint Msg, uint Vk, uint Scan, uint Flags, int X, int Y, uint MouseData);
+public readonly record struct RawInput(bool Keyboard, uint Msg, uint Vk, uint Scan, uint Flags, int X, int Y, uint MouseData)
+{
+    /// <summary>A key or mouse button going up (replaying only these can never press anything).</summary>
+    public bool IsRelease => Keyboard ? Msg is WM_KEYUP or WM_SYSKEYUP : Msg is WM_LBUTTONUP or WM_RBUTTONUP or WM_MBUTTONUP;
+}
 
 /// <summary>SendInput wrapper: layout-independent text, VK hotkeys, absolute mouse in physical pixels.</summary>
 public sealed class InputService(PhysicalInputMonitor monitor)
@@ -120,7 +124,7 @@ public sealed class InputService(PhysicalInputMonitor monitor)
                 Thread.Sleep(wordPauseMs);
                 continue;
             }
-            if (++n % Math.Max(1, chunk) == 0)
+            if (++n % Math.Max(1, chunk) == 0 && !char.IsHighSurrogate(ch)) // never split an emoji between two SendInput calls
             {
                 CheckUser();
                 Send([.. batch]);
@@ -213,15 +217,22 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         Move(x1, y1);
         Thread.Sleep(30);
         Send([Mouse(MOUSEEVENTF_LEFTDOWN)]);
-        Thread.Sleep(60);
-        const int steps = 12;
-        for (int i = 1; i <= steps; i++)
+        try
         {
-            Move(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
-            Thread.Sleep(12);
+            Thread.Sleep(60);
+            const int steps = 12;
+            for (int i = 1; i <= steps; i++)
+            {
+                Move(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
+                Thread.Sleep(12);
+            }
+            Thread.Sleep(40);
         }
-        Thread.Sleep(40);
-        Send([Mouse(MOUSEEVENTF_LEFTUP)]);
+        finally
+        {
+            // Even if a move failed midway (secure desktop, UIPI), the button must not stay down.
+            try { Send([Mouse(MOUSEEVENTF_LEFTUP)]); } catch (UcaException) { }
+        }
     }
 
     static bool IsExtended(ushort vk) => vk is 0x21 or 0x22 or 0x23 or 0x24 or 0x25 or 0x26 or 0x27 or 0x28

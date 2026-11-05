@@ -15,6 +15,8 @@ public sealed partial class Agent
     nint _pinned; // the user's window held on top during a keyboard burst
     nint _userWindow; // foreground when the current act/run began
     long _actionStart;
+    /// <summary>The user pressed Esc during a burst of the current act/run: the rest of a plan must not run.</summary>
+    volatile bool _userStopped;
 
     /// <summary>Called when an act/run begins (under the lease); end=true when it is over.</summary>
     void NoteUserWindow(bool end = false)
@@ -70,9 +72,21 @@ public sealed partial class Agent
             for (int i = 0; i < 4 && WindowService.Foreground() == user; i++) Thread.Sleep(20);
             if (user != 0 && WindowService.Foreground() != user) GiveBack(user, 0);
             if (pinned) WindowService.Unpin(user);
-            var (held, _) = Ui.ShieldEnd();
-            Input.Replay(held);
+            // Invisible to the user and their Esc reaches their own app: it closes their popup, it does not stop UCA.
+            EndShield(user, honourEsc: false);
         }
+    }
+
+    /// <summary>
+    /// Replays what the user typed meanwhile, but only into their own window: if it could not be given back, their
+    /// keystrokes (a password, a message ending in Enter) would land in the agent's target instead.
+    /// </summary>
+    void EndShield(nint user, bool honourEsc = true)
+    {
+        var (held, aborted) = Ui.ShieldEnd();
+        if (aborted && honourEsc) _userStopped = true;
+        if (user == 0 || WindowService.Foreground() == user) Input.Replay(held);
+        else Input.Replay(held.Where(e => e.IsRelease).ToList()); // releases only: nothing stays stuck, nothing is typed
     }
 
     void Quietly(Action body) => Quietly(() => { body(); return 0; });
@@ -81,24 +95,33 @@ public sealed partial class Agent
         bool keyboard = false)
     {
         await WaitUserIdle(waitIdleMs, ct);
+        // The wait above can take a while: the user may have switched control off (Ctrl+Alt+Esc) or pressed Esc meanwhile.
+        if (Ui.ControlDisabled)
+            throw new UcaException(ErrorCodes.Disabled, "the user disabled computer control (tray / Ctrl+Alt+Esc); ask them to re-enable");
+        if (_userStopped) throw new UcaException(ErrorCodes.PausedByUser, "the user pressed Esc; action not started. Wait for the user or ask them.");
         bool restore = !keepFocus; // the user may be watching without touching anything: always give their window back
         var prevFg = UserWindow();
         var prevCursor = InputService.Cursor();
         Ui.ShieldBegin(shieldMs);
-        Input.BeginAction();
-        _pinned = keyboard && restore && prevFg != 0 && Windows.PinOnTop(prevFg) ? prevFg : 0;
         try
         {
+            Input.BeginAction();
+            _pinned = keyboard && restore && prevFg != 0 && Windows.PinOnTop(prevFg) ? prevFg : 0;
             return await body();
         }
         finally
         {
-            if (restore && prevFg != 0) GiveBack(prevFg, 350);
-            if (_pinned != 0) WindowService.Unpin(_pinned); // after its focus is back, so it never drops below the target
-            _pinned = 0;
-            InputService.SetCursor(prevCursor);
-            var (held, _) = Ui.ShieldEnd();
-            Input.Replay(held);
+            try
+            {
+                if (restore && prevFg != 0) GiveBack(prevFg, 350);
+            }
+            finally
+            {
+                if (_pinned != 0) WindowService.Unpin(_pinned); // after its focus is back, so it never drops below the target
+                _pinned = 0;
+                InputService.SetCursor(prevCursor);
+                EndShield(prevFg);
+            }
         }
     }
 

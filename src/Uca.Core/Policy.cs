@@ -8,10 +8,10 @@ public enum Risk { R0 = 0, R1 = 1, R2 = 2, R3 = 3 }
 public static class Kinds
 {
     public const string Send = "send", Delete = "delete", Pay = "pay", Install = "install", System = "system",
-        Eval = "eval", Password = "password", Overwrite = "overwrite", Edit = "edit", Unknown = "unknown";
+        Eval = "eval", Password = "password", Overwrite = "overwrite", Edit = "edit", Command = "command", Unknown = "unknown";
 
     /// <summary>Kinds a policy rule may name; "unknown" never can.</summary>
-    public static readonly HashSet<string> Allowable = [Send, Delete, Pay, Install, System, Eval, Password, Overwrite, Edit];
+    public static readonly HashSet<string> Allowable = [Send, Delete, Pay, Install, System, Eval, Password, Overwrite, Edit, Command];
 }
 
 public sealed record Verdict(Risk Risk, string Reason, string Kind);
@@ -27,6 +27,8 @@ public sealed record ActionContext
     public string? Keys { get; init; }
     public string? Text { get; init; }
     public string? Op { get; init; }
+    /// <summary>launch: what is started (path, command, Start-menu name or URL). Its arguments go in <see cref="Text"/>.</summary>
+    public string? Launch { get; init; }
     public bool TargetIsPassword { get; init; }
     /// <summary>The target is a screen point (capture/window coordinates), not a named element.</summary>
     public bool ByPoint { get; init; }
@@ -69,21 +71,53 @@ public static partial class RiskClassifier
         "compmgmt", "devmgmt", "diskmgmt", "windowsupdate", "sysdm", "msconfig",
     };
 
+    // Shells, interpreters and installers: started with arguments they run whatever those say.
+    static readonly HashSet<string> CommandRunners = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cmd", "powershell", "pwsh", "powershell_ise", "wscript", "cscript", "mshta", "rundll32", "regsvr32", "msiexec",
+        "bash", "wsl", "sh", "python", "pythonw", "py", "node", "reg", "schtasks", "sc", "netsh", "bcdedit", "certutil",
+        "bitsadmin", "winget", "choco", "scoop", "taskkill", "shutdown", "diskpart", "cipher", "wmic", "msbuild",
+        "installutil", "forfiles", "robocopy", "curl", "wget",
+    };
+
+    // Started directly, these run code or change the system: scripts, installers, shortcuts to anything.
+    static readonly HashSet<string> ScriptExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp", ".msix",
+        ".appx", ".scr", ".reg", ".cpl", ".msc", ".pif", ".com", ".url", ".application", ".lnk", ".py", ".pyw",
+    };
+
+    static readonly HashSet<string> Browsers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "browser", "yandex", "arc",
+    };
+
+    // Elements a space or Enter "presses" when they have the focus.
+    static bool Pressable(string? role) => role is "button" or "menuitem" or "link" or "split" or "check" or "radio" or "tabitem";
+
     // Danger words by kind; whole words only ("Sender", "Deleted items", "Installed apps" stay harmless).
     const string W1 = @"(?<![\p{L}])(?:", W2 = @")(?![\p{L}])";
     const RegexOptions Ci = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
 
-    [GeneratedRegex(W1 + @"delete|erase|wipe|reset|empty recycle bin|удалить|стереть|сбросить|очистить корзину|(?:format|форматировать)\s+(?:the\s+)?(?:disk|drive|volume|partition|диск|том|раздел)" + W2, Ci)]
+    [GeneratedRegex(W1 + @"delete|erase|wipe|reset|remove|discard|move to trash|clear history|empty recycle bin|удалить|стереть|сбросить|очистить корзину|очистить историю|(?:format|форматировать)\s+(?:the\s+)?(?:disk|drive|volume|partition|диск|том|раздел)" + W2, Ci)]
     private static partial Regex DeleteWords();
 
-    [GeneratedRegex(W1 + @"pay|buy|purchase|checkout|place order|order now|transfer|confirm purchase|оплатить|купить|заказать|оформить заказ|перевести|подтвердить оплату" + W2, Ci)]
+    [GeneratedRegex(W1 + @"pay|buy|purchase|checkout|place (?:your )?order|order now|transfer|confirm purchase|оплатить|купить|заказать|оформить заказ|перевести|подтвердить оплату" + W2, Ci)]
     private static partial Regex PayWords();
 
     [GeneratedRegex(W1 + @"install|uninstall|установить" + W2, Ci)]
     private static partial Regex InstallWords();
 
-    [GeneratedRegex(W1 + @"send|post|publish|tweet|share|submit|sign and send|отправить|опубликовать|поделиться" + W2, Ci)]
+    [GeneratedRegex(W1 + @"send|post|publish|tweet|share|submit|forward|sign and send|отправить|опубликовать|поделиться|переслать" + W2, Ci)]
     private static partial Regex SendWords();
+
+    // Web messengers in a browser window that UCA drives through UI Automation, when the extension cannot name the site.
+    [GeneratedRegex(W1 + @"whatsapp|telegram|discord|slack|messenger|microsoft teams|skype" + W2, Ci)]
+    private static partial Regex MessengerTitle();
+
+    // A URL or protocol link ("https://…", "ms-settings:", "steam://…"); a drive letter "C:\" is not one.
+    [GeneratedRegex(@"^[a-z][a-z0-9+.\-]+:", Ci)]
+    private static partial Regex UriScheme();
 
     [GeneratedRegex(@"^\s*(edit|изменить|редактировать)(?![\p{L}])", Ci)]
     private static partial Regex EditWord();
@@ -105,12 +139,13 @@ public static partial class RiskClassifier
             case "window":
                 return c.Op == "close" ? Ok(Risk.R2, "close window") : Ok();
             case "launch":
-                return Ok(Risk.R2, "launch app");
+                return Launch(c);
             case "navigate" or "tab":
                 return Ok();
             case "eval":
                 return Ask(Kinds.Eval, "runs JavaScript inside the page (can read and send its data)");
             case "drag":
+                // A drag that ends on the element it started from is a click: the executor classifies that one as "click".
                 return app.Equals("explorer", StringComparison.OrdinalIgnoreCase) ? Ok(Risk.R2, "drag in Explorer moves files") : Ok();
         }
 
@@ -119,15 +154,20 @@ public static partial class RiskClassifier
 
         if (c.Action is "type" or "set_value")
         {
-            if (messenger && c.Text is { } t && t.Contains('\n'))
+            var text = c.Text ?? "";
+            if (messenger && text.Contains('\n'))
                 return Ask(Kinds.Send, $"text with Enter in {AppName(c)} sends a message");
             if (system && c.Action == "set_value") return Ask(Kinds.System, "changes a system setting");
+            // Typing at a point clicks it first; a space or Enter typed into a button presses it.
+            if ((c.ByPoint || Pressable(c.Role) && text.AsSpan().IndexOfAny(' ', '\n') >= 0) && ByLabel(c, messenger, system, "click") is { } v)
+                return v;
             return Ok();
         }
 
         if (c.Action is "key" or "hotkey")
         {
-            foreach (var k in KeySyntax.Parse(c.Keys ?? ""))
+            var chords = KeySyntax.Parse(c.Keys ?? "");
+            foreach (var k in chords)
             {
                 bool enter = k.Key == "enter";
                 if (messenger && enter && !k.Has("shift"))
@@ -142,11 +182,22 @@ public static partial class RiskClassifier
                         ? Ask(Kinds.Overwrite, $"Ctrl+S overwrites the existing file \"{file}\"")
                         : Ok(Risk.R2, "saves a new document (Save As dialog)");
             }
+            // Enter or Space on a focused button presses it (a key never clicks a screen point, so ByPoint is moot). Only
+            // pressable elements: a page or a file item named "How to reset…" is not a button.
+            if (!c.ByPoint && Pressable(c.Role) && chords.Any(k => k.Key is "enter" or "space") && ByLabel(c, messenger, system, "click") is { } pressed)
+                return pressed;
             return system ? Ok(Risk.R2, "keys in system settings") : Ok();
         }
 
-        // click, double_click, right_click, invoke, toggle, select, expand, collapse
-        if (c.Action == "right_click" || c.Action is "expand" or "collapse") return Ok();
+        // click, double_click, right_click, invoke, toggle, select, expand, collapse.
+        // expand/collapse/toggle/select fall back to a real click when the element lacks their pattern: judge them as clicks.
+        if (c.Action == "right_click") return Ok();
+        return ByLabel(c, messenger, system, c.Action) ?? Ok();
+    }
+
+    /// <summary>What pressing the target element would do, judged by its name (null: nothing risky).</summary>
+    static Verdict? ByLabel(ActionContext c, bool messenger, bool system, string action)
+    {
         var label = c.Name ?? "";
         var what = $"{c.Role ?? "element"} \"{Format.Clip(label, 40)}\"";
         if (DeleteWords().IsMatch(label)) return Ask(Kinds.Delete, what);
@@ -158,15 +209,38 @@ public static partial class RiskClassifier
             return Ask(Kinds.Overwrite, $"\"{Format.Clip(label, 30)}\" overwrites the existing file \"{f}\"");
         if (YesWord().IsMatch(label) && c.WindowTitle is { } wt && ReplaceDialog().IsMatch(wt))
             return Ask(Kinds.Overwrite, $"confirms replacing a file (\"{Format.Clip(wt, 40)}\")");
-        if (system && c.Action is "toggle" or "select" or "click" && c.Role is "check" or "radio" or "combo" or "slider" or "button")
+        if (system && action is "toggle" or "select" or "click" or "expand" or "collapse" && c.Role is "check" or "radio" or "combo" or "slider" or "button")
             return Ask(Kinds.System, "changes a system setting");
         // A click by coordinates in a messenger whose target can't be named could be "send" or anything else.
         if (messenger && c.ByPoint && label.Length == 0)
             return Ask(Kinds.Unknown, $"click by coordinates on an unnamed element in {AppName(c)}");
-        return Ok();
+        return null;
     }
 
-    public static bool IsMessenger(ActionContext c) => Messengers.Contains(c.App ?? "") || HostIn(c.Host, WebMessengers);
+    /// <summary>
+    /// Starting a program, with a file to open or a web page, is everyday work. What runs arbitrary code is not: a shell,
+    /// interpreter or installer given arguments, a script/installer/shortcut file, a non-web link (its handler does what
+    /// the link says). <see cref="ActionContext.Launch"/> is the resolved path when the app was found on PATH.
+    /// </summary>
+    static Verdict Launch(ActionContext c)
+    {
+        var what = (c.Launch ?? "").Trim().Trim('"');
+        bool web = what.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || what.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        if (web) return Ok(Risk.R2, "opens a web page");
+        if (UriScheme().IsMatch(what))
+            return Ask(Kinds.Command, $"opens the link \"{Format.Clip(what, 60)}\" (its handler app does what the link says)");
+        // Paths only (the executor resolves PATH commands and existing files to full paths): a Start-menu name such as
+        // "Node.js" merely looks like a script.
+        if (what.IndexOfAny(['\\', '/']) >= 0 && ScriptExtensions.Contains(Path.GetExtension(what)))
+            return Ask(Kinds.Command, $"runs \"{Format.Clip(Path.GetFileName(what), 40)}\" (a script, installer or shortcut)");
+        if (!string.IsNullOrWhiteSpace(c.Text) && CommandRunners.Contains(Path.GetFileNameWithoutExtension(what)))
+            return Ask(Kinds.Command, $"starts {Path.GetFileNameWithoutExtension(what)} with arguments (it runs whatever they say)");
+        return Ok(Risk.R2, "launch app");
+    }
+
+    public static bool IsMessenger(ActionContext c) =>
+        Messengers.Contains(c.App ?? "") || HostIn(c.Host, WebMessengers)
+        || c.Host is null && Browsers.Contains(c.App ?? "") && c.WindowTitle is { } t && MessengerTitle().IsMatch(t);
 
     static string AppName(ActionContext c) => c.Host ?? c.App ?? "app";
 

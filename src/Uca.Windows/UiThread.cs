@@ -35,6 +35,12 @@ public sealed class UiThread : IDisposable
     public event Action? ExitRequested;
     public volatile bool ControlDisabled;
     public (int X, int Y) LastPhysicalClick { get; private set; }
+    /// <summary>Set when a hook or the kill-switch hotkey could not be installed (the host logs it).</summary>
+    public string? SetupError { get; private set; }
+
+    // What the user physically holds down right now (keys by VK, mouse buttons by their down message), as the hooks saw it.
+    readonly bool[] _keyDown = new bool[256];
+    readonly HashSet<uint> _buttonDown = [];
 
     public UiThread(PhysicalInputMonitor monitor, string stateDir, string journalDir)
     {
@@ -81,6 +87,8 @@ public sealed class UiThread : IDisposable
         var mod = GetModuleHandleW(null);
         _mouseHook = SetWindowsHookExW(WH_MOUSE_LL, _mouseProc, mod, 0);
         _kbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, _kbdProc, mod, 0);
+        // Without them UCA cannot tell the user's input from its own: no pause on user activity, no physical-click check.
+        if (_mouseHook == 0 || _kbdHook == 0) SetupError = "low-level input hooks not installed: confirmations cannot be approved";
 
         _winEventProc = OnWinEvent;
         foreach (var (min, max) in new[]
@@ -93,7 +101,8 @@ public sealed class UiThread : IDisposable
             _winHooks.Add(SetWinEventHook(min, max, 0, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
 
         // Kill switch: Ctrl+Alt+Esc toggles "control disabled".
-        RegisterHotKey(_host.Handle, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x1B);
+        if (!RegisterHotKey(_host.Handle, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x1B))
+            SetupError = (SetupError is null ? "" : SetupError + "; ") + "Ctrl+Alt+Esc is taken by another app: use the tray menu to disable control";
         Application.AddMessageFilter(new HotkeyFilter(() => SetDisabled(!ControlDisabled)));
 
         _ready.Set();
@@ -122,7 +131,7 @@ public sealed class UiThread : IDisposable
     // the shield expires on its own even if the agent hangs; Esc ends it at once and aborts the agent's action.
 
     long _shieldUntil;
-    bool _shieldAborted, _shieldKeysOnly;
+    bool _shieldAborted, _shieldKeysOnly, _shieldOpen;
     readonly Lock _shieldLock = new();
     readonly List<RawInput> _shieldBuf = [];
 
@@ -131,25 +140,62 @@ public sealed class UiThread : IDisposable
     /// <param name="keysOnly">Hold only the keyboard (background actions: the cursor is not ours, keys might land in the wrong window).</param>
     public void ShieldBegin(int maxMs, bool keysOnly = false)
     {
-        lock (_shieldLock) { _shieldBuf.Clear(); _shieldAborted = false; _shieldKeysOnly = keysOnly; }
+        lock (_shieldLock) { _shieldBuf.Clear(); _shieldAborted = false; _shieldKeysOnly = keysOnly; _shieldOpen = true; }
         Volatile.Write(ref _shieldUntil, Environment.TickCount64 + maxMs);
     }
 
-    /// <summary>Ends the shield; returns the user's held-back input (to replay) and whether they pressed Esc.</summary>
+    /// <summary>
+    /// Ends the shield; returns the user's held-back input (to replay) and whether they pressed Esc. A key or button
+    /// pressed while held but released after the shield expired (its release went through live) gets its release
+    /// appended, so replaying the press can never leave Ctrl/Alt/a mouse button stuck down.
+    /// </summary>
     public (List<RawInput> Held, bool Aborted) ShieldEnd()
     {
         Volatile.Write(ref _shieldUntil, 0);
         lock (_shieldLock)
         {
+            _shieldOpen = false;
             var held = new List<RawInput>(_shieldBuf);
             _shieldBuf.Clear();
+            var openKeys = new Dictionary<uint, RawInput>();
+            var openButtons = new Dictionary<uint, RawInput>();
+            foreach (var e in held)
+            {
+                if (e.Keyboard)
+                {
+                    if (e.IsRelease) openKeys.Remove(e.Vk);
+                    else openKeys[e.Vk] = e;
+                }
+                else if (ButtonUpOf(e.Msg) is { } up) openButtons[up] = e;
+                else if (e.IsRelease) openButtons.Remove(e.Msg);
+            }
+            foreach (var (vk, down) in openKeys)
+                if (!_keyDown[vk & 0xFF])
+                    held.Add(down with { Msg = down.Msg == WM_SYSKEYDOWN ? (uint)WM_SYSKEYUP : WM_KEYUP });
+            foreach (var (up, down) in openButtons)
+            {
+                bool stillDown;
+                lock (_buttonDown) stillDown = _buttonDown.Contains(down.Msg);
+                if (!stillDown) held.Add(down with { Msg = up });
+            }
             return (held, _shieldAborted);
         }
     }
 
-    void Hold(RawInput e)
+    static uint? ButtonUpOf(uint msg) => msg switch
     {
-        lock (_shieldLock) if (_shieldBuf.Count < 2000) _shieldBuf.Add(e);
+        WM_LBUTTONDOWN => WM_LBUTTONUP, WM_RBUTTONDOWN => WM_RBUTTONUP, WM_MBUTTONDOWN => WM_MBUTTONUP, _ => null,
+    };
+
+    /// <summary>Holds the event if the shield is still open; false = let it through (ShieldEnd already took the buffer).</summary>
+    bool Hold(RawInput e)
+    {
+        lock (_shieldLock)
+        {
+            if (!_shieldOpen || !Shielding) return false;
+            if (_shieldBuf.Count < 2000) _shieldBuf.Add(e);
+            return true;
+        }
     }
 
     unsafe nint MouseHook(int code, nint wParam, nint lParam)
@@ -157,15 +203,22 @@ public sealed class UiThread : IDisposable
         if (code >= 0)
         {
             var s = (MSLLHOOKSTRUCT*)lParam;
+            int msg = (int)wParam;
+            if ((s->flags & LLMHF_INJECTED) == 0)
+            {
+                lock (_buttonDown)
+                {
+                    if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN) _buttonDown.Add((uint)msg);
+                    else if (msg is WM_LBUTTONUP or WM_RBUTTONUP or WM_MBUTTONUP) _buttonDown.Remove((uint)msg - 1);
+                }
+            }
             if ((s->flags & LLMHF_INJECTED) == 0 && Shielding && !_shieldKeysOnly)
             {
-                int m = (int)wParam;
-                if (m != WM_MOUSEMOVE) Hold(new RawInput(false, (uint)m, 0, 0, 0, s->pt.X, s->pt.Y, s->mouseData));
-                return 1; // moves are dropped: the cursor goes back to where the user left it anyway
+                if (msg == WM_MOUSEMOVE) return 1; // moves are dropped: the cursor goes back to where the user left it anyway
+                if (Hold(new RawInput(false, (uint)msg, 0, 0, 0, s->pt.X, s->pt.Y, s->mouseData))) return 1;
             }
             if ((s->flags & LLMHF_INJECTED) == 0)
             {
-                int msg = (int)wParam;
                 if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN)
                 {
                     LastPhysicalClick = (s->pt.X, s->pt.Y);
@@ -190,6 +243,7 @@ public sealed class UiThread : IDisposable
             var s = (KBDLLHOOKSTRUCT*)lParam;
             int m = (int)wParam;
             bool physical = (s->flags & LLKHF_INJECTED) == 0;
+            if (physical) _keyDown[s->vkCode & 0xFF] = m is WM_KEYDOWN or WM_SYSKEYDOWN;
             if (physical && Shielding)
             {
                 if (s->vkCode == 0x1B) // Esc: the user wants their machine back now
@@ -197,15 +251,22 @@ public sealed class UiThread : IDisposable
                     Volatile.Write(ref _shieldUntil, 0);
                     lock (_shieldLock) _shieldAborted = true;
                     _monitor.MarkInput();
+                    // Ctrl and Alt were held back, so the system never sees the kill-switch hotkey: honour it here.
+                    if (m is WM_KEYDOWN or WM_SYSKEYDOWN && IsDown(0x11, 0xA2, 0xA3) && IsDown(0x12, 0xA4, 0xA5))
+                    {
+                        Post(() => { if (!ControlDisabled) SetDisabled(true); });
+                        return 1;
+                    }
                     return CallNextHookEx(0, code, wParam, lParam);
                 }
-                Hold(new RawInput(true, (uint)m, s->vkCode, s->scanCode, s->flags, 0, 0, 0));
-                return 1;
+                if (Hold(new RawInput(true, (uint)m, s->vkCode, s->scanCode, s->flags, 0, 0, 0))) return 1;
             }
             if (physical && m is WM_KEYDOWN or WM_SYSKEYDOWN) _monitor.MarkInput();
         }
         return CallNextHookEx(0, code, wParam, lParam);
     }
+
+    bool IsDown(params uint[] vks) => vks.Any(vk => _keyDown[vk]);
 
     void OnWinEvent(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {
@@ -265,10 +326,12 @@ public sealed class UiThread : IDisposable
         return Icon.FromHandle(bmp.GetHicon());
     }
 
-    void Post(Action a)
+    bool Post(Action a)
     {
         var h = _host;
-        if (h is { IsHandleCreated: true, IsDisposed: false }) h.BeginInvoke(a);
+        if (h is not { IsHandleCreated: true, IsDisposed: false }) return false;
+        try { h.BeginInvoke(a); return true; }
+        catch (InvalidOperationException) { return false; } // window destroyed meanwhile
     }
 
     // ---- Confirmation ------------------------------------------------------------------------------------------
@@ -278,13 +341,16 @@ public sealed class UiThread : IDisposable
     /// window messages from other processes are ignored, and the window has no actionable UIA elements.
     /// Returns true/false, or null on timeout.
     /// </summary>
-    public Task<bool?> ConfirmAsync(string headline, string details, TimeSpan timeout)
+    public Task<bool?> ConfirmAsync(string headline, string details, TimeSpan timeout, CancellationToken ct = default)
     {
         var tcs = new TaskCompletionSource<bool?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Post(() =>
+        // No UI thread, no dialog: refuse at once instead of leaving the caller (and UCA's action lease) waiting forever.
+        if (!Post(() =>
         {
             var dlg = new ConfirmForm(headline, details, timeout, this, _monitor);
-            dlg.FormClosed += (_, _) => tcs.TrySetResult(dlg.Result);
+            // The call was cancelled (client gave up): the question is void, close it as a refusal.
+            var reg = ct.Register(() => Post(() => { if (!dlg.IsDisposed) dlg.Cancel(); }));
+            dlg.FormClosed += (_, _) => { reg.Dispose(); tcs.TrySetResult(dlg.Result); };
             dlg.Show();
             if (!IsWindowVisible(dlg.Handle)) ShowWindow(dlg.Handle, SW_SHOW); // never let a start-hidden hint swallow it
             dlg.Activate();
@@ -292,7 +358,7 @@ public sealed class UiThread : IDisposable
             SystemSounds.Exclamation.Play();
             Flash(dlg.Handle);
             _tray?.ShowBalloonTip(10000, "UCA ждёт вашего подтверждения", headline, ToolTipIcon.Warning);
-        });
+        })) tcs.TrySetResult(false);
         return tcs.Task;
     }
 
@@ -304,6 +370,10 @@ public sealed class UiThread : IDisposable
         readonly PhysicalInputMonitor _monitor;
         readonly System.Windows.Forms.Timer _timer = new() { Interval = 500 };
         Rectangle _allow, _deny;
+        int _detailsHeight;
+        long _shownTick = long.MaxValue;
+        // A click already on its way when the dialog popped up under the cursor must not approve it.
+        const int ArmMs = 700;
         public bool? Result { get; private set; }
 
         public ConfirmForm(string headline, string details, TimeSpan timeout, UiThread ui, PhysicalInputMonitor monitor)
@@ -317,7 +387,13 @@ public sealed class UiThread : IDisposable
             ShowInTaskbar = true;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.None; // sizes are scaled by hand from DeviceDpi
-            ClientSize = new Size(Scale(560), Scale(300));
+            // Tall enough for everything the user is approving (long code, multi-line text), within the screen.
+            int width = Scale(620);
+            using (var bf = new Font("Segoe UI", 10f))
+                _detailsHeight = TextRenderer.MeasureText(details, bf, new Size(width - 2 * Scale(18), int.MaxValue), TextFormatFlags.WordBreak).Height;
+            int maxDetails = Math.Max(Scale(150), (Screen.PrimaryScreen?.WorkingArea.Height ?? Scale(800)) * 8 / 10 - Scale(170));
+            _detailsHeight = Math.Clamp(_detailsHeight + Scale(6), Scale(150), maxDetails);
+            ClientSize = new Size(width, Scale(150) + _detailsHeight);
             BackColor = Color.White;
             DoubleBuffered = true;
             int ticks = 0;
@@ -345,7 +421,7 @@ public sealed class UiThread : IDisposable
             using var btnf = new Font("Segoe UI Semibold", 10.5f);
             TextRenderer.DrawText(g, _headline, hf, new Rectangle(pad, pad, ClientSize.Width - 2 * pad, Scale(52)), Color.FromArgb(160, 30, 30),
                 TextFormatFlags.WordBreak);
-            TextRenderer.DrawText(g, _details, bf, new Rectangle(pad, pad + Scale(56), ClientSize.Width - 2 * pad, Scale(150)), Color.Black,
+            TextRenderer.DrawText(g, _details, bf, new Rectangle(pad, pad + Scale(56), ClientSize.Width - 2 * pad, _detailsHeight), Color.Black,
                 TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
             int bw = Scale(170), bh = Scale(40), by = ClientSize.Height - bh - pad;
             _allow = new Rectangle(ClientSize.Width - pad - bw, by, bw, bh);
@@ -359,15 +435,29 @@ public sealed class UiThread : IDisposable
                 new Point(pad, by + Scale(10)), Color.Gray);
         }
 
+        public void Cancel()
+        {
+            Result = false;
+            Close();
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            _shownTick = Environment.TickCount64;
+        }
+
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
             if (_deny.Contains(e.Location)) { Result = false; Close(); return; }
             if (!_allow.Contains(e.Location)) return;
-            // Physical click only: the LL hook must have seen a non-injected button press on this very spot.
+            // Physical click only: the LL hook must have seen a non-injected button press on this very spot, pressed
+            // after the dialog had been on screen for a moment (not a click the user had already started elsewhere).
             var (px, py) = _ui.LastPhysicalClick;
             var screenAllow = RectangleToScreen(_allow);
-            bool physical = Environment.TickCount64 - _monitor.LastClickTick < 1500 && screenAllow.Contains(px, py);
+            long pressed = _monitor.LastClickTick;
+            bool physical = Environment.TickCount64 - pressed < 1500 && pressed - _shownTick >= ArmMs && screenAllow.Contains(px, py);
             if (!physical) return;
             Result = true;
             Close();

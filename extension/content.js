@@ -8,6 +8,8 @@
   const ids = new WeakMap();
   const els = new Map();
   let nextId = 1;
+  // This script instance = this document. Ids start over on every page, so the daemon refuses an eN from another one.
+  const doc = Math.random().toString(36).slice(2, 10);
   const idOf = (el) => {
     let id = ids.get(el);
     if (!id) { id = nextId++; ids.set(el, id); els.set(id, new WeakRef(el)); }
@@ -326,13 +328,24 @@
         const role = roleOf(el) ?? el.tagName.toLowerCase();
         return { role, name: nameOf(el, role), pwd: el.tagName === "INPUT" && el.type === "password" };
       }
+      case "focused": {
+        // What a key press would hit: the focused element, through open shadow roots.
+        let el = document.activeElement;
+        while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+        if (!el || el === document.body || el === document.documentElement) return { role: null, name: null };
+        const role = roleOf(el) ?? el.tagName.toLowerCase();
+        return { id: idOf(el), role, name: nameOf(el, role), pwd: el.tagName === "INPUT" && el.type === "password" };
+      }
     }
     return { error: "unknown op " + op };
   }
 
   // Isolated world: the page cannot see this; tests drive it directly.
   globalThis.__ucaContent = (op, a = {}) => {
-    try { return handle(op, a); } catch (e) { return { error: String(e?.message ?? e) }; }
+    try {
+      const r = handle(op, a);
+      return r && typeof r === "object" ? { ...r, doc } : r;
+    } catch (e) { return { error: String(e?.message ?? e) }; }
   };
 
   api?.runtime?.onMessage?.addListener((msg, _sender, reply) => {

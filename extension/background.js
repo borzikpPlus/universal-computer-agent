@@ -56,7 +56,8 @@ function pushTabs() {
 api.tabs.onCreated.addListener(pushTabs);
 api.tabs.onRemoved.addListener(pushTabs);
 api.tabs.onActivated.addListener(pushTabs);
-api.tabs.onUpdated.addListener((_, change) => { if (change.url || change.status === "complete") pushTabs(); });
+// Titles too: the daemon finds a tab's OS window by its title, and "Inbox (3)" changes without a navigation.
+api.tabs.onUpdated.addListener((_, change) => { if (change.url || change.title || change.status === "complete") pushTabs(); });
 api.windows.onFocusChanged.addListener(pushTabs);
 
 async function waitLoaded(tabId, timeoutMs) {
@@ -115,13 +116,16 @@ async function handle(method, p) {
       const [res] = await api.scripting.executeScript({
         target: { tabId: p.tabId },
         world: "MAIN",
-        func: async (code) => {
+        func: async (code, host) => {
+          // The user approved this code for one site; the tab may have navigated since (location is unforgeable).
+          if (host && location.hostname !== host)
+            return { error: `STALE_HOST the tab now shows ${location.hostname}, not ${host}; nothing was run` };
           try {
             const v = await (0, eval)(code);
             return { value: typeof v === "string" ? v : JSON.stringify(v) ?? String(v) };
           } catch (e) { return { error: String(e) }; }
         },
-        args: [p.code],
+        args: [p.code, p.host ?? null],
       });
       return res?.result ?? {};
     }

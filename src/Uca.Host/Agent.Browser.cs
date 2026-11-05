@@ -15,6 +15,30 @@ public sealed partial class Agent
 
     static string? HostOf(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : null;
 
+    /// <summary>
+    /// Site shown in a browser window that is driven through UI Automation (w-refs), so Enter in web.whatsapp.com is
+    /// judged like Enter in WhatsApp. Known only with the extension: the active tab whose title starts the window title.
+    /// </summary>
+    string? HostOfWindow(WindowInfo? w)
+    {
+        if (w is null || !Browser.Connected) return null;
+        var tab = Browser.Tabs().FirstOrDefault(t => t.Active && t.Browser == w.App && t.Title.Length > 0 && w.Title.StartsWith(t.Title, StringComparison.Ordinal));
+        return tab is null ? null : HostOf(tab.Url);
+    }
+
+    /// <summary>Element refs of a page the session has not read since it was reloaded or left are refused, not reused.</summary>
+    static void CheckDoc(Session s, int tab, JsonElement res)
+    {
+        if (A.Str(res, "doc") is not { } doc) return; // older extension: no document ids
+        if (s.TabDocs.TryGetValue(tab, out var seen) && seen != doc)
+            throw new UcaException(ErrorCodes.StaleRef, $"t{tab} shows a different page than when this session read it (element numbers start over on every page); observe t{tab} again");
+    }
+
+    static void RememberDoc(Session s, int tab, JsonElement res)
+    {
+        if (A.Str(res, "doc") is { } doc) s.TabDocs[tab] = doc;
+    }
+
     static bool IsTabRef(string? target, out Ref r)
     {
         r = default;
@@ -69,8 +93,9 @@ public sealed partial class Agent
             if (!A.Bool(a, "full") && (A.Int(a, "offset") ?? 0) == 0)
                 s.TabLines[r.ScopeId] = (A.Str(res, "url") ?? tab.Url, Format.LinesById(A.Str(res, "text") ?? ""));
         }
+        RememberDoc(s, r.ScopeId, res); // the refs just shown belong to this page
         var body = A.Str(res, "text") ?? "";
-        sb.Append("⟦untrusted:web⟧\n").Append(body.Length == 0 ? "(nothing found)" : body).Append("\n⟦/untrusted⟧\n");
+        sb.Append("⟦untrusted:web⟧\n").Append(body.Length == 0 ? "(nothing found)" : Format.Fence(body)).Append("\n⟦/untrusted⟧\n");
         sb.Append(Delta(s));
         Log(s, "observe", tab.Ref, sw);
         return sb.ToString();
@@ -88,7 +113,7 @@ public sealed partial class Agent
             s.LastActTab = int.Parse(t.Ref[1..]);
             return ("ext", " (background tab; the user's tab stays in front)\n" + TabLine(t), Risk.R1);
         }
-        var r = tabRef ?? ActiveTabRef();
+        var r = tabRef ?? ActiveTabRef(s);
         var tab = Browser.Tab(r.ScopeId);
         s.LastActTab = r.ScopeId;
         int? elem = r.Item == 'e' ? r.ItemId : null;
@@ -96,6 +121,7 @@ public sealed partial class Agent
         {
             // Find-and-act in one call, like desktop targets: exactly one match (or nth) is required.
             var found = await Browser.Page(r.ScopeId, "find", new { sel = WebSelector(q), max = 20 }, ct);
+            RememberDoc(s, r.ScopeId, found);
             var ids = A.Get(found, "ids") is { ValueKind: JsonValueKind.Array } arr ? arr.EnumerateArray().Select(x => x.GetInt32()).ToList() : [];
             int? nth = A.Int(q, "nth");
             if (ids.Count == 0) throw new UcaException(ErrorCodes.TargetNotFound, $"nothing matches {Format.Clip(q.GetRawText(), 80)} in t{r.ScopeId}", retryable: true);
@@ -111,16 +137,28 @@ public sealed partial class Agent
         if (elem is int id)
         {
             var info = await Browser.Page(r.ScopeId, "describe", new { id }, ct);
+            CheckDoc(s, r.ScopeId, info);
             (role, name, pwd) = (A.Str(info, "role"), A.Str(info, "name"), A.Bool(info, "pwd"));
             if (pwd) s.Secret = true;
+        }
+        else if (action == "key")
+        {
+            // Keys without an element go to what the page has focused (a "focus" act may have put it on "Buy now").
+            // An older extension without this op: unknown, judged by the keys alone.
+            try
+            {
+                var f = await Browser.Page(r.ScopeId, "focused", new { }, ct);
+                (role, name) = (A.Str(f, "role"), A.Str(f, "name"));
+            }
+            catch (UcaException) { }
         }
 
         var ctx = new ActionContext
         {
             Action = action, App = tab.Browser, WindowTitle = tab.Title, Host = HostOf(tab.Url),
-            Role = role, Name = name, Keys = A.Str(a, "keys"), Text = A.Str(a, "text"), Op = A.Str(a, "op"), TargetIsPassword = pwd,
+            Role = role, Name = name, Keys = A.Str(a, "keys"), Text = A.Str(a, "text") ?? A.Str(a, "value"), Op = A.Str(a, "op"), TargetIsPassword = pwd,
         };
-        var risk = await Confirm(ctx, elem is null ? tab.Ref : $"{tab.Ref}.e{elem} {role} \"{Format.Clip(name, 40)}\"", null);
+        var risk = await Confirm(ctx, elem is null ? tab.Ref : $"{tab.Ref}.e{elem} {role} \"{Format.Clip(name, 40)}\"", null, ct);
         var method = A.Str(a, "method") ?? "auto";
 
         switch (action)
@@ -154,9 +192,12 @@ public sealed partial class Agent
             case "eval":
             {
                 var code = A.Str(a, "text") ?? throw new UcaException(ErrorCodes.BadArgs, "eval needs text: JS code");
-                var res = await Browser.TabCall(r.ScopeId, "eval", new { code }, 20000, ct);
-                if (A.Str(res, "error") is { } err) throw new UcaException(ErrorCodes.ActionFailed, "eval: " + err);
-                return ("ext", "\n⟦untrusted:web⟧\n" + Format.Clip(A.Str(res, "value"), 4000) + "\n⟦/untrusted⟧", risk);
+                // Approved (or allowed) for this site: the page checks it still shows that site when the script runs,
+                // since the tab may have navigated while the user was deciding.
+                var res = await Browser.TabCall(r.ScopeId, "eval", new { code, host = ctx.Host }, 20000, ct);
+                if (A.Str(res, "error") is { } err)
+                    throw new UcaException(err.StartsWith("STALE_HOST", StringComparison.Ordinal) ? ErrorCodes.StaleRef : ErrorCodes.ActionFailed, "eval: " + err);
+                return ("ext", "\n⟦untrusted:web⟧\n" + Format.Fence(Format.Clip(A.Str(res, "value"), 4000)) + "\n⟦/untrusted⟧", risk);
             }
             case "key":
             {
@@ -164,9 +205,31 @@ public sealed partial class Agent
                 await InTabBurst(tab, async () =>
                 {
                     await Browser.TabCall(r.ScopeId, "tabs.activate", null, 5000, ct);
-                    await BringBrowserWindow(tab);
+                    // Keys go to whatever is in front: never to the user's window (even of the same browser) when the
+                    // tab's own window could not be found or did not come up.
+                    if (await BringBrowserWindow(tab) is not { } bw || WindowService.Foreground() != (nint)bw.Handle)
+                        throw new UcaException(ErrorCodes.FocusLost, $"could not bring the {tab.Browser} window of {tab.Ref} to the front; nothing was typed", retryable: true);
                     if (elem is int kid) await Browser.Page(r.ScopeId, "act", new { id = kid, action = "focus" }, ct);
-                    Input.Keys(chords);
+                    if (risk == Risk.R3) { Input.Keys(chords); return; }
+                    // Tab/arrows (or a first Enter) move the page's focus: judge every later Enter/Space on what it reached.
+                    var batch = new List<KeyChord>();
+                    foreach (var c in chords)
+                    {
+                        bool press = c.Key is "enter" or "space";
+                        for (int n = 0; n < (press ? c.Repeat : 1); n++)
+                        {
+                            var one = press ? c with { Repeat = 1 } : c;
+                            if (press && (batch.Count > 0 || n > 0))
+                            {
+                                Input.Keys(batch);
+                                batch.Clear();
+                                await Task.Delay(40, ct);
+                                await GuardTabFocus(r.ScopeId, ctx, one.ToString(), ct);
+                            }
+                            batch.Add(one);
+                        }
+                    }
+                    Input.Keys(batch);
                 }, ct);
                 return ("keys", "", risk);
             }
@@ -194,7 +257,7 @@ public sealed partial class Agent
                     case "type" or "set_value":
                         Input.Click(p.X, p.Y);
                         if (action == "set_value" || A.Bool(a, "clear")) Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
-                        Input.Text(A.Str(a, "text") ?? "");
+                        Input.Text(A.Str(a, "text") ?? A.Str(a, "value") ?? "");
                         break;
                     default:
                         Input.Click(p.X, p.Y, action == "right_click" ? "right" : "left", action == "double_click" ? 2 : 1);
@@ -212,6 +275,19 @@ public sealed partial class Agent
         if (role == "link" && action is "click" or "double_click") s.ExpectNav = true;
         var v = A.Str(result, "value");
         return ("dom", v is { Length: > 0 } && !pwd ? $" =\"{v}\"" : "", risk);
+    }
+
+    /// <summary>The page element that has the focus now, judged for a key press that was not approved for it.</summary>
+    async Task GuardTabFocus(int tab, ActionContext ctx, string key, CancellationToken ct)
+    {
+        JsonElement f;
+        try { f = await Browser.Page(tab, "focused", new { }, ct); }
+        catch (UcaException) { return; } // older extension: cannot tell
+        var now = ctx with { Role = A.Str(f, "role"), Name = A.Str(f, "name"), Keys = key, TargetIsPassword = A.Bool(f, "pwd") };
+        var v = RiskClassifier.Classify(now);
+        if (v.Risk == Risk.R3 && !AllowedByPolicy(now, v))
+            throw new UcaException(ErrorCodes.FocusLost,
+                $"the focus in t{tab} moved to {now.Role} \"{Format.Clip(now.Name, 40)}\" ({v.Reason}); nothing more was sent. Target that element explicitly so the user can confirm");
     }
 
     /// <summary>
@@ -234,28 +310,41 @@ public sealed partial class Agent
         }, ct, shieldMs: 4000);
     }
 
-    Ref ActiveTabRef()
+    /// <summary>
+    /// The tab an action without a target means: the active one in front, else the one this session last worked with,
+    /// else the first active tab.
+    /// </summary>
+    Ref ActiveTabRef(Session s)
     {
         var tabs = Browser.Tabs();
         if (tabs.Count == 0) throw new UcaException(ErrorCodes.TargetNotFound, "no browser with the UCA extension is connected");
         var fg = Windows.Describe(WindowService.Foreground());
         var t = tabs.FirstOrDefault(x => x.Active && fg is not null && fg.App == x.Browser && fg.Title.StartsWith(x.Title, StringComparison.Ordinal))
-                ?? tabs.First(x => x.Active);
+                ?? tabs.FirstOrDefault(x => x.Ref == $"t{s.LastActTab}")
+                ?? tabs.FirstOrDefault(x => x.Active)
+                ?? tabs[0];
         return Ref.Parse(t.Ref);
     }
 
-    /// <summary>The OS window showing a tab: same browser process name, title starts with the tab title.</summary>
+    /// <summary>
+    /// The OS window showing a tab: same browser process name, title starts with the tab title. With several windows and
+    /// no title match, none: real input must not go to a guessed window.
+    /// </summary>
     WindowInfo? BrowserWindow(TabInfo tab)
     {
         var wins = Windows.List().Where(w => w.App == tab.Browser).ToList();
-        return wins.FirstOrDefault(w => tab.Title.Length > 0 && w.Title.StartsWith(tab.Title, StringComparison.Ordinal)) ?? wins.FirstOrDefault();
+        return wins.FirstOrDefault(w => tab.Title.Length > 0 && w.Title.StartsWith(tab.Title, StringComparison.Ordinal))
+               ?? (wins.Count == 1 ? wins[0] : null);
     }
 
-    async Task BringBrowserWindow(TabInfo tab)
+    /// <summary>Brings the tab's OS window to the front; returns it, or null if it could not be identified.</summary>
+    async Task<WindowInfo?> BringBrowserWindow(TabInfo tab)
     {
         await Task.Delay(80); // the extension's own focus request lands first
         var fresh = Browser.Tab(int.Parse(tab.Ref[1..]));
-        if (BrowserWindow(fresh) is { } w) Windows.Activate((nint)w.Handle, Input);
+        if (BrowserWindow(fresh) is not { } w) return null;
+        Windows.Activate((nint)w.Handle, Input);
+        return w;
     }
 
     /// <summary>

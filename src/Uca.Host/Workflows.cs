@@ -54,12 +54,14 @@ public sealed partial class WorkflowStore(string dir)
     /// <summary>${names} used by the steps that the steps do not produce themselves (read/set).</summary>
     public static string[] ParamsOf(JsonElement steps)
     {
-        var raw = steps.GetRawText();
-        var used = VarRef().Matches(raw).Select(m => m.Groups[1].Value).Distinct(StringComparer.OrdinalIgnoreCase);
+        // Matched in the string values, not the raw JSON: re-serialized arguments escape non-ASCII, so ${имя} would be
+        // "${имя}" there and never be found.
+        var used = new List<string>();
         var produced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void Scan(JsonElement e)
         {
             if (e.ValueKind == JsonValueKind.Array) foreach (var x in e.EnumerateArray()) Scan(x);
+            else if (e.ValueKind == JsonValueKind.String) used.AddRange(VarRef().Matches(e.GetString()!).Select(m => m.Groups[1].Value));
             else if (e.ValueKind == JsonValueKind.Object)
             {
                 if (A.Str(e, "as") is { } a && A.Get(e, "read") is not null) produced.Add(a);
@@ -68,7 +70,7 @@ public sealed partial class WorkflowStore(string dir)
             }
         }
         Scan(steps);
-        return used.Where(u => !produced.Contains(u)).ToArray();
+        return used.Distinct(StringComparer.OrdinalIgnoreCase).Where(u => !produced.Contains(u)).ToArray();
     }
 
     public Workflow Save(string? name, string? description, JsonElement steps)

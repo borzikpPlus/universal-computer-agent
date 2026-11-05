@@ -40,7 +40,9 @@ public sealed class Selector
             NameRegex = rx,
             Id = S("id"),
             Class = S("class"),
-            Nth = e.TryGetProperty("nth", out var n) && n.ValueKind == JsonValueKind.Number ? n.GetInt32() : null,
+            Nth = !e.TryGetProperty("nth", out var n) || n.ValueKind != JsonValueKind.Number ? null
+                : n.TryGetInt32(out var nth) && nth >= 0 ? nth
+                : throw new UcaException(ErrorCodes.BadArgs, "nth must be a whole number ≥ 0"),
         };
         return sel.IsEmpty ? null : sel;
     }
@@ -51,7 +53,11 @@ public sealed class Selector
         if (Name is not null && !string.Equals(n.Name.Trim(), Name.Trim(), StringComparison.OrdinalIgnoreCase)) return false;
         if (NameContains is not null && !n.Name.Contains(NameContains, StringComparison.OrdinalIgnoreCase)) return false;
         if (NamePrefix is not null && !n.Name.TrimStart().StartsWith(NamePrefix, StringComparison.OrdinalIgnoreCase)) return false;
-        if (NameRegex is not null && !NameRegex.IsMatch(n.Name)) return false;
+        if (NameRegex is not null)
+        {
+            try { if (!NameRegex.IsMatch(n.Name)) return false; }
+            catch (RegexMatchTimeoutException) { throw new UcaException(ErrorCodes.BadArgs, "name/ regex is too slow (catastrophic backtracking); simplify it"); }
+        }
         if (Id is not null && !string.Equals(n.AutomationId, Id, StringComparison.Ordinal)) return false;
         if (Class is not null && !string.Equals(n.ClassName, Class, StringComparison.OrdinalIgnoreCase)) return false;
         return true;

@@ -14,7 +14,7 @@ namespace Uca.Host;
 /// </summary>
 public sealed partial class Agent
 {
-    const int MaxExecutedSteps = 500, MaxDepth = 4;
+    const int MaxExecutedSteps = 500, MaxDepth = 4, MaxWaitMs = 300_000, MaxPlanMs = 600_000;
 
     sealed class RunCtx
     {
@@ -24,7 +24,12 @@ public sealed partial class Agent
         public int Ok, Executed;
         public string? FailedAt;
         public bool StopOnError = true;
+        /// <summary>The user said no or took over (or UCA itself failed): nothing more runs, retry and stopOnError:false included.</summary>
+        public bool Halt;
     }
+
+    static bool IsStop(string code) => code is ErrorCodes.PausedByUser or ErrorCodes.UserActive or ErrorCodes.Disabled
+        or ErrorCodes.ConfirmationDenied or ErrorCodes.ConfirmationTimeout;
 
     public async Task<string> Run(Session s, JsonElement a, IProgress<(int Done, int Total)>? progress, CancellationToken ct,
         IReadOnlyDictionary<string, string>? args = null, string? title = null)
@@ -42,7 +47,16 @@ public sealed partial class Agent
             throw new UcaException(ErrorCodes.Busy, "another UCA action is running", retryable: true);
         bool stopped = false;
         NoteUserWindow();
-        try { stopped = !await ExecSteps(s, steps, rc, "", 0, progress, ct); }
+        _userStopped = false;
+        // One plan holds UCA for everyone: it gets 10 minutes in total, however its waits and retries add up.
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(MaxPlanMs);
+        try { stopped = !await ExecSteps(s, steps, rc, "", 0, progress, limit.Token); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            rc.Out.Append($"TIMEOUT: the plan ran longer than {MaxPlanMs / 60_000} min; the rest was not run\n");
+            stopped = true;
+        }
         catch (OperationCanceledException) { rc.Out.Append("CANCELLED\n"); stopped = true; }
         finally
         {
@@ -50,12 +64,13 @@ public sealed partial class Agent
             _lease.Release();
         }
 
-        if (rc.FailedAt is null && !stopped) s.LastRunSteps = stepsEl.Clone();
+        // A plan that typed into a password field is not kept: "workflow save fromLastRun" would store the password.
+        if (rc.FailedAt is null && !stopped) s.LastRunSteps = s.Secret ? null : stepsEl.Clone();
         var head = rc.FailedAt is null && !stopped
             ? $"{title ?? "run"} ok {rc.Ok}/{rc.Executed} {sw.ElapsedMilliseconds}ms\n"
             : $"{title ?? "run"} FAILED at step {rc.FailedAt ?? "?"} ({rc.Ok}/{rc.Executed} ok) {sw.ElapsedMilliseconds}ms\n";
         if (rc.Assigned.Count > 0)
-            rc.Out.Append("vars: ").Append(string.Join(", ", rc.Assigned.Select(k => $"{k}=\"{Format.Clip(rc.Vars[k], 60)}\""))).Append('\n');
+            rc.Out.Append("vars: ").Append(string.Join(", ", rc.Assigned.Select(k => $"{k}=\"{Format.Fence(Format.Clip(rc.Vars[k], 60))}\""))).Append('\n');
         rc.Out.Append(await Effects(s, ct));
         return head + rc.Out + Delta(s);
     }
@@ -68,15 +83,25 @@ public sealed partial class Agent
         for (int i = 0; i < steps.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
-            if (++rc.Executed > MaxExecutedSteps) throw new UcaException(ErrorCodes.BadArgs, $"more than {MaxExecutedSteps} steps executed");
             var no = prefix + (i + 1);
-            var st = Substitute(steps[i], rc.Vars);
+            if (++rc.Executed > MaxExecutedSteps)
+            {
+                rc.Out.Append(no).Append(" ERR ").Append(ErrorCodes.BadArgs).Append($": more than {MaxExecutedSteps} steps executed; stopped\n");
+                rc.FailedAt ??= no;
+                rc.Halt = true;
+                return false;
+            }
             try
             {
+                if (_userStopped)
+                    throw new UcaException(ErrorCodes.PausedByUser, "the user pressed Esc during an earlier step; the rest of the plan was not run");
+                if (Ui.ControlDisabled)
+                    throw new UcaException(ErrorCodes.Disabled, "the user disabled computer control (tray / Ctrl+Alt+Esc); ask them to re-enable");
+                var st = Substitute(steps[i], rc.Vars);
                 if (A.Obj(st, "wait") is { } cond)
                 {
                     var w0 = Stopwatch.StartNew();
-                    await WaitFor(s, cond, A.Int(st, "timeoutMs") ?? 5000, ct);
+                    await WaitFor(s, cond, Math.Clamp(A.Int(st, "timeoutMs") ?? 5000, 0, MaxWaitMs), ct);
                     rc.Out.Append(no).Append(" ok wait ").Append(w0.ElapsedMilliseconds).Append("ms\n");
                 }
                 else if (A.Int(st, "sleepMs") is int ms)
@@ -86,7 +111,7 @@ public sealed partial class Agent
                 }
                 else if (A.Obj(st, "if") is { } ifCond)
                 {
-                    bool yes = await Holds(s, ifCond, A.Int(st, "waitMs") ?? 0, ct);
+                    bool yes = await Holds(s, ifCond, Math.Clamp(A.Int(st, "waitMs") ?? 0, 0, MaxWaitMs), ct);
                     var branch = A.Get(st, yes ? "then" : "else");
                     rc.Out.Append(no).Append(yes ? " if → then\n" : " if → else\n");
                     if (branch is { ValueKind: JsonValueKind.Array } b &&
@@ -103,7 +128,7 @@ public sealed partial class Agent
                     var value = await ReadValue(s, what, A.Str(st, "prop") ?? "value", ct);
                     rc.Vars[name] = value;
                     rc.Assigned.Add(name);
-                    rc.Out.Append(no).Append(" ok read ").Append(name).Append("=\"").Append(Format.Clip(value, 60)).Append("\"\n");
+                    rc.Out.Append(no).Append(" ok read ").Append(name).Append("=\"").Append(Format.Fence(Format.Clip(value, 60))).Append("\"\n");
                 }
                 else if (A.Obj(st, "set") is { } set)
                 {
@@ -118,9 +143,18 @@ public sealed partial class Agent
                 rc.Out.Append(no).Append(" ERR ").Append(ex.Code).Append(": ").Append(ex.Message).Append('\n');
                 if (ex.Context is not null) rc.Out.Append("  ctx: ").Append(ex.Context).Append('\n');
                 rc.FailedAt ??= no;
-                if (rc.StopOnError || ex.Code is ErrorCodes.PausedByUser or ErrorCodes.UserActive or ErrorCodes.Disabled
-                        or ErrorCodes.ConfirmationDenied or ErrorCodes.ConfirmationTimeout)
-                    return false;
+                if (IsStop(ex.Code)) rc.Halt = true;
+                if (rc.StopOnError || rc.Halt) return false;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // A bug or bad input deep inside: keep the report of what already ran (a sent message must not be
+                // re-sent because the result said only "INTERNAL"), then stop.
+                Host.Log.Error(ex, $"run step {no}");
+                rc.Out.Append(no).Append(" ERR ").Append(ErrorCodes.Internal).Append(": ").Append(ex.GetType().Name).Append(": ").Append(ex.Message).Append('\n');
+                rc.FailedAt ??= no;
+                rc.Halt = true;
+                return false;
             }
             if (depth == 0) progress?.Report((i + 1, steps.Count));
         }
@@ -131,10 +165,20 @@ public sealed partial class Agent
     {
         for (int attempt = 1; attempt <= tries; attempt++)
         {
-            var inner = new RunCtx { StopOnError = true };
+            // Executed carries over, so the 500-step cap counts every attempt.
+            var inner = new RunCtx { StopOnError = true, Executed = rc.Executed };
             foreach (var (k, v) in rc.Vars) inner.Vars[k] = v;
             bool ok = await ExecSteps(s, group, inner, $"{no}.", depth + 1, null, ct);
-            rc.Executed += inner.Executed;
+            rc.Executed = inner.Executed;
+            if (inner.Halt)
+            {
+                // The user refused or took over (or UCA failed): trying again would ask again, or redo a step they stopped.
+                rc.Out.Append(inner.Out);
+                rc.Out.Append(no).Append(" retry stopped at attempt ").Append(attempt).Append(" (see the error above; not retried)\n");
+                rc.FailedAt ??= no;
+                rc.Halt = true;
+                return false;
+            }
             if (ok && inner.FailedAt is null)
             {
                 foreach (var (k, v) in inner.Vars) rc.Vars[k] = v;
@@ -176,7 +220,11 @@ public sealed partial class Agent
             var r = await Browser.Page(tr.ScopeId, "act", new { id = tr.ItemId, action = "text", max = 4000 }, ct);
             return A.Str(r, "text") ?? "";
         }
-        var t = Resolve(s, "read", what);
+        // Reading is not acting: later steps without a target keep typing where the plan worked last, not here.
+        var (lastWindow, field) = (s.LastWindow, s.Field);
+        Target t;
+        try { t = Resolve(s, "read", what); }
+        finally { (s.LastWindow, s.Field) = (lastWindow, field); }
         if (t.Element is not { } e) return t.Window?.Title ?? "";
         return prop switch
         {
@@ -188,21 +236,26 @@ public sealed partial class Agent
 
     static readonly Regex VarRef = new(@"\$\{([\p{L}\p{N}_\-]+)\}", RegexOptions.Compiled);
 
-    /// <summary>Replaces ${name} in every string of a step (unknown names are left as is).</summary>
+    /// <summary>
+    /// Replaces ${name} in every string of a step (unknown names are left as is). Nested step lists (if then/else,
+    /// retry steps) are left alone: each of their steps is substituted when it runs, with the values of that moment
+    /// (a read inside a retry), and a value is never substituted twice.
+    /// </summary>
     static JsonElement Substitute(JsonElement step, IReadOnlyDictionary<string, string> vars)
     {
         if (vars.Count == 0 || !step.GetRawText().Contains("${")) return step;
         var node = JsonNode.Parse(step.GetRawText())!;
-        Walk(node);
+        Walk(node, top: true);
         return JsonSerializer.SerializeToElement(node);
 
-        void Walk(JsonNode? n)
+        void Walk(JsonNode? n, bool top = false)
         {
             switch (n)
             {
                 case JsonObject o:
                     foreach (var key in o.Select(p => p.Key).ToList())
                     {
+                        if (top && key is "then" or "else" or "steps") continue;
                         if (o[key] is JsonValue v && v.TryGetValue<string>(out var str)) o[key] = Replace(str);
                         else Walk(o[key]);
                     }

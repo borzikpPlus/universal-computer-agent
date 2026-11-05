@@ -58,7 +58,7 @@ public sealed class PolicyStore : IDisposable
                 return;
             }
             var json = await System.IO.File.ReadAllTextAsync(File);
-            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
+            var hash = Hash(json);
             PolicyRules rules;
             try { rules = PolicyRules.Parse(json); }
             catch (UcaException ex)
@@ -68,7 +68,7 @@ public sealed class PolicyStore : IDisposable
             }
             if (!Loosens(rules) || (System.IO.File.Exists(ApprovedFile) && (await System.IO.File.ReadAllTextAsync(ApprovedFile)).Trim() == hash))
             {
-                _active = rules;
+                Apply(rules, "policy.json loaded");
                 return;
             }
             if (Interlocked.Exchange(ref _dialogOpen, 1) == 1) return;
@@ -76,17 +76,17 @@ public sealed class PolicyStore : IDisposable
             {
                 var answer = await _ui.ConfirmAsync("UCA: новые разрешения для агента",
                     rules.Describe() + "\n\nВсё остальное по-прежнему требует подтверждения. Файл: " + File, TimeSpan.FromMinutes(10));
-                if (answer == true)
+                // The file may have changed while the dialog was open: what was approved is the content shown.
+                if (answer == true && System.IO.File.Exists(File) && Hash(await System.IO.File.ReadAllTextAsync(File)) == hash)
                 {
                     await System.IO.File.WriteAllTextAsync(ApprovedFile, hash);
-                    _active = rules;
-                    Note(true, "approved by the user: " + rules.Describe().Replace('\n', ' '));
+                    Apply(rules, "approved by the user");
                 }
+                else if (answer == true) Note(false, "policy.json changed while the approval dialog was open; asking again");
                 else Note(false, "new rules not approved by the user; previous rules stay in force");
             }
             finally { Interlocked.Exchange(ref _dialogOpen, 0); }
-            // The file may have changed again while the dialog was open.
-            var now = System.IO.File.Exists(File) ? Convert.ToHexString(SHA256.HashData(System.IO.File.ReadAllBytes(File))) : "";
+            var now = System.IO.File.Exists(File) ? Hash(await System.IO.File.ReadAllTextAsync(File)) : "";
             if (now != hash) _debounce?.Change(200, Timeout.Infinite);
         }
         catch (IOException) { _debounce?.Change(1000, Timeout.Infinite); } // file still being written
@@ -95,6 +95,16 @@ public sealed class PolicyStore : IDisposable
 
     /// <summary>True when the new rules allow anything the active ones do not.</summary>
     bool Loosens(PolicyRules next) => next.Allow.Any(r => !_active.Allow.Contains(r));
+
+    static string Hash(string json) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
+
+    /// <summary>Every change of what runs without asking is journaled (uca log / report show it).</summary>
+    void Apply(PolicyRules rules, string why)
+    {
+        bool changed = !rules.Allow.SequenceEqual(_active.Allow);
+        _active = rules;
+        if (changed) Note(true, $"{why}; now in force: {rules.Describe().Replace('\n', ' ')}");
+    }
 
     void Note(bool ok, string msg)
     {

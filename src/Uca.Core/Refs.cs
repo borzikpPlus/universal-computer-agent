@@ -18,16 +18,16 @@ public readonly partial record struct Ref(char Scope, int ScopeId, char Item, in
         r = default;
         if (string.IsNullOrWhiteSpace(s)) return false;
         var m = Pattern().Match(s.Trim());
-        if (!m.Success) return false;
-        r = new Ref(m.Groups[1].Value[0], int.Parse(m.Groups[2].Value),
-            m.Groups[3].Success ? m.Groups[3].Value[0] : '\0',
-            m.Groups[4].Success ? int.Parse(m.Groups[4].Value) : 0);
+        if (!m.Success || !int.TryParse(m.Groups[2].ValueSpan, out var scopeId)) return false;
+        int itemId = 0;
+        if (m.Groups[4].Success && !int.TryParse(m.Groups[4].ValueSpan, out itemId)) return false;
+        r = new Ref(m.Groups[1].Value[0], scopeId, m.Groups[3].Success ? m.Groups[3].Value[0] : '\0', itemId);
         return true;
     }
 
     public static Ref Parse(string s) =>
         TryParse(s, out var r) ? r : throw new UcaException(ErrorCodes.BadArgs, $"bad ref '{s}' (expected w9, w9.e3, c7, c7.o5…)");
 
-    [GeneratedRegex(@"^([wtc])(\d+)(?:\.([eom])(\d+))?$")]
+    [GeneratedRegex(@"^([wtc])([0-9]+)(?:\.([eom])([0-9]+))?$")]
     private static partial Regex Pattern();
 }

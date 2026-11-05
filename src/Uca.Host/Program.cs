@@ -120,7 +120,12 @@ static class Daemon
         Log.Write($"daemon started pid={Environment.ProcessId}");
         Report.Prune();
 
-        _ = Task.Run(() => agent.Browser.RunAsync(cts.Token));
+        _ = Task.Run(async () =>
+        {
+            try { await agent.Browser.RunAsync(cts.Token); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Log.Error(ex, "browser hub stopped"); } // tabs are gone until restart: at least say why
+        });
         try { AcceptLoop(agent, cts.Token).GetAwaiter().GetResult(); }
         catch (OperationCanceledException) { }
         Log.Write("daemon stopped");
@@ -135,6 +140,14 @@ static class Daemon
             var pipe = new NamedPipeServerStream(Paths.Pipe, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
             try { await pipe.WaitForConnectionAsync(ct); }
+            catch (IOException ex)
+            {
+                // A client that connected and vanished at once: that client's problem, not every session's.
+                await pipe.DisposeAsync();
+                Log.Error(ex, "pipe accept");
+                await Task.Delay(100, ct);
+                continue;
+            }
             catch
             {
                 await pipe.DisposeAsync();

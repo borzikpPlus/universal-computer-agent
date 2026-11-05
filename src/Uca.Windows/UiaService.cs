@@ -96,7 +96,7 @@ public sealed class UiaService
                 ? Resolve(hwnd, rid).El.BuildUpdatedCache(_subtreeReq)
                 : _uia.ElementFromHandleBuildCache(hwnd, _subtreeReq);
         }
-        catch (COMException ex) { throw Map(ex, $"snapshot of window"); }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"snapshot of window"); }
 
         lock (_lock)
         {
@@ -163,7 +163,7 @@ public sealed class UiaService
         var reg = Registry(hwnd);
         IUIAutomationElement root;
         try { root = _uia.ElementFromHandleBuildCache(hwnd, _childrenReq); }
-        catch (COMException ex) { throw Map(ex, "snapshot of window"); }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "snapshot of window"); }
         lock (_lock)
         {
             reg.Trim();
@@ -177,7 +177,7 @@ public sealed class UiaService
                 var (el, node) = queue.Dequeue();
                 IUIAutomationElementArray? kids;
                 try { kids = first ? el.GetCachedChildren() : el.BuildUpdatedCache(_childrenReq).GetCachedChildren(); }
-                catch (COMException) { kids = null; }
+                catch (Exception uiaEx) when (IsUia(uiaEx)) { kids = null; }
                 first = false;
                 if (kids is null) continue;
                 for (int i = 0; i < kids.Length && budget > 0; i++)
@@ -213,7 +213,7 @@ public sealed class UiaService
         if (withChildren && budget > 0)
         {
             IUIAutomationElementArray? kids = null;
-            try { kids = el.GetCachedChildren(); } catch (COMException) { }
+            try { kids = el.GetCachedChildren(); } catch (Exception uiaEx) when (IsUia(uiaEx)) { }
             if (kids is not null)
             {
                 for (int i = 0; i < kids.Length && budget > 0; i++)
@@ -284,7 +284,7 @@ public sealed class UiaService
         {
             if (el.GetCachedPropertyValue(P_RuntimeId) is int[] ids) return string.Join('.', ids);
         }
-        catch (COMException) { }
+        catch (Exception uiaEx) when (IsUia(uiaEx)) { }
         return "x" + Guid.NewGuid().ToString("N");
     }
 
@@ -310,7 +310,7 @@ public sealed class UiaService
         var reg = Registry(hwnd);
         IUIAutomationElement scope;
         try { scope = withinId is int w ? Resolve(hwnd, w).El : _uia.ElementFromHandle(hwnd); }
-        catch (COMException ex) { throw Map(ex, "find"); }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "find"); }
 
         var conds = new List<IUIAutomationCondition> { _uia.ControlViewCondition };
         if (sel.Role is not null && ControlTypeOf(sel.Role) is int ct) conds.Add(_uia.CreatePropertyCondition(P_ControlType, ct));
@@ -323,7 +323,7 @@ public sealed class UiaService
 
         IUIAutomationElementArray? arr;
         try { arr = scope.FindAllBuildCache(TreeScope.TreeScope_Descendants, cond, _elementReq); }
-        catch (COMException ex) { throw Map(ex, "find"); }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "find"); }
 
         var result = new List<ElementNode>();
         lock (_lock)
@@ -359,7 +359,7 @@ public sealed class UiaService
         {
             return Rebind(hwnd, reg, id, e);
         }
-        catch (COMException ex) { throw Map(ex, $"e{id}"); }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"e{id}"); }
     }
 
     Entry Rebind(nint hwnd, WindowElements reg, int id, Entry old)
@@ -395,7 +395,7 @@ public sealed class UiaService
             var walker = _uia.ControlViewWalker;
             for (var p = el; node.Name.Length == 0 && p is not null; )
             {
-                try { p = walker.GetParentElementBuildCache(p, _elementReq); } catch (COMException) { break; }
+                try { p = walker.GetParentElementBuildCache(p, _elementReq); } catch (Exception uiaEx) when (IsUia(uiaEx)) { break; }
                 if (p is null) break;
                 var pn = new ElementNode();
                 Fill(p, pn);
@@ -404,7 +404,7 @@ public sealed class UiaService
             }
             return node;
         }
-        catch (COMException) { return null; }
+        catch (Exception uiaEx) when (IsUia(uiaEx)) { return null; }
     }
 
     /// <summary>
@@ -435,7 +435,7 @@ public sealed class UiaService
             if (--budget < 0) return 0;
             IUIAutomationElementArray? kids;
             try { kids = cached ? el.GetCachedChildren() : el.FindAllBuildCache(TreeScope.TreeScope_Children, _uia.ControlViewCondition, _elementReq); }
-            catch (COMException) { return 0; }
+            catch (Exception uiaEx) when (IsUia(uiaEx)) { return 0; }
             int start = path.Count;
             List<IUIAutomationElement>? plain = null;
             for (int i = (kids?.Length ?? 0) - 1; i >= 0; i--)
@@ -457,7 +457,7 @@ public sealed class UiaService
             return 1;
         }
         try { Descend(_uia.ElementFromHandleBuildCache(hwnd, _childrenReq), true); }
-        catch (COMException) { return null; }
+        catch (Exception uiaEx) when (IsUia(uiaEx)) { return null; }
         if (path.Count == 0) return null;
         lock (_lock)
         {
@@ -478,7 +478,7 @@ public sealed class UiaService
             Fill(el, node);
             return node;
         }
-        catch (COMException) { return null; }
+        catch (Exception uiaEx) when (IsUia(uiaEx)) { return null; }
     }
 
     // ---- Actions -----------------------------------------------------------------------------------------------
@@ -496,19 +496,21 @@ public sealed class UiaService
             if (t.Wait(timeoutMs)) return true;
             return false;
         }
-        catch (AggregateException ae) when (ae.InnerException is COMException ce) { throw Map(ce, $"invoke e{e.Node.Id}"); }
+        // A provider timeout is "probably done, UI is busy" too: reporting it as retryable would invoke twice.
+        catch (AggregateException ae) when (ae.InnerException is TimeoutException) { return false; }
+        catch (AggregateException ae) when (ae.InnerException is { } ce && IsUia(ce)) { throw Map(ce, $"invoke e{e.Node.Id}"); }
     }
 
     public void SetValue(Entry e, string value)
     {
         try { Pattern<IUIAutomationValuePattern>(e, Pat_Value).SetValue(value); }
-        catch (COMException ex) { throw Map(ex, $"set_value e{e.Node.Id}"); }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"set_value e{e.Node.Id}"); }
     }
 
     public string? CurrentValue(Entry e)
     {
         try { return e.El.GetCurrentPropertyValue(P_Value) as string; }
-        catch (COMException) { return null; }
+        catch (Exception uiaEx) when (IsUia(uiaEx)) { return null; }
     }
 
     public void Toggle(Entry e) => Do(e, () => Pattern<IUIAutomationTogglePattern>(e, Pat_Toggle).Toggle(), "toggle");
@@ -523,7 +525,7 @@ public sealed class UiaService
         {
             if (e.El.GetCurrentPattern(Pat_ScrollItem) is IUIAutomationScrollItemPattern p) { p.ScrollIntoView(); return true; }
         }
-        catch (COMException) { }
+        catch (Exception uiaEx) when (IsUia(uiaEx)) { }
         return false;
     }
 
@@ -542,7 +544,7 @@ public sealed class UiaService
         {
             if (e.El.GetClickablePoint(out var pt) != 0) return (pt.x, pt.y);
         }
-        catch (COMException) { }
+        catch (Exception uiaEx) when (IsUia(uiaEx)) { }
         return null;
     }
 
@@ -554,7 +556,7 @@ public sealed class UiaService
             if (e.El.GetCurrentPattern(Pat_Text) is IUIAutomationTextPattern tp)
                 return tp.DocumentRange.GetText(max) ?? "";
         }
-        catch (COMException) { }
+        catch (Exception uiaEx) when (IsUia(uiaEx)) { }
         return CurrentValue(e) ?? e.Node.Name;
     }
 
@@ -562,21 +564,27 @@ public sealed class UiaService
     {
         object? p;
         try { p = e.El.GetCurrentPattern(id); }
-        catch (COMException ex) { throw Map(ex, $"e{e.Node.Id}"); }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"e{e.Node.Id}"); }
         return p as T ?? throw new UcaException(ErrorCodes.NotInteractable, $"e{e.Node.Id} {e.Node.Role} does not support {typeof(T).Name[13..^7]}");
     }
 
     static void Do(Entry e, Action a, string what)
     {
         try { a(); }
-        catch (COMException ex) { throw Map(ex, $"{what} e{e.Node.Id}"); }
+        catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"{what} e{e.Node.Id}"); }
     }
 
-    static UcaException Map(COMException ex, string what) => (uint)ex.HResult switch
+    /// <summary>
+    /// Failures of a cross-process UIA call. The CLR turns UIA_E_TIMEOUT (0x80131505) into TimeoutException and
+    /// E_ACCESSDENIED into UnauthorizedAccessException, not COMException: all three are UIA errors here.
+    /// </summary>
+    static bool IsUia(Exception ex) => ex is COMException or TimeoutException or UnauthorizedAccessException;
+
+    static UcaException Map(Exception ex, string what) => (uint)ex.HResult switch
     {
         0x80040201 => new UcaException(ErrorCodes.StaleRef, $"{what}: element no longer exists; call observe"),
         0x80040200 => new UcaException(ErrorCodes.NotInteractable, $"{what}: element is disabled"),
-        0x80131505 => new UcaException(ErrorCodes.AppHung, $"{what}: app did not answer UI Automation in time", retryable: true),
+        0x80131505 => new UcaException(ErrorCodes.AppHung, $"{what}: app did not answer UI Automation in time (it may still do it: observe before retrying)", retryable: true),
         0x80070005 => new UcaException(ErrorCodes.ElevatedTarget, $"{what}: access denied (app runs as administrator?)"),
         _ => new UcaException(ErrorCodes.ActionFailed, $"{what}: UIA error 0x{ex.HResult:X8} {ex.Message}"),
     };

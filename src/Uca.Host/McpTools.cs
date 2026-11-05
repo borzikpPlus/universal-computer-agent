@@ -118,7 +118,8 @@ static class McpTools
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var args = p.Arguments is null ? JsonSerializer.SerializeToElement(new { }) : JsonSerializer.SerializeToElement(p.Arguments);
-        s.Secret = false;
+        // This call's own password flag: calls of one client run in parallel (read-only tools) and must not reset each other's.
+        Session.BeginCall();
         var result = await CallCore(agent, s, server, p, args, ct);
         try { agent.Journal.Write(CallEntry(s, server, p.Name, args, result, sw.ElapsedMilliseconds)); }
         catch (Exception ex) { Log.Error(ex, "journal"); }
@@ -168,6 +169,12 @@ static class McpTools
                 foreach (var key in o.Select(p => p.Key).ToList())
                 {
                     if (secret && key is "text" or "value") { o[key] = "***"; continue; }
+                    // A password can also arrive as a plan variable or workflow argument ("text":"${pw}").
+                    if (secret && key is "vars" or "set" or "args" && o[key] is JsonObject vars)
+                    {
+                        foreach (var name in vars.Select(p => p.Key).ToList()) vars[name] = "***";
+                        continue;
+                    }
                     var child = o[key];
                     var red = RedactInner(child, secret);
                     if (!ReferenceEquals(red, child)) o[key] = red; // a node can't be re-attached to its own parent

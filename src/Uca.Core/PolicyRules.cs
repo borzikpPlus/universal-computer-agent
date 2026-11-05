@@ -37,7 +37,17 @@ public sealed class PolicyRules
                 foreach (var p in r.EnumerateObject())
                     if (p.Name is not ("kind" or "app" or "host" or "title~"))
                         throw new UcaException(ErrorCodes.BadArgs, $"unknown field \"{p.Name}\" in allow rule (kind, app, host, title~)");
-                string? S(string n) => r.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() is { Length: > 0 } x ? x.Trim() : null;
+                string? S(string n)
+                {
+                    if (!r.TryGetProperty(n, out var v) || v.ValueKind != JsonValueKind.String) return null;
+                    // A blank filter would quietly widen the rule to every window.
+                    if (v.GetString()?.Trim() is not { Length: > 0 } x) throw new UcaException(ErrorCodes.BadArgs, $"\"{n}\" is empty");
+                    // Shown in the approval dialog: line breaks or invisible characters could fake its text.
+                    if (x.Any(ch => char.IsControl(ch) || char.GetUnicodeCategory(ch) == System.Globalization.UnicodeCategory.Format))
+                        throw new UcaException(ErrorCodes.BadArgs, $"\"{n}\" contains control or invisible characters");
+                    if (x.Length > 100) throw new UcaException(ErrorCodes.BadArgs, $"\"{n}\" is longer than 100 characters");
+                    return x;
+                }
                 var kind = S("kind")?.ToLowerInvariant() ?? throw new UcaException(ErrorCodes.BadArgs, "allow rule needs \"kind\"");
                 if (!Kinds.Allowable.Contains(kind))
                     throw new UcaException(ErrorCodes.BadArgs, $"kind \"{kind}\" cannot be allowed (one of: {string.Join(", ", Kinds.Allowable)})");
@@ -45,6 +55,8 @@ public sealed class PolicyRules
                 var host = S("host");
                 if (app is null && host is null) throw new UcaException(ErrorCodes.BadArgs, "allow rule needs \"app\" or \"host\"");
                 if (app is "*" || host is "*") throw new UcaException(ErrorCodes.BadArgs, "wildcards are not allowed: name the app or site");
+                // A browser name would allow page scripts on every site.
+                if (kind == Kinds.Eval && host is null) throw new UcaException(ErrorCodes.BadArgs, "an \"eval\" rule needs \"host\" (the site), not only an app");
                 rules.Add(new AllowRule(kind, app, host, S("title~")));
             }
         }

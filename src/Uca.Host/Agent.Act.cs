@@ -32,7 +32,7 @@ public sealed partial class Agent
 
         if (!leaseHeld && !await _lease.WaitAsync(TimeSpan.FromSeconds(20), ct))
             throw new UcaException(ErrorCodes.Busy, "another UCA action is running", retryable: true);
-        if (!leaseHeld) NoteUserWindow();
+        if (!leaseHeld) { NoteUserWindow(); _userStopped = false; }
         string label = action;
         string? app = null;
         var risk = Risk.R1;
@@ -44,11 +44,11 @@ public sealed partial class Agent
             {
                 label = target ?? action;
                 s.LastActWindow = 0;
-                s.LastActTab = target is null ? 0 : tabRef.ScopeId;
+                if (target is not null) s.LastActTab = tabRef.ScopeId; // without a target ActBrowser picks the tab (and may reuse this one)
                 if (target is not null) try { var tab = Browser.Tab(tabRef.ScopeId); app = $"{tab.Browser}:{HostOf(tab.Url)}"; } catch (UcaException) { }
                 var (bvia, bextra, brisk) = await ActBrowser(s, action, a, target is null ? null : tabRef, ct);
                 risk = brisk;
-                if (A.Obj(a, "expect") is { } bexp) { await WaitFor(s, bexp, A.Int(a, "timeoutMs") ?? 5000, ct); bextra += " expect=ok"; }
+                if (A.Obj(a, "expect") is { } bexp) { await WaitFor(s, bexp, ExpectMs(a), ct); bextra += " expect=ok"; }
                 Log(s, "act", label, sw, extra: new() { ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(), ["via"] = bvia });
                 return $"ok {action} {label} via={bvia} {sw.ElapsedMilliseconds}ms{bextra}";
             }
@@ -58,11 +58,13 @@ public sealed partial class Agent
             s.LastActWindow = t.Hwnd;
             s.LastActTab = 0;
             if (t.Element?.Node.Has(ElementFlags.Password) == true) s.Secret = true;
-            risk = await Gate(action, a, t);
-            var (via, extra) = await Perform(s, action, a, t, ct);
+            // A drag that ends on the element it started from is a press+release on it: judge it as a click.
+            risk = await Gate(s, action == "drag" && DragEndsOnSource(a, t) ? "click" : action, a, t, ct);
+            var (via, extra) = await Perform(s, action, a, t, risk, ct);
+            if (_userStopped) extra += " (the user pressed Esc during this step: stop and ask them)";
             if (A.Obj(a, "expect") is { } exp)
             {
-                await WaitFor(s, exp, A.Int(a, "timeoutMs") ?? 5000, ct);
+                await WaitFor(s, exp, ExpectMs(a), ct);
                 extra += " expect=ok";
             }
             Log(s, "act", label, sw, extra: new() { ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(), ["via"] = via });
@@ -88,10 +90,12 @@ public sealed partial class Agent
         }
     }
 
+    static int ExpectMs(JsonElement a) => Math.Clamp(A.Int(a, "timeoutMs") ?? 5000, 0, 300_000);
+
     Target Resolve(Session s, string action, JsonElement a)
     {
         var t = ResolveCore(s, action, a);
-        if (t.Element is not null) s.RefWindows.Add(t.Hwnd); // its eN is in this result's label
+        if (t.Element is not null) s.RefWindows.TryAdd(t.Hwnd, 0); // its eN is in this result's label
         if (t.Element is { } fe && IsField(fe.Node))
         {
             if (InnerField(t.Hwnd, fe) is { } inner) t = t with { Element = inner, Label = $"{t.Label} → inner e{inner.Node.Id}" };
@@ -125,17 +129,21 @@ public sealed partial class Agent
         {
             var cap = Capture.Get(cr.ScopeId);
             (int X, int Y) p;
+            string? ocrText = null;
             if (cr.Item == 'o')
             {
                 var line = cap.Lines.FirstOrDefault(l => l.Id == cr.ItemId)
                            ?? throw new UcaException(ErrorCodes.StaleRef, $"{target} not found (capture with ocr:true)");
                 p = line.Bounds.Center;
+                ocrText = line.Text;
             }
             else if (at is { Length: 2 }) p = cap.ToScreen(at[0], at[1]);
             else throw new UcaException(ErrorCodes.BadArgs, $"{target} needs at:[x,y] (image pixels) or an OCR ref like {target}.o1");
             // A window capture keeps its window: the point belongs to it even if another window covers it now.
             var hw = cap.Hwnd != 0 && Windows.Describe(cap.Hwnd) is { } cw && cw.Bounds.Contains(p.X, p.Y) ? cap.Hwnd : WindowService.WindowAt(p.X, p.Y);
-            return PointTarget(action, a, hw, Windows.Describe(hw), p, $"{target}@({p.X},{p.Y})");
+            var hwInfo = Windows.Describe(hw);
+            NotOwnWindow(hwInfo);
+            return PointTarget(action, a, hw, hwInfo, p, $"{target}@({p.X},{p.Y})") with { PointText = ocrText };
         }
 
         nint hwnd;
@@ -155,6 +163,7 @@ public sealed partial class Agent
         var info = Windows.Describe(hwnd) ?? throw new UcaException(ErrorCodes.StaleRef, "window closed");
         if (info.Has(WindowFlags.Elevated))
             throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} {info.App} runs as administrator; UCA cannot control it (by design)");
+        NotOwnWindow(info);
 
         if (query is not null)
         {
@@ -184,11 +193,33 @@ public sealed partial class Agent
     /// </summary>
     Target PointTarget(string action, JsonElement a, nint hwnd, WindowInfo? info, (int X, int Y) p, string label)
     {
-        var hit = hwnd != 0 && info is not null && !info.Has(WindowFlags.Elevated) && A.Str(a, "method") != "input"
+        // Always ask what is under the point: method:"input" only decides how to act, never whether to check. A hung
+        // app is not asked (each UIA call would wait seconds); the action itself then fails as APP_HUNG.
+        var hit = hwnd != 0 && info is not null && !info.Has(WindowFlags.Elevated) && !Windows.IsHung(hwnd)
             ? Uia.ElementAtIn(hwnd, p.X, p.Y, n => ClicksInBackground(n) || IsField(n)) : null;
-        if (hit is { } h && (action == "click" && ClicksInBackground(h.Node) || action is "click" or "focus" or "type" or "set_value" && IsField(h.Node)))
+        if (A.Str(a, "method") != "input" && hit is { } h
+            && (action == "click" && ClicksInBackground(h.Node) || action is "click" or "focus" or "type" or "set_value" && IsField(h.Node)))
             return new Target(hwnd, info, h, p, $"{label} → {info!.Id}.e{h.Node.Id} {h.Node.Role} \"{Format.Clip(h.Node.Name, 40)}\"");
         return new Target(hwnd, info, null, p, label) { AtPoint = hit?.Node };
+    }
+
+    /// <summary>UCA's own windows (the confirmation and policy dialogs) are never targets: not even moved or resized.</summary>
+    static void NotOwnWindow(WindowInfo? info)
+    {
+        if (info is not null && info.Pid == Environment.ProcessId)
+            throw new UcaException(ErrorCodes.NotInteractable, $"{info.Id} is UCA's own window; only the user acts on it");
+    }
+
+    /// <summary>A drag whose destination lies on its own source element (or within a few pixels of its point).</summary>
+    bool DragEndsOnSource(JsonElement a, Target t)
+    {
+        try
+        {
+            var to = DragDestination(a, t);
+            if (t.Element is { Node.Bounds: { IsEmpty: false } b }) return b.Contains(to.X, to.Y);
+            return t.Point is { } p && Math.Abs(p.X - to.X) + Math.Abs(p.Y - to.Y) <= 8;
+        }
+        catch (UcaException) { return false; } // a bad destination fails later with its own message
     }
 
     /// <summary>Clicks that Perform runs through a pattern (keep in sync with its background cases).</summary>
@@ -201,58 +232,112 @@ public sealed partial class Agent
         n.Role == "edit" && n.Has(ElementFlags.CanValue) && !n.Has(ElementFlags.ReadOnly) && !n.Has(ElementFlags.Password);
 
     /// <summary>Risk check; R3 blocks until the user physically clicks "Разрешить".</summary>
-    async Task<Risk> Gate(string action, JsonElement a, Target t)
+    async Task<Risk> Gate(Session s, string action, JsonElement a, Target t, CancellationToken ct)
     {
-        var focused = t.Element is null && action is "type" or "key" ? Uia.FocusedElement(out _) : null;
+        if (action == "launch")
+        {
+            // Judge what will really start: a bare name may be an existing file or a .cmd/.bat script on PATH.
+            var app = A.Str(a, "app") ?? "";
+            var resolved = app.IndexOfAny(['\\', '/', ':', '!']) >= 0 ? app
+                : File.Exists(app) ? Path.GetFullPath(app)
+                : WindowService.ResolveOnPath(app) ?? app;
+            return await Confirm(new ActionContext
+            {
+                Action = action, App = Path.GetFileNameWithoutExtension(resolved).ToLowerInvariant(), Launch = resolved, Text = A.Str(a, "args"),
+            }, t.Label, null, ct);
+        }
+        // The focused element counts only if it is in the target window; otherwise it is the user's own (the target's
+        // focus is checked again inside the burst, once its window is in front: GuardFocus).
+        var focused = t.Element is null && action is "type" or "key" && t.Hwnd != 0 && WindowService.Foreground() == t.Hwnd
+            ? Uia.FocusedElement(out _) : null;
         // A screen point has no name of its own: ask UI Automation what is under it, so a "Send" button clicked by
-        // coordinates is still recognised as sending.
+        // coordinates is still recognised as sending. An OCR line adds the text seen there.
         var atPoint = t.Element is null && t.Point is not null ? t.AtPoint : null;
+        var pointName = string.Join(' ', new[] { atPoint?.Name, t.PointText }.Where(x => !string.IsNullOrWhiteSpace(x)));
         var ctx = new ActionContext
         {
             Action = action,
             App = t.Window?.App,
             WindowTitle = t.Window?.Title,
+            Host = HostOfWindow(t.Window),
             Role = t.Element?.Node.Role ?? atPoint?.Role ?? focused?.Role,
-            Name = t.Element?.Node.Name ?? (t.Point is not null ? atPoint?.Name : focused?.Name),
+            Name = t.Element?.Node.Name ?? (t.Point is not null ? pointName : focused?.Name),
             Keys = A.Str(a, "keys"),
-            Text = A.Str(a, "text"),
+            Text = A.Str(a, "text") ?? A.Str(a, "value"),
             Op = A.Str(a, "op"),
             TargetIsPassword = (t.Element?.Node ?? atPoint ?? focused)?.Has(ElementFlags.Password) ?? false,
             ByPoint = t.Element is null && t.Point is not null,
         };
-        return await Confirm(ctx, t.Label, focused?.Value);
+        if (ctx.TargetIsPassword && action is "type" or "set_value") s.Secret = true;
+        return await Confirm(ctx, t.Label, focused?.Value, ct);
+    }
+
+    /// <summary>
+    /// Keys or text sent without a named element go to whatever has the focus once the target window is in front.
+    /// The gate could not see that element beforehand (another window was active), so it is judged here, inside the
+    /// burst, right before the input: if it turns out to need the user's OK that was not given, nothing is sent.
+    /// </summary>
+    /// <param name="focusMoved">Earlier keys (Tab, arrows) moved the focus: even a targeted element no longer has it.</param>
+    void GuardFocus(Session s, Target t, string action, string? keys, string? text, Risk approved, bool focusMoved = false)
+    {
+        if (t.Element is not null && !focusMoved || approved == Risk.R3) return;
+        if (Uia.FocusedElement(out _) is not { } f) return;
+        var ctx = new ActionContext
+        {
+            Action = action, App = t.Window?.App, WindowTitle = t.Window?.Title, Host = HostOfWindow(t.Window),
+            Role = f.Role, Name = f.Name, Keys = keys, Text = text, TargetIsPassword = f.Has(ElementFlags.Password),
+        };
+        if (ctx.TargetIsPassword && action is "type" or "set_value") s.Secret = true; // its text must not reach the journal
+        var v = RiskClassifier.Classify(ctx);
+        if (v.Risk < Risk.R3 || AllowedByPolicy(ctx, v)) return;
+        throw new UcaException(ErrorCodes.FocusLost,
+            $"the focus in {t.Window?.Id} is on {f.Role} \"{Format.Clip(f.Name, 40)}\" ({v.Reason}); nothing more was sent. " +
+            "Target that element explicitly (observe, then wN.eM) so the user can confirm");
+    }
+
+    /// <summary>A user-approved rule lifts the confirmation; every such action is journaled.</summary>
+    bool AllowedByPolicy(ActionContext ctx, Verdict verdict)
+    {
+        if (Policy.Active.Match(ctx, verdict.Kind) is not { } rule) return false;
+        Journal.Write(new()
+        {
+            ["kind"] = "policy_allow", ["action"] = ctx.Action, ["app"] = ctx.Host ?? ctx.App, ["title"] = Format.Clip(ctx.WindowTitle, 60),
+            ["what"] = verdict.Kind, ["reason"] = verdict.Reason, ["rule"] = rule.ToString(),
+        });
+        return true;
     }
 
     /// <summary>
     /// Risk check. R3 runs without asking only if a user-approved policy rule names this kind of action in this
     /// app/site (journaled); otherwise it blocks until the user physically clicks "Разрешить" (5 min, then refusal).
+    /// A cancelled call closes its dialog as a refusal.
     /// </summary>
-    async Task<Risk> Confirm(ActionContext ctx, string label, string? fieldValue)
+    async Task<Risk> Confirm(ActionContext ctx, string label, string? fieldValue, CancellationToken ct)
     {
         var verdict = RiskClassifier.Classify(ctx);
         var (risk, reason) = (verdict.Risk, verdict.Reason);
         if (risk < Risk.R3) return risk;
-        if (Policy.Active.Match(ctx, verdict.Kind) is { } rule)
-        {
-            Journal.Write(new()
-            {
-                ["kind"] = "policy_allow", ["action"] = ctx.Action, ["app"] = ctx.Host ?? ctx.App, ["title"] = Format.Clip(ctx.WindowTitle, 60),
-                ["what"] = verdict.Kind, ["reason"] = reason, ["rule"] = rule.ToString(),
-            });
-            return Risk.R3;
-        }
+        if (AllowedByPolicy(ctx, verdict)) return Risk.R3;
 
         var details = new StringBuilder();
-        details.Append("Приложение: ").Append(ctx.App).Append(" — «").Append(Format.Clip(ctx.WindowTitle, 60)).Append("»\n");
+        if (ctx.Launch is not null) details.Append("Запуск: ").Append(Format.Clip(ctx.Launch, 120)).Append('\n');
+        else details.Append("Приложение: ").Append(ctx.App).Append(" — «").Append(Format.Clip(ctx.WindowTitle, 60)).Append("»\n");
         if (ctx.Host is not null) details.Append("Сайт: ").Append(ctx.Host).Append('\n');
         details.Append("Цель: ").Append(label).Append('\n');
         details.Append("Почему спрашиваю: ").Append(reason).Append('\n');
-        if (ctx.Text is { Length: > 0 } txt) details.Append(ctx.Action == "eval" ? "Код: «" : "Текст: «").Append(Format.Clip(txt, 160)).Append("»\n");
+        if (ctx.Text is { Length: > 0 } txt)
+        {
+            var caption = ctx.Action switch { "eval" => "Код", "launch" => "Аргументы", _ => "Текст" };
+            // The whole thing the user approves, line breaks kept: a harmless first line must not hide the rest.
+            var shown = ctx.TargetIsPassword ? $"(пароль, {txt.Length} симв. — не показан)" : Format.ClipBlock(txt, ctx.Action == "eval" ? 1500 : 600);
+            details.Append(caption).Append(": «").Append(shown).Append("»\n");
+        }
         if (ctx.Keys is not null) details.Append("Клавиши: ").Append(ctx.Keys).Append('\n');
-        if (fieldValue is { Length: > 0 } fv) details.Append("В поле сейчас: «").Append(Format.Clip(fv, 160)).Append("»\n");
+        if (fieldValue is { Length: > 0 } fv) details.Append("В поле сейчас: «").Append(Format.ClipBlock(fv, 300, 6)).Append("»\n");
 
-        var answer = await Ui.ConfirmAsync($"Агент хочет выполнить: {ctx.Action} {Format.Clip(ctx.Name ?? ctx.Keys ?? "", 40)}",
-            details.ToString(), TimeSpan.FromMinutes(5));
+        var answer = await Ui.ConfirmAsync($"Агент хочет выполнить: {ctx.Action} {Format.Clip(ctx.Name ?? ctx.Keys ?? ctx.Launch ?? "", 40)}",
+            details.ToString(), TimeSpan.FromMinutes(5), ct);
+        ct.ThrowIfCancellationRequested(); // closed because the call was cancelled: not the user's "no"
         return answer switch
         {
             true => Risk.R3,
@@ -261,7 +346,7 @@ public sealed partial class Agent
         };
     }
 
-    async Task<(string Via, string Extra)> Perform(Session s, string action, JsonElement a, Target t, CancellationToken ct)
+    async Task<(string Via, string Extra)> Perform(Session s, string action, JsonElement a, Target t, Risk approved, CancellationToken ct)
     {
         var method = A.Str(a, "method") ?? "auto";
         bool patterns = method != "input";
@@ -386,8 +471,9 @@ public sealed partial class Agent
                 return await Foreground(() =>
                 {
                     FocusForTyping(t);
+                    GuardFocus(s, t, action, null, text, approved);
                     if (A.Bool(a, "clear")) Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
-                    return (EnterText(t, text, a), ValueSuffix(e));
+                    return (EnterText(s, t, text, a, approved), ValueSuffix(e));
                 }, ct, shieldMs: 4000, keyboard: true);
             }
             case "set_value":
@@ -396,8 +482,9 @@ public sealed partial class Agent
                 return await Foreground(() =>
                 {
                     FocusForTyping(t);
+                    GuardFocus(s, t, action, null, text, approved);
                     Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
-                    return (EnterText(t, text, a), ValueSuffix(e));
+                    return (EnterText(s, t, text, a, approved), ValueSuffix(e));
                 }, ct, shieldMs: 4000, keyboard: true);
             }
             case "key":
@@ -408,7 +495,8 @@ public sealed partial class Agent
                 {
                     if (e is not null) FocusForTyping(t);
                     else if (t.Hwnd != 0 && t.Window?.Kind != "menu") Windows.Activate(t.Hwnd, Input);
-                    Input.Keys(chords);
+                    GuardFocus(s, t, action, keys, null, approved);
+                    KeysGuarded(s, t, chords, approved);
                     return ("keys", "");
                 }, ct, keyboard: true);
             }
@@ -439,7 +527,35 @@ public sealed partial class Agent
     /// Text entry. Several words go through the clipboard (fast; immune to autocorrect races that garble fast
     /// keystrokes in WinUI editors); short text and password fields are typed. method: keys | paste forces one way.
     /// </summary>
-    string EnterText(Target t, string text, JsonElement a)
+    /// <summary>
+    /// Keys where earlier ones (Tab, arrows, a first Enter) may move the focus before an Enter or Space presses whatever
+    /// it reached: each such press is judged on the element that has the focus right then.
+    /// </summary>
+    void KeysGuarded(Session s, Target t, IReadOnlyList<KeyChord> chords, Risk approved)
+    {
+        if (approved == Risk.R3) { Input.Keys(chords); return; }
+        var batch = new List<KeyChord>();
+        bool sent = false;
+        foreach (var c in chords)
+        {
+            bool press = c.Key is "enter" or "space";
+            for (int r = 0; r < (press ? c.Repeat : 1); r++)
+            {
+                var one = press ? c with { Repeat = 1 } : c;
+                if (press && (sent || batch.Count > 0))
+                {
+                    if (batch.Count > 0) { Input.Keys(batch); batch.Clear(); }
+                    Thread.Sleep(40); // let the focus settle
+                    GuardFocus(s, t, "key", one.ToString(), null, approved, focusMoved: true);
+                }
+                batch.Add(one);
+                sent = true;
+            }
+        }
+        Input.Keys(batch);
+    }
+
+    string EnterText(Session s, Target t, string text, JsonElement a, Risk approved)
     {
         var method = A.Str(a, "method") ?? "auto";
         var focused = t.Element?.Node ?? Uia.FocusedElement(out _);
@@ -453,10 +569,25 @@ public sealed partial class Agent
                 var tail = Squash(text.Length > 24 ? text[^24..] : text);
                 pasted = () => Squash((t.Element is { } e ? Uia.CurrentValue(e) : Uia.FocusedElement(out _)?.Value) ?? "").Contains(tail);
             }
-            ClipboardPaste.Paste(Input, text, pasted);
-            return "paste";
+            // The user's clipboard could not be saved (another app holds it): type instead of destroying it.
+            if (ClipboardPaste.Paste(Input, text, pasted)) return "paste";
+            if (method == "paste") throw new UcaException(ErrorCodes.ActionFailed, "clipboard is busy (another app holds it); retry or use method:\"keys\"", retryable: true);
         }
-        Input.Text(text, A.Int(a, "chunk") ?? 40, A.Int(a, "delayMs") ?? 2, A.Int(a, "wordPauseMs") ?? (multiWord ? 80 : 0));
+        int chunk = Math.Clamp(A.Int(a, "chunk") ?? 40, 1, 1000), delay = Math.Clamp(A.Int(a, "delayMs") ?? 2, 0, 1000),
+            pause = Math.Clamp(A.Int(a, "wordPauseMs") ?? (multiWord ? 80 : 0), 0, 1000);
+        // A typed Tab moves the focus: what follows it goes to an element nobody judged (a space presses a button there,
+        // a password field takes the text). Check each one before typing into it.
+        string[] parts = approved == Risk.R3 ? [text] : text.Split('\t');
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (i > 0)
+            {
+                Input.Text("\t");
+                Thread.Sleep(40);
+                GuardFocus(s, t, "type", null, parts[i], approved, focusMoved: true);
+            }
+            if (parts[i].Length > 0) Input.Text(parts[i], chunk, delay, pause);
+        }
         return "keys";
     }
 

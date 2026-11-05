@@ -36,7 +36,7 @@ public sealed class Journal(string dir) : IDisposable
                 }
                 _writer.WriteLine(line);
             }
-            catch (IOException) { /* journaling must never break an action */ }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* journaling must never break an action */ }
         }
     }
 

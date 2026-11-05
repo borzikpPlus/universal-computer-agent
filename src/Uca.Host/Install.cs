@@ -26,18 +26,21 @@ static class Install
 
     public static int Run()
     {
-        Console.OutputEncoding = Encoding.UTF8;
+        bool own = ConsoleWindow.Ensure(); // a GUI-subsystem exe: without this, a terminal shows none of the output below
         var bin = Path.Combine(Paths.Data, "bin");
         var exe = Path.Combine(bin, "uca.exe");
+        var src = AppContext.BaseDirectory.TrimEnd('\\');
+        // Run from the installed copy itself: copying a folder onto itself would rename its own files away.
+        bool inPlace = string.Equals(Path.GetFullPath(src), Path.GetFullPath(bin), StringComparison.OrdinalIgnoreCase);
         Directory.CreateDirectory(Paths.Data);
         File.WriteAllText(Paths.UpdatingFlag, DateTime.Now.ToString("O"));
         try
         {
             Program.Stop();
-            CopyDir(AppContext.BaseDirectory.TrimEnd('\\'), bin);
+            if (!inPlace) CopyDir(src, bin);
         }
         finally { File.Delete(Paths.UpdatingFlag); }
-        Console.WriteLine($"copied to {bin}");
+        Console.WriteLine(inPlace ? $"already in {bin}: files kept, registrations renewed" : $"copied to {bin}");
 
         var ext = Path.Combine(bin, "extension");
         var chromiumId = ChromiumId(Path.Combine(ext, "manifest.json"));
@@ -67,17 +70,29 @@ static class Install
               Firefox:           about:debugging#/runtime/this-firefox → "Load Temporary Add-on…" → {Path.Combine(ext, "manifest.json")}
                                  (temporary until Firefox restarts; a permanent install needs a Mozilla-signed XPI)
             """);
+        Pause(own);
         return ok ? 0 : 1;
     }
 
     public static int Uninstall()
     {
-        Console.OutputEncoding = Encoding.UTF8;
+        bool own = ConsoleWindow.Ensure();
+        // Running Claude Code sessions still have a proxy: without this flag they would start the daemon again.
+        try { File.WriteAllText(Paths.ExitFlag, DateTime.Now.ToString("O")); } catch (IOException) { }
         Program.Stop();
         foreach (var key in HostKeys) Registry.CurrentUser.DeleteSubKeyTree(key, throwOnMissingSubKey: false);
         Claude("mcp remove uca -s user", quiet: true);
         Console.WriteLine($"registrations removed; files kept in {Paths.Data}");
+        Pause(own);
         return 0;
+    }
+
+    /// <summary>A console window opened just for this command would vanish with the output still unread.</summary>
+    static void Pause(bool ownConsole)
+    {
+        if (!ownConsole) return;
+        Console.WriteLine("\nEnter — закрыть");
+        Console.ReadLine();
     }
 
     /// <summary>Chromium derives an unpacked extension's id from its public key: sha256 → first 16 bytes → 'a'..'p'.</summary>

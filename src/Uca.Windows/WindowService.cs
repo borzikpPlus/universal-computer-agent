@@ -21,7 +21,11 @@ public sealed class WindowService
         GetWindowThreadProcessId(hwnd, out uint pid);
         lock (_idLock)
         {
-            if (_ids.TryGetValue(hwnd, out var e) && e.Pid == pid) return "w" + e.Id;
+            if (_ids.TryGetValue(hwnd, out var e))
+            {
+                if (e.Pid == pid) return "w" + e.Id;
+                _handles.Remove(e.Id); // the handle value was reused by another process: the old wN is gone for good
+            }
             int id = _nextId++;
             _ids[hwnd] = (id, pid);
             _handles[id] = hwnd;
@@ -49,6 +53,7 @@ public sealed class WindowService
                 _nextId = Math.Max(_nextId, st.Next);
                 foreach (var x in st.Ids)
                 {
+                    if (x is not { Length: >= 3 }) continue;
                     var h = (nint)x[0];
                     if (!IsWindow(h)) continue;
                     GetWindowThreadProcessId(h, out uint pid);
@@ -74,7 +79,7 @@ public sealed class WindowService
         lock (_idLock)
             st = new IdState(_nextId, _ids.Where(kv => IsWindow(kv.Key)).Select(kv => new long[] { kv.Key, kv.Value.Pid, kv.Value.Id }).ToList());
         try { File.WriteAllText(_stateFile!, System.Text.Json.JsonSerializer.Serialize(st)); }
-        catch (IOException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // a timer thread: never crash the daemon
     }
 
     public nint HandleOf(string windowRef)
@@ -82,12 +87,17 @@ public sealed class WindowService
         var r = Ref.Parse(windowRef);
         if (r.Scope != 'w') throw new UcaException(ErrorCodes.BadArgs, $"'{windowRef}' is not a window ref");
         nint h;
+        uint pid;
         lock (_idLock)
         {
-            if (!_handles.TryGetValue(r.ScopeId, out h))
+            if (!_handles.TryGetValue(r.ScopeId, out h) || !_ids.TryGetValue(h, out var e) || e.Id != r.ScopeId)
                 throw new UcaException(ErrorCodes.StaleRef, $"unknown window {r.ScopeRef}; call observe");
+            pid = e.Pid;
         }
         if (!IsWindow(h)) throw new UcaException(ErrorCodes.StaleRef, $"window {r.ScopeRef} is closed");
+        // Windows reuses handle values: after the window closed, the same number may name another app's window.
+        GetWindowThreadProcessId(h, out uint now);
+        if (now != pid) throw new UcaException(ErrorCodes.StaleRef, $"window {r.ScopeRef} is closed (its handle now belongs to another app); call observe");
         return h;
     }
 
@@ -241,9 +251,12 @@ public sealed class WindowService
 
         // Holding Alt lifts the foreground lock (same mechanism Alt+Tab relies on).
         input.KeyDownUp(0x12, down: true);
-        SetForegroundWindow(h);
-        BringWindowToTop(h);
-        input.KeyDownUp(0x12, down: false);
+        try
+        {
+            SetForegroundWindow(h);
+            BringWindowToTop(h);
+        }
+        finally { input.KeyDownUp(0x12, down: false); }
         if (WaitForeground(h, 250)) return;
 
         uint fgThread = GetWindowThreadProcessId(GetForegroundWindow(), out _), me = GetCurrentThreadId();
@@ -316,22 +329,30 @@ public sealed class WindowService
     public List<(string Name, string Path)> InstalledApps(bool refresh = false)
     {
         if (_apps is not null && !refresh && DateTime.UtcNow - _appsAt < TimeSpan.FromMinutes(10)) return _apps;
-        var list = new List<(string, string)>();
+        List<(string, string)>? done = null;
         var t = new Thread(() =>
         {
-            var shellType = Type.GetTypeFromProgID("Shell.Application");
-            if (shellType is null) return;
-            dynamic shell = Activator.CreateInstance(shellType)!;
-            dynamic folder = shell.NameSpace("shell:AppsFolder");
-            foreach (dynamic item in folder.Items())
-                list.Add(((string)item.Name, (string)item.Path));
-        });
+            // An exception on this raw thread would end the daemon (Explorer restarting, shell not running).
+            try
+            {
+                var list = new List<(string, string)>();
+                var shellType = Type.GetTypeFromProgID("Shell.Application");
+                if (shellType is null) return;
+                dynamic shell = Activator.CreateInstance(shellType)!;
+                dynamic folder = shell.NameSpace("shell:AppsFolder");
+                foreach (dynamic item in folder.Items())
+                    list.Add(((string)item.Name, (string)item.Path));
+                Volatile.Write(ref done, list);
+            }
+            catch (Exception) { /* no Start-menu names this time: paths and PATH commands still work */ }
+        }) { IsBackground = true };
         t.SetApartmentState(ApartmentState.STA);
         t.Start();
-        t.Join(TimeSpan.FromSeconds(10));
-        _apps = list;
+        // A slow shell keeps filling its own list after we give up: never hand that list out or cache it.
+        if (!t.Join(TimeSpan.FromSeconds(10)) || Volatile.Read(ref done) is not { } apps) return _apps ?? [];
+        _apps = apps;
         _appsAt = DateTime.UtcNow;
-        return list;
+        return apps;
     }
 
     /// <summary>
@@ -408,7 +429,8 @@ public sealed class WindowService
         return w;
     }
 
-    static string? ResolveOnPath(string cmd)
+    /// <summary>The file a bare command name starts (PATH + PATHEXT, as the shell resolves it), or null.</summary>
+    public static string? ResolveOnPath(string cmd)
     {
         var exts = (Environment.GetEnvironmentVariable("PATHEXT") ?? ".EXE;.CMD;.BAT").Split(';');
         foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries))
