@@ -2,8 +2,11 @@ using System.Text.Json;
 
 namespace Uca.Core;
 
-/// <summary>What a wait condition matched: an element (Node) or a whole window (Node null), by window handle.</summary>
-public readonly record struct Hit(long Window, ElementNode? Node);
+/// <summary>
+/// What a wait condition matched: an element (Node) or a whole window (Node null), by window handle; or, with Tab set
+/// (Window 0), a page element of that tab as the page's own line.
+/// </summary>
+public readonly record struct Hit(long Window, ElementNode? Node, int Tab = 0, string? Line = null);
 
 /// <summary>
 /// The any/all/not combinators of wait conditions. Only what makes the whole condition true is evidence: the branch
@@ -45,7 +48,7 @@ public static class Conditions
         c.ValueKind == JsonValueKind.Object && c.TryGetProperty(name, out var v) && v.ValueKind != JsonValueKind.Null ? v : null;
 
     /// <summary>An object, or one the model sent as a string (as the host's argument reader accepts).</summary>
-    static JsonElement? Obj(JsonElement c, string name)
+    internal static JsonElement? Obj(JsonElement c, string name)
     {
         if (Get(c, name) is not { } v) return null;
         if (v.ValueKind == JsonValueKind.Object) return v;

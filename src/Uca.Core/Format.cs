@@ -289,6 +289,23 @@ public static class Format
         return sb.ToString();
     }
 
+    /// <summary>What a wait matched in browser tabs, as the page's own lines (refs tN.eM), capped like window matches.</summary>
+    public static string TabEvidence(IReadOnlyList<Hit> hits)
+    {
+        var sb = new StringBuilder();
+        int left = EvidenceMatched;
+        foreach (var g in hits.Where(h => h.Tab != 0 && h.Line is not null).DistinctBy(h => (h.Tab, h.Line)).GroupBy(h => h.Tab))
+        {
+            if (left <= 0) break;
+            var mine = g.Select(h => h.Line!).ToList();
+            var shown = mine.Take(left).ToList();
+            left -= shown.Count;
+            var body = string.Concat(shown.Select(l => l + "\n")) + (mine.Count > shown.Count ? $"… +{mine.Count - shown.Count} more matches\n" : "");
+            sb.Append('t').Append(g.Key).Append(" matched:\n").Append(Untrusted("web", body));
+        }
+        return sb.ToString();
+    }
+
     static bool CollectChildren(ElementNode n, int depth, List<(int, ElementNode)> lines, TreeOptions o, bool inItem)
     {
         bool any = false;
