@@ -4,6 +4,7 @@ using Interop.UIAutomationClient;
 using Uca.Core;
 using WindowElements = Uca.Core.ElementRegistry<Interop.UIAutomationClient.IUIAutomationElement>;
 using Entry = Uca.Core.ElementRegistry<Interop.UIAutomationClient.IUIAutomationElement>.Entry;
+using Seen = Uca.Core.ElementRegistry<Interop.UIAutomationClient.IUIAutomationElement>.Seen;
 
 namespace Uca.Windows;
 
@@ -34,6 +35,7 @@ public sealed class UiaService
     readonly IUIAutomation _uia;
     readonly IUIAutomationCacheRequest _subtreeReq, _elementReq, _childrenReq;
     readonly object _notSupported;
+    // Covers only the window map. Reads run unlocked; each window's registry serializes its own writes (P2.T1).
     readonly Lock _lock = new();
     readonly Dictionary<long, WindowElements> _windows = [];
 
@@ -76,12 +78,11 @@ public sealed class UiaService
         }
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"snapshot of window"); }
 
-        lock (_lock)
-        {
-            reg.Trim();
-            int budget = maxNodes;
-            return Convert(root, null, reg, ref budget, withChildren: true);
-        }
+        var read = new List<Seen>();
+        int budget = maxNodes;
+        var node = Convert(root, null, read, ref budget, withChildren: true);
+        reg.Commit(read, trim: true);
+        return node;
     }
 
     // Keyed by (HWND, owner PID): a handle value reused by another app starts over instead of inheriting the plan.
@@ -173,44 +174,35 @@ public sealed class UiaService
         IUIAutomationElement root;
         try { root = _uia.ElementFromHandleBuildCache(hwnd, _childrenReq); }
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "snapshot of window"); }
-        lock (_lock)
+        var read = new List<Seen>();
+        var rootNode = BoundedWalk.Run(root, maxNodes, viewport, (el, isRoot) =>
         {
-            reg.Trim();
-            int budget = maxNodes;
-            var rootNode = Convert(root, null, reg, ref budget, withChildren: false);
-            var queue = new Queue<(IUIAutomationElement El, ElementNode Node)>();
-            queue.Enqueue((root, rootNode));
-            bool first = true;
-            while (queue.Count > 0 && budget > 0)
-            {
-                var (el, node) = queue.Dequeue();
-                IUIAutomationElementArray? kids;
-                try { kids = first ? el.GetCachedChildren() : el.BuildUpdatedCache(_childrenReq).GetCachedChildren(); }
-                catch (Exception uiaEx) when (IsUia(uiaEx)) { kids = null; }
-                first = false;
-                if (kids is null) continue;
-                for (int i = 0; i < kids.Length && budget > 0; i++)
-                {
-                    var k = kids.GetElement(i);
-                    var kn = Convert(k, node, reg, ref budget, withChildren: false);
-                    node.Children.Add(kn);
-                    // Descend only into what can be on screen. Geometry, not IsOffscreen: Qt never sets it and
-                    // Firefox sets it on everything while covered. Zero-size wrappers may still hold visible children.
-                    bool visible = viewport is not { } v || kn.Bounds.IsEmpty || !kn.Bounds.Intersect(v).IsEmpty;
-                    if (visible && kn.Role is not ("text" or "image" or "separator" or "thumb" or "scrollbar"))
-                        queue.Enqueue((k, kn));
-                }
-            }
-            return rootNode;
-        }
+            try { return Items(isRoot ? el.GetCachedChildren() : el.BuildUpdatedCache(_childrenReq).GetCachedChildren()); }
+            catch (Exception uiaEx) when (IsUia(uiaEx)) { return null; }
+        }, (el, parent) =>
+        {
+            int ignored = 0; // the walk keeps its own budget
+            return Convert(el, parent, read, ref ignored, withChildren: false);
+        });
+        reg.Commit(read, trim: true);
+        return rootNode;
     }
 
-    ElementNode Convert(IUIAutomationElement el, ElementNode? parent, WindowElements reg, ref int budget, bool withChildren)
+    static List<IUIAutomationElement>? Items(IUIAutomationElementArray? a)
+    {
+        if (a is null) return null;
+        var list = new List<IUIAutomationElement>(a.Length);
+        for (int i = 0; i < a.Length; i++) list.Add(a.GetElement(i));
+        return list;
+    }
+
+    /// <summary>Reads el (cached properties only, no round trip) into a node; read collects it for the registry.</summary>
+    ElementNode Convert(IUIAutomationElement el, ElementNode? parent, List<Seen> read, ref int budget, bool withChildren)
     {
         budget--;
         var node = new ElementNode { Parent = parent };
         Fill(el, node);
-        reg.Register(RuntimeKey(el), el, node);
+        read.Add(new Seen(RuntimeKey(el), el, node));
 
         if (withChildren && budget > 0)
         {
@@ -219,7 +211,7 @@ public sealed class UiaService
             if (kids is not null)
             {
                 for (int i = 0; i < kids.Length && budget > 0; i++)
-                    node.Children.Add(Convert(kids.GetElement(i), node, reg, ref budget, true));
+                    node.Children.Add(Convert(kids.GetElement(i), node, read, ref budget, true));
             }
         }
         return node;
@@ -328,15 +320,14 @@ public sealed class UiaService
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "find"); }
 
         var result = new List<ElementNode>();
-        lock (_lock)
+        var read = new List<Seen>();
+        int budget = int.MaxValue;
+        for (int i = 0; arr is not null && i < arr.Length && result.Count < limit; i++)
         {
-            int budget = int.MaxValue;
-            for (int i = 0; arr is not null && i < arr.Length && result.Count < limit; i++)
-            {
-                var node = Convert(arr.GetElement(i), null, reg, ref budget, withChildren: false);
-                if (sel.Matches(node)) result.Add(node);
-            }
+            var node = Convert(arr.GetElement(i), null, read, ref budget, withChildren: false);
+            if (sel.Matches(node)) result.Add(node);
         }
+        reg.Commit(read, trim: false);
         return result;
     }
 
@@ -349,11 +340,7 @@ public sealed class UiaService
         try
         {
             var fresh = e.El.BuildUpdatedCache(_elementReq);
-            lock (_lock)
-            {
-                Fill(fresh, e.Node);
-                e.El = fresh;
-            }
+            reg.Refresh(e, fresh, n => Fill(fresh, n));
             return e;
         }
         catch (COMException ex) when ((uint)ex.HResult == 0x80040201)
@@ -451,13 +438,11 @@ public sealed class UiaService
         try { Descend(_uia.ElementFromHandleBuildCache(hwnd, _childrenReq), true); }
         catch (Exception uiaEx) when (IsUia(uiaEx)) { return null; }
         if (path.Count == 0) return null;
-        lock (_lock)
-        {
-            int b = int.MaxValue;
-            var nodes = path.Select(el => Convert(el, null, reg, ref b, withChildren: false)).ToList();
-            var pick = nodes.LastOrDefault(prefer) ?? nodes.LastOrDefault(n => n.Name.Length > 0) ?? nodes[^1];
-            return reg.Get(pick.Id)!; // just registered; a Trim would need _lock
-        }
+        var read = new List<Seen>();
+        int b = int.MaxValue;
+        foreach (var el in path) Convert(el, null, read, ref b, withChildren: false);
+        var entries = reg.Commit(read, trim: false);
+        return entries.LastOrDefault(e => prefer(e.Node)) ?? entries.LastOrDefault(e => e.Node.Name.Length > 0) ?? entries[^1];
     }
 
     public ElementNode? FocusedElement(out nint hwnd)

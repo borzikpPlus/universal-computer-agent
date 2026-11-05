@@ -99,7 +99,7 @@ public class ElementRegistryTests
     {
         var r = new ElementRegistry<string>();
         for (int i = 0; i < ElementRegistry<string>.MaxEntries; i++) r.Register("k" + i, "e", Node());
-        r.Trim();
+        r.Commit([], trim: true);
         Assert.Equal(ElementRegistry<string>.MaxEntries, r.Count);
         Assert.NotNull(r.Get(1));
     }
@@ -109,7 +109,7 @@ public class ElementRegistryTests
     {
         var r = new ElementRegistry<string>();
         for (int i = 0; i <= ElementRegistry<string>.MaxEntries; i++) r.Register("k" + i, "e", Node());
-        r.Trim();
+        r.Commit([], trim: true);
         Assert.Equal(0, r.Count);
         Assert.Null(r.Get(1));
         // Seen again: the same id. New: a fresh id, never one handed out before.

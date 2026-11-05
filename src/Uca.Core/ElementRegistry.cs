@@ -4,6 +4,8 @@ namespace Uca.Core;
 /// One window's element ids (eN). An element keeps its id across snapshots for as long as its RuntimeId stays the
 /// same; one the app re-created (new RuntimeId) can take its old id back through <see cref="Rebind"/>, so refs the
 /// agent already holds keep working. TEl is the live element handle (a UIA element on Windows).
+/// Its lock is the window's own: a snapshot reads the app first, outside any lock (a slow provider can take seconds),
+/// then hands the whole read to <see cref="Commit"/>, so one window's read never stalls another's (P2.T1).
 /// </summary>
 public sealed class ElementRegistry<TEl>
 {
@@ -18,6 +20,9 @@ public sealed class ElementRegistry<TEl>
         public bool Rebound { get; set; }
     }
 
+    /// <summary>One element a snapshot read, not yet given an id.</summary>
+    public readonly record struct Seen(string RuntimeKey, TEl El, ElementNode Node);
+
     readonly Lock _lock = new();
     readonly Dictionary<string, int> _idsByRuntime = [];
     readonly Dictionary<int, Entry> _entries = [];
@@ -28,11 +33,41 @@ public sealed class ElementRegistry<TEl>
     /// <summary>Records el under its RuntimeId key (the key's earlier id, or the next free one) and stamps node.Id.</summary>
     public Entry Register(string runtimeKey, TEl el, ElementNode node)
     {
+        lock (_lock) return RegisterLocked(runtimeKey, el, node);
+    }
+
+    Entry RegisterLocked(string runtimeKey, TEl el, ElementNode node)
+    {
+        if (!_idsByRuntime.TryGetValue(runtimeKey, out var id)) _idsByRuntime[runtimeKey] = id = _nextId++;
+        node.Id = id;
+        return _entries[id] = new Entry(el, node, runtimeKey);
+    }
+
+    /// <summary>
+    /// Registers one snapshot's read at once (entries in read order). With <paramref name="trim"/> (a new snapshot),
+    /// a huge registry is dropped first, in the same critical section, so a concurrent read cannot drop this one
+    /// halfway. Below the cap refs the agent got earlier stay usable (an action's follow-up read must not void them;
+    /// Resolve refreshes or rebinds each one). RuntimeId->id is always kept, so elements seen again get their old ids
+    /// back and new ones never reuse an id.
+    /// </summary>
+    public List<Entry> Commit(IReadOnlyList<Seen> read, bool trim)
+    {
+        var entries = new List<Entry>(read.Count);
         lock (_lock)
         {
-            if (!_idsByRuntime.TryGetValue(runtimeKey, out var id)) _idsByRuntime[runtimeKey] = id = _nextId++;
-            node.Id = id;
-            return _entries[id] = new Entry(el, node, runtimeKey);
+            if (trim && _entries.Count > MaxEntries) _entries.Clear();
+            foreach (var s in read) entries.Add(RegisterLocked(s.RuntimeKey, s.El, s.Node));
+        }
+        return entries;
+    }
+
+    /// <summary>A resolved ref's fresh element: fill rewrites its node, serialized with this window's other writers.</summary>
+    public void Refresh(Entry e, TEl fresh, Action<ElementNode> fill)
+    {
+        lock (_lock)
+        {
+            fill(e.Node);
+            e.El = fresh;
         }
     }
 
@@ -57,15 +92,5 @@ public sealed class ElementRegistry<TEl>
             _entries[id] = hit;
             return hit;
         }
-    }
-
-    /// <summary>
-    /// Before a new snapshot. Refs the agent got earlier stay usable (an action's follow-up read must not void them;
-    /// Resolve refreshes or rebinds each one); only a huge registry is dropped. RuntimeId->id is kept, so elements
-    /// seen again get their old ids back and new ones never reuse an id.
-    /// </summary>
-    public void Trim()
-    {
-        lock (_lock) if (_entries.Count > MaxEntries) _entries.Clear();
     }
 }
