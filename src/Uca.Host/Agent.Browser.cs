@@ -19,12 +19,12 @@ public sealed partial class Agent
     /// Site shown in a browser window that is driven through UI Automation (w-refs), so Enter in web.whatsapp.com is
     /// judged like Enter in WhatsApp. Known only with the extension: the active tab whose title starts the window title.
     /// </summary>
-    string? HostOfWindow(WindowInfo? w)
-    {
-        if (w is null || !Browser.Connected) return null;
-        var tab = Browser.Tabs().FirstOrDefault(t => t.Active && t.Browser == w.App && t.Title.Length > 0 && w.Title.StartsWith(t.Title, StringComparison.Ordinal));
-        return tab is null ? null : HostOf(tab.Url);
-    }
+    string? HostOfWindow(WindowInfo? w) => TabOfWindow(w) is { } tab ? HostOf(tab.Url) : null;
+
+    /// <summary>The active tab shown in a browser window (its address goes into the confirmation dialog).</summary>
+    TabInfo? TabOfWindow(WindowInfo? w) =>
+        w is null || !Browser.Connected ? null
+            : Browser.Tabs().FirstOrDefault(t => t.Active && t.Browser == w.App && t.Title.Length > 0 && w.Title.StartsWith(t.Title, StringComparison.Ordinal));
 
     /// <summary>Element refs of a page the session has not read since it was reloaded or left are refused, not reused.</summary>
     static void CheckDoc(Session s, int tab, JsonElement res)
@@ -132,33 +132,41 @@ public sealed partial class Agent
                 };
             elem = ids[Math.Clamp(nth ?? 0, 0, ids.Count - 1)];
         }
-        string? role = null, name = null;
-        bool pwd = false;
-        if (elem is int id)
+        async Task<(string? Role, string? Name, bool Pwd)> Describe()
         {
-            var info = await Browser.Page(r.ScopeId, "describe", new { id }, ct);
-            CheckDoc(s, r.ScopeId, info);
-            (role, name, pwd) = (A.Str(info, "role"), A.Str(info, "name"), A.Bool(info, "pwd"));
-            if (pwd) s.Secret = true;
-        }
-        else if (action == "key")
-        {
+            if (elem is int id)
+            {
+                var info = await Browser.Page(r.ScopeId, "describe", new { id }, ct);
+                CheckDoc(s, r.ScopeId, info);
+                return (A.Str(info, "role"), A.Str(info, "name"), A.Bool(info, "pwd"));
+            }
+            if (action != "key") return default;
             // Keys without an element go to what the page has focused (a "focus" act may have put it on "Buy now").
             // An older extension without this op: unknown, judged by the keys alone.
             try
             {
                 var f = await Browser.Page(r.ScopeId, "focused", new { }, ct);
-                (role, name) = (A.Str(f, "role"), A.Str(f, "name"));
+                return (A.Str(f, "role"), A.Str(f, "name"), false);
             }
-            catch (UcaException) { }
+            catch (UcaException) { return default; }
         }
+        var (role, name, pwd) = await Describe();
+        if (pwd) s.Secret = true;
 
         var ctx = new ActionContext
         {
             Action = action, App = tab.Browser, WindowTitle = tab.Title, Host = HostOf(tab.Url),
             Role = role, Name = name, Keys = A.Str(a, "keys"), Text = A.Str(a, "text") ?? A.Str(a, "value"), Op = A.Str(a, "op"), TargetIsPassword = pwd,
         };
-        var risk = await Confirm(ctx, elem is null ? tab.Ref : $"{tab.Ref}.e{elem} {role} \"{Format.Clip(name, 40)}\"", null, ct);
+        var risk = await Confirm(ctx, elem is null ? tab.Ref : $"{tab.Ref}.e{elem} {role} \"{Format.Clip(name, 40)}\"", null, ct, tab.Url);
+        if (_approved is { } ok)
+        {
+            // The user may have taken minutes: the tab, its page and the element are read again and must be the approved ones.
+            var nowTab = Browser.Tab(r.ScopeId);
+            var (role2, name2, pwd2) = await Describe();
+            var now = ok with { App = nowTab.Browser, WindowTitle = nowTab.Title, Host = HostOf(nowTab.Url), Role = role2, Name = name2, TargetIsPassword = pwd2 };
+            ThrowIfStale(ConfirmContext.Stale(ok, now, tab.Url, nowTab.Url), tab.Ref);
+        }
         var method = A.Str(a, "method") ?? "auto";
 
         switch (action)
