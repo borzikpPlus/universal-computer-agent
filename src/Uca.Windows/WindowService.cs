@@ -332,13 +332,26 @@ public sealed class WindowService
 
     public static bool IsForeground(nint h) => GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(h, GA_ROOT);
 
+    /// <summary>Every <see cref="Activate"/> outcome, for the disturbance ledger (raised on the calling thread).</summary>
+    public event Action<ActivationPath>? Activated;
+
     /// <summary>Brings a window to the foreground despite the foreground lock; verifies the result.</summary>
-    public void Activate(nint h, InputService input)
+    /// <returns>The step that worked (the costlier ones are the ones the user can notice).</returns>
+    public ActivationPath Activate(nint h, InputService input)
+    {
+        var path = ActivateCore(h, input);
+        Activated?.Invoke(path);
+        if (path == ActivationPath.Fail)
+            throw new UcaException(ErrorCodes.FocusLost, $"could not bring {IdOf(h)} to the foreground", retryable: true);
+        return path;
+    }
+
+    ActivationPath ActivateCore(nint h, InputService input)
     {
         if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
-        if (IsForeground(h)) return;
+        if (IsForeground(h)) return ActivationPath.None;
         SetForegroundWindow(h);
-        if (WaitForeground(h, 60)) return;
+        if (WaitForeground(h, 60)) return ActivationPath.Plain;
         StopFlash(h); // the refusal started a taskbar flash the user would see
 
         // Holding Alt lifts the foreground lock (same mechanism Alt+Tab relies on). A lone Alt tap, though, puts the
@@ -358,7 +371,7 @@ public sealed class WindowService
                 if (WaitForeground(h, 60)) Mask(input);
             }
             finally { input.KeyDownUp(0x12, down: false); }
-            if (WaitForeground(h, 250)) { StopFlash(h); return; }
+            if (WaitForeground(h, 250)) { StopFlash(h); return ActivationPath.Alt; }
         }
 
         uint fgThread = GetWindowThreadProcessId(GetForegroundWindow(), out _), me = GetCurrentThreadId();
@@ -368,8 +381,7 @@ public sealed class WindowService
             finally { AttachThreadInput(me, fgThread, false); }
         }
         StopFlash(h);
-        if (!WaitForeground(h, 250))
-            throw new UcaException(ErrorCodes.FocusLost, $"could not bring {IdOf(h)} to the foreground", retryable: true);
+        return WaitForeground(h, 250) ? ActivationPath.Attach : ActivationPath.Fail;
     }
 
     /// <summary>Unassigned virtual key (0xE8): pressing it means nothing to any app, but it breaks a lone Alt tap.</summary>

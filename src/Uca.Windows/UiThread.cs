@@ -44,6 +44,31 @@ public sealed class UiThread : IDisposable
     public string? SetupError { get; private set; }
     /// <summary>The startup self-check of this thread's QoS and priority (the host logs it).</summary>
     public string? QosState { get; private set; }
+    int _flashes;
+    /// <summary>Taskbar flashes seen so far (any window's): a refused focus request shows as one. Read as a difference.</summary>
+    public int Flashes => Volatile.Read(ref _flashes);
+
+    // Callback counters for the resource sampler. Written only by this thread (plain increments keep the hooks cheap),
+    // read from the sampler's thread: a value one callback behind is fine.
+    long _mouseCalls, _kbdCalls;
+    readonly long[] _winEventCalls = new long[WinEventKinds.Count];
+    /// <summary>Low-level hook callbacks so far (every call, also the ones UCA ignores).</summary>
+    public (long Mouse, long Keyboard) HookCalls => (Volatile.Read(ref _mouseCalls), Volatile.Read(ref _kbdCalls));
+    /// <summary>WinEvent callbacks so far per <see cref="WinEventKinds"/> slot, before any filtering.</summary>
+    public long[] WinEventCalls()
+    {
+        var a = new long[_winEventCalls.Length];
+        for (int i = 0; i < a.Length; i++) a[i] = Volatile.Read(ref _winEventCalls[i]);
+        return a;
+    }
+
+    /// <summary>Hook callback duration, pump latency and (fixture mode) end-to-end delivery, written on this thread only.</summary>
+    public LatencyMeters Latency { get; } = new(Stopwatch.Frequency);
+    nint _hostHandle;
+    long _pingSent; // QPC stamp of the ping in flight, 0 when none
+    volatile bool _fixture;
+    System.Threading.Timer? _pingTimer;
+    static readonly int InputSize = System.Runtime.InteropServices.Marshal.SizeOf<INPUT>();
 
     public UiThread(PhysicalInputMonitor monitor, string stateDir, string journalDir)
     {
@@ -67,8 +92,10 @@ public sealed class UiThread : IDisposable
         // on battery: a demoted thread here lags the user's own mouse and keyboard.
         QosState = ThreadTuning.ApplyToCurrent(Uca.Core.ThreadRole.InputHooks);
         Application.EnableVisualStyles();
-        _host = new HostForm(() => DisplayChanged?.Invoke()) { ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow, Opacity = 0 };
-        _ = _host.Handle; // create the window without showing it
+        _host = new HostForm(() => DisplayChanged?.Invoke(), () => Interlocked.Increment(ref _flashes), OnPing) { ShellMsg = (int)RegisterWindowMessageW("SHELLHOOK"), ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow, Opacity = 0 };
+        _hostHandle = _host.Handle; // create the window without showing it
+        // Shell notifications, only to count taskbar flashes for the disturbance ledger (passive: changes nothing).
+        RegisterShellHookWindow(_host.Handle);
         // Consume the launcher's "start hidden" hint on this invisible window, not on the first real dialog.
         ShowWindow(_host.Handle, 0);
         _iconActive = MakeIcon(Color.FromArgb(46, 160, 67));
@@ -115,6 +142,7 @@ public sealed class UiThread : IDisposable
         Application.Run();
 
         foreach (var h in _winHooks) UnhookWinEvent(h);
+        DeregisterShellHookWindow(_host.Handle);
         UnhookWindowsHookEx(_mouseHook);
         UnhookWindowsHookEx(_kbdHook);
         _tray.Visible = false;
@@ -125,13 +153,59 @@ public sealed class UiThread : IDisposable
     /// The hidden top-level window: it receives the WM_DISPLAYCHANGE broadcast (a sent message, so a message filter never
     /// sees it). Handled here instead of SystemEvents, which would start its own window thread.
     /// </summary>
-    sealed class HostForm(Action onDisplayChange) : Form
+    sealed class HostForm(Action onDisplayChange, Action onFlash, Action<nint> onPing) : Form
     {
+        public int ShellMsg = -1;
+
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WM_DISPLAYCHANGE) onDisplayChange();
+            else if (m.Msg == WM_UCA_PING) { onPing(m.WParam); return; }
+            else if (m.Msg == ShellMsg && ShellMsg > 0 && (int)m.WParam == HSHELL_FLASH) onFlash();
             base.WndProc(ref m);
         }
+    }
+
+    // ---- Hook latency ------------------------------------------------------------------------------------------
+    // The hooks' own timestamps tick in 15.6 ms steps; QPC is needed to check a 1 ms p99. Three meters: the callback's
+    // duration, a ping through this thread's pump every 2 s, and in fixture mode a stamped SendInput probe.
+
+    /// <summary>
+    /// Starts the pump ping (the daemon only). <paramref name="fixture"/> also sends the end-to-end probe: a zero-length
+    /// mouse move tagged with <see cref="TestMarker"/>, swallowed by the hook. Fixture mode is for a consented run only:
+    /// injected input resets the system idle timer, so it never runs by default.
+    /// </summary>
+    public void StartLatencyPings(bool fixture)
+    {
+        _fixture = fixture;
+        _pingTimer ??= new System.Threading.Timer(_ => Ping(), null, 2000, 2000);
+    }
+
+    void Ping()
+    {
+        if (_hostHandle == 0) return;
+        // One ping at a time: a stalled pump is measured to its end, not hidden by newer pings.
+        long now = Stopwatch.GetTimestamp();
+        // A ping unanswered for 30 s was dropped (a full queue), not slow: start over rather than stop pinging for good.
+        long prev = Interlocked.Read(ref _pingSent);
+        if (prev != 0 && now - prev > 30 * Stopwatch.Frequency) Interlocked.CompareExchange(ref _pingSent, 0, prev);
+        if (Interlocked.CompareExchange(ref _pingSent, now, 0) == 0 && !PostMessageW(_hostHandle, WM_UCA_PING, (nint)now, 0))
+            Interlocked.Exchange(ref _pingSent, 0);
+        if (!_fixture) return;
+        var probe = new INPUT
+        {
+            type = INPUT_MOUSE,
+            u = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_MOVE, dwExtraInfo = (nint)TestMarker.Encode(Stopwatch.GetTimestamp()) } },
+        };
+        SendInput(1, [probe], InputSize);
+    }
+
+    void OnPing(nint stamp)
+    {
+        long now = Stopwatch.GetTimestamp();
+        // Only the ping UCA posted counts: another process posting this message id cannot feed the meter.
+        if (stamp == 0 || Interlocked.CompareExchange(ref _pingSent, 0, stamp) != stamp) return;
+        Latency.Note(LatencyMeter.Pump, stamp, now);
     }
 
     sealed class HotkeyFilter(Action onHotkey) : IMessageFilter
@@ -159,13 +233,38 @@ public sealed class UiThread : IDisposable
     static InputOrigin OriginOf(bool injected, nint extraInfo) =>
         !injected ? InputOrigin.Physical : extraInfo == UcaInputMarker ? InputOrigin.UcaMarked : InputOrigin.ForeignInjected;
 
-    unsafe nint MouseHook(int code, nint wParam, nint lParam)
+    // Entry to exit by QPC, around everything the hook does (CallNextHookEx included: Windows waits for all of it).
+    nint MouseHook(int code, nint wParam, nint lParam)
     {
+        long t0 = Stopwatch.GetTimestamp();
+        var r = MouseHookCore(code, wParam, lParam, t0);
+        Latency.Note(LatencyMeter.Callback, t0, Stopwatch.GetTimestamp());
+        return r;
+    }
+
+    nint KeyboardHook(int code, nint wParam, nint lParam)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        var r = KeyboardHookCore(code, wParam, lParam);
+        Latency.Note(LatencyMeter.Callback, t0, Stopwatch.GetTimestamp());
+        return r;
+    }
+
+    unsafe nint MouseHookCore(int code, nint wParam, nint lParam, long entry)
+    {
+        _mouseCalls++;
         if (code >= 0)
         {
             var s = (MSLLHOOKSTRUCT*)lParam;
             int msg = (int)wParam;
-            var origin = OriginOf((s->flags & LLMHF_INJECTED) != 0, s->dwExtraInfo);
+            bool injected = (s->flags & LLMHF_INJECTED) != 0;
+            // The fixture's stamped probe: measured and swallowed, never shown to the shield, the monitor or any app.
+            if (TestMarker.IsProbe(_fixture, injected, s->dwExtraInfo))
+            {
+                Latency.Note(LatencyMeter.EndToEnd, entry - TestMarker.Elapsed(s->dwExtraInfo, entry), entry);
+                return 1;
+            }
+            var origin = OriginOf(injected, s->dwExtraInfo);
             if (_shield.OnMouse(origin, (uint)msg, s->pt.X, s->pt.Y, s->mouseData) is ShieldDecision.Hold or ShieldDecision.Swallow) return 1;
             if (origin == InputOrigin.Physical)
             {
@@ -186,8 +285,9 @@ public sealed class UiThread : IDisposable
         return CallNextHookEx(0, code, wParam, lParam);
     }
 
-    unsafe nint KeyboardHook(int code, nint wParam, nint lParam)
+    unsafe nint KeyboardHookCore(int code, nint wParam, nint lParam)
     {
+        _kbdCalls++;
         if (code >= 0)
         {
             var s = (KBDLLHOOKSTRUCT*)lParam;
@@ -205,12 +305,13 @@ public sealed class UiThread : IDisposable
                     Post(() => { if (!ControlDisabled) SetDisabled(true); });
                     return 1;
             }
-            if (origin == InputOrigin.Physical && m is WM_KEYDOWN or WM_SYSKEYDOWN) _monitor.MarkInput();
+            if (origin == InputOrigin.Physical && m is WM_KEYDOWN or WM_SYSKEYDOWN) _monitor.MarkKey();
         }
         return CallNextHookEx(0, code, wParam, lParam);
     }
     void OnWinEvent(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {
+        _winEventCalls[WinEventKinds.Slot(ev)]++;
         if (ev >= EVENT_OBJECT_CREATE)
         {
             if (idObject != 0 || idChild != 0 || hwnd == 0) return; // window objects only
@@ -437,6 +538,7 @@ public sealed class UiThread : IDisposable
 
     public void Dispose()
     {
+        _pingTimer?.Dispose();
         Post(Application.ExitThread);
         _thread?.Join(2000);
     }

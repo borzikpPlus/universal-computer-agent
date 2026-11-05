@@ -26,8 +26,23 @@ static class McpTools
         var args = p.Arguments is null ? JsonSerializer.SerializeToElement(new { }) : JsonSerializer.SerializeToElement(p.Arguments);
         // This call's own password flag: calls of one client run in parallel (read-only tools) and must not reset each other's.
         Session.BeginCall();
-        var result = await CallCore(agent, s, server, p, args, ct);
-        try { agent.Journal.Write(CallEntry(s, server, p.Name, args, result, sw.ElapsedMilliseconds)); }
+        Agent.BeginCallLedger();
+        var gap = s.Gaps.Begin(Environment.TickCount64);
+        CallToolResult result;
+        agent.CallStarted();
+        try { result = await CallCore(agent, s, server, p, args, ct); }
+        finally
+        {
+            s.Gaps.End(Environment.TickCount64);
+            agent.CallEnded();
+        }
+        try
+        {
+            var e = CallEntry(s, server, p.Name, args, result, sw.ElapsedMilliseconds);
+            e["gap_ms"] = gap;
+            agent.TakeCallLedger(e);
+            agent.Journal.Write(e);
+        }
         catch (Exception ex) { Log.Error(ex, "journal"); }
         return result;
     }
@@ -40,6 +55,9 @@ static class McpTools
             ["kind"] = "call", ["sid"] = s.Id, ["client"] = server.ClientInfo?.Name, ["tool"] = tool,
             ["args"] = JournalRedact.Args(JsonNode.Parse(args.GetRawText()), s.Secret), ["ms"] = ms, ["ok"] = r.IsError != true,
             ["out_chars"] = text.Length, ["images"] = r.Content.Count(c => c is ImageContentBlock),
+            // Context cost as the model pays it: every text block, and each image by its pixel size.
+            ["out_tok"] = r.Content.OfType<TextContentBlock>().Sum(t => TokenMeter.Out(t.Text)),
+            ["img_tok"] = r.Content.OfType<ImageContentBlock>().Sum(i => TokenMeter.Image(i.DecodedData.Span)),
         };
         var lines = text.Split('\n');
         if (r.IsError == true && lines[0].StartsWith("ERR "))

@@ -57,6 +57,7 @@ public sealed partial class Agent
             var t = Resolve(s, action, a);
             label = t.Label;
             app = t.Window?.App;
+            NoteWindow(t.Window);
             s.LastActWindow = t.Hwnd;
             s.LastActTab = 0;
             if (t.Element?.Node.Has(ElementFlags.Password) == true) s.Secret = true;
@@ -680,7 +681,11 @@ public sealed partial class Agent
                 pasted = () => Squash((t.Element is { } e ? Uia.CurrentValue(e) : Uia.FocusedElement(out _)?.Value) ?? "").Contains(tail);
             }
             // The user's clipboard could not be saved (another app holds it): type instead of destroying it.
-            if (ClipboardPaste.Paste(Input, text, pasted)) return "paste";
+            if (ClipboardPaste.Paste(Input, text, pasted))
+            {
+                Dist().ClipboardSwap = true;
+                return "paste";
+            }
             if (method == "paste") throw new UcaException(ErrorCodes.ActionFailed, "clipboard is busy (another app holds it); retry or use method:\"keys\"", retryable: true);
         }
         int chunk = Math.Clamp(A.Int(a, "chunk") ?? 40, 1, 1000), delay = Math.Clamp(A.Int(a, "delayMs") ?? 2, 0, 1000),
@@ -796,8 +801,16 @@ public sealed partial class Agent
 
     async Task WaitFor(Session s, JsonElement cond, int timeoutMs, CancellationToken ct)
     {
+        var stats = new WaitStats();
+        try { await WaitForCore(s, cond, timeoutMs, stats, ct); }
+        finally { NoteWait(stats); }
+    }
+
+    async Task WaitForCore(Session s, JsonElement cond, int timeoutMs, WaitStats stats, CancellationToken ct)
+    {
         if (A.Int(cond, "stable") is int quiet)
         {
+            stats.End("stable");
             await State.WaitQuietAsync(quiet, timeoutMs, ct);
             return;
         }
@@ -807,18 +820,30 @@ public sealed partial class Agent
         {
             ct.ThrowIfCancellationRequested();
             var checkedAt = Environment.TickCount64;
-            if (Eval(s, cond)) return;
+            var read = t_read = [];
+            bool met;
+            UiaService.Polling = true;
+            try { met = Eval(s, cond); }
+            finally { t_read = null; UiaService.Polling = false; }
             long now = Environment.TickCount64, checkMs = now - checkedAt;
+            stats.NoteCheck(checkMs);
+            if (met) return;
             if (now >= deadline)
+            {
+                stats.End("timeout");
                 throw new UcaException(ErrorCodes.Timeout, $"condition not met in {timeoutMs}ms: {Format.Clip(cond.GetRawText(), 160)}", retryable: true);
-            // Window-level changes wake us immediately; element-level ones are polled — fast at first, when most UIs
-            // react, slower in long waits (a chat reply). Each check is work on the app's UI thread (a full search in
-            // Telegram takes ~300 ms), so checks never take more than a fifth of its time, wake-ups included.
-            long elapsed = now - start;
-            int poll = elapsed < 1000 ? 40 : elapsed < 15_000 ? 120 : 500;
-            await Task.WhenAny(State.NextChange, Task.Delay(poll, ct));
-            long rest = Math.Min(checkedAt + checkMs * 5, deadline) - Environment.TickCount64;
-            if (rest > 0) await Task.Delay((int)rest, ct);
+            }
+            // Window-level changes wake us immediately; element-level ones are polled (PollPlan.IntervalMs). Each check
+            // is work on the app's UI thread (a Telegram search takes ~300 ms), so the next one also waits for the
+            // app's budget, shared with every other wait, session and read of that process, and for a pause in the
+            // user's typing there; never longer than PollPlan.FloorMs. Asked again after each pause: other waiters may
+            // have spent the budget meanwhile, or the user kept typing.
+            var poll = PollPlan.IntervalMs(now - start);
+            var change = State.NextChange;
+            stats.NoteWake(byEvent: await Task.WhenAny(change, Task.Delay(poll, ct)) == change);
+            long rest;
+            while ((rest = Math.Min(Uia.PollDelayMs(read, checkedAt, Monitor.LastKeyTick), deadline - Environment.TickCount64)) > 0)
+                await Task.Delay((int)rest, ct);
         }
     }
 
@@ -841,6 +866,9 @@ public sealed partial class Agent
         throw new UcaException(ErrorCodes.BadArgs, $"unknown condition {Format.Clip(c.GetRawText(), 120)}");
     }
 
+    /// <summary>Windows the running wait check read through UIA, so its next check can wait for their budget.</summary>
+    [ThreadStatic] static List<nint>? t_read;
+
     int FindIn(Session s, JsonElement scope, Selector? sel)
     {
         if (sel is null) throw new UcaException(ErrorCodes.BadArgs, "condition needs an element selector");
@@ -858,7 +886,8 @@ public sealed partial class Agent
             }
             else hwnd = SessionWindow(s);
             TrayWindows.RefuseRead(Windows.Describe(hwnd)); // a hidden Electron/Qt tree is not trusted: no match
-            return Uia.Find(hwnd, sel, limit: 1).Count;
+            t_read?.Add(hwnd);
+            return Uia.FindLean(hwnd, sel).Count;
         }
         catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound or ErrorCodes.WindowHidden) { return 0; }
     }
@@ -869,7 +898,11 @@ public sealed partial class Agent
         {
             var p = Ref.Parse(r);
             var h = Windows.HandleOf(p.ScopeRef);
-            if (p.Item == 'e') Uia.Resolve(h, p.ItemId);
+            if (p.Item == 'e')
+            {
+                t_read?.Add(h); // a re-created element costs a rebind (a full FindAll): the next check waits for it
+                Uia.Resolve(h, p.ItemId);
+            }
             return true;
         }
         catch (UcaException) { return false; }

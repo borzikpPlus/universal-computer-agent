@@ -7,15 +7,18 @@ namespace Uca.Windows;
 /// <summary>Tracks real (non-injected) user input seen by the low-level hooks.</summary>
 public sealed class PhysicalInputMonitor
 {
-    long _last = -1_000_000, _lastClick = -1_000_000;
+    long _last = -1_000_000, _lastClick = -1_000_000, _lastKey = -1_000_000;
 
     public long LastInputTick => Volatile.Read(ref _last);
     public long LastClickTick => Volatile.Read(ref _lastClick);
+    /// <summary>The user's last key press: polls leave the app in front alone while they type (PollPlan).</summary>
+    public long LastKeyTick => Volatile.Read(ref _lastKey);
     public bool ActiveWithin(int ms) => Environment.TickCount64 - LastInputTick < ms;
     public bool Since(long tick) => LastInputTick > tick;
 
     internal void MarkInput() => Volatile.Write(ref _last, Environment.TickCount64);
     internal void MarkClick() { MarkInput(); Volatile.Write(ref _lastClick, Environment.TickCount64); }
+    internal void MarkKey() { MarkInput(); Volatile.Write(ref _lastKey, Environment.TickCount64); }
 }
 
 /// <summary>SendInput wrapper: layout-independent text, VK hotkeys, absolute mouse in physical pixels.</summary>
