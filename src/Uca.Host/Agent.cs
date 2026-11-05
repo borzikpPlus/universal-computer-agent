@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Uca.Core;
 using Uca.Windows;
+using UiaEntry = Uca.Core.ElementRegistry<Interop.UIAutomationClient.IUIAutomationElement>.Entry;
 
 namespace Uca.Host;
 
@@ -57,7 +58,7 @@ public sealed class Session
 }
 
 /// <summary>A resolved action target: window, optional element, optional screen point.</summary>
-public sealed record Target(nint Hwnd, WindowInfo? Window, UiaService.Entry? Element, (int X, int Y)? Point, string Label)
+public sealed record Target(nint Hwnd, WindowInfo? Window, UiaEntry? Element, (int X, int Y)? Point, string Label)
 {
     /// <summary>What UI Automation reports under Point (names a click by coordinates for the risk check).</summary>
     public ElementNode? AtPoint { get; init; }

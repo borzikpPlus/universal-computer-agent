@@ -83,10 +83,9 @@ public sealed partial class Agent
     /// </summary>
     void EndShield(nint user, bool honourEsc = true)
     {
-        var (held, aborted) = Ui.ShieldEnd();
-        if (aborted && honourEsc) _userStopped = true;
-        if (user == 0 || WindowService.Foreground() == user) Input.Replay(held);
-        else Input.Replay(held.Where(e => e.IsRelease).ToList()); // releases only: nothing stays stuck, nothing is typed
+        var r = Ui.ShieldEnd();
+        if (r.Aborted && honourEsc) _userStopped = true;
+        Input.Replay(ShieldState.ForReplay(r.Held, user == 0 || WindowService.Foreground() == user));
     }
 
     void Quietly(Action body) => Quietly(() => { body(); return 0; });

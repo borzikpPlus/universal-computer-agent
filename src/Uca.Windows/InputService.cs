@@ -18,13 +18,6 @@ public sealed class PhysicalInputMonitor
     internal void MarkClick() { MarkInput(); Volatile.Write(ref _lastClick, Environment.TickCount64); }
 }
 
-/// <summary>A physical input event held back by the shield (keyboard: vk/scan/flags; mouse: point/data).</summary>
-public readonly record struct RawInput(bool Keyboard, uint Msg, uint Vk, uint Scan, uint Flags, int X, int Y, uint MouseData)
-{
-    /// <summary>A key or mouse button going up (replaying only these can never press anything).</summary>
-    public bool IsRelease => Keyboard ? Msg is WM_KEYUP or WM_SYSKEYUP : Msg is WM_LBUTTONUP or WM_RBUTTONUP or WM_MBUTTONUP;
-}
-
 /// <summary>SendInput wrapper: layout-independent text, VK hotkeys, absolute mouse in physical pixels.</summary>
 public sealed class InputService(PhysicalInputMonitor monitor)
 {

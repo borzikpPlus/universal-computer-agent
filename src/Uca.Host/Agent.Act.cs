@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Uca.Core;
 using Uca.Windows;
+using UiaEntry = Uca.Core.ElementRegistry<Interop.UIAutomationClient.IUIAutomationElement>.Entry;
 
 namespace Uca.Host;
 
@@ -109,7 +110,7 @@ public sealed partial class Agent
     /// A text field wrapping another one (Telegram's InputField around its editor): the wrapper silently ignores
     /// SetValue, so typing would fall back to the slow clipboard burst. The inner field does the editing.
     /// </summary>
-    UiaService.Entry? InnerField(nint hwnd, UiaService.Entry e)
+    UiaEntry? InnerField(nint hwnd, UiaEntry e)
     {
         var inner = Uia.Find(hwnd, new Selector { Role = "edit" }, e.Node.Id, limit: 5).LastOrDefault(IsField);
         return inner is null ? null : Uia.Resolve(hwnd, inner.Id);
@@ -603,7 +604,7 @@ public sealed partial class Agent
         catch (UcaException) { return ""; }
     }
 
-    string ValueSuffix(UiaService.Entry? e)
+    string ValueSuffix(UiaEntry? e)
     {
         if (e is null || !e.Node.Has(ElementFlags.CanValue) || e.Node.Has(ElementFlags.Password)) return "";
         return Uia.CurrentValue(e) is { } v ? $" =\"{Format.Clip(v, 60)}\"" : "";

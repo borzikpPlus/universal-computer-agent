@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Media;
 using System.Windows.Forms;
+using Uca.Core;
 using static Uca.Windows.Native;
 
 namespace Uca.Windows;
@@ -37,10 +38,6 @@ public sealed class UiThread : IDisposable
     public (int X, int Y) LastPhysicalClick { get; private set; }
     /// <summary>Set when a hook or the kill-switch hotkey could not be installed (the host logs it).</summary>
     public string? SetupError { get; private set; }
-
-    // What the user physically holds down right now (keys by VK, mouse buttons by their down message), as the hooks saw it.
-    readonly bool[] _keyDown = new bool[256];
-    readonly HashSet<uint> _buttonDown = [];
 
     public UiThread(PhysicalInputMonitor monitor, string stateDir, string journalDir)
     {
@@ -127,76 +124,18 @@ public sealed class UiThread : IDisposable
 
     // ---- Input shield ------------------------------------------------------------------------------------------
     // While the agent needs the real cursor/keyboard for a moment, the user's physical input is held back instead of
-    // colliding with ours, then replayed where they were working. The deadline is checked inside the hook itself, so
-    // the shield expires on its own even if the agent hangs; Esc ends it at once and aborts the agent's action.
+    // colliding with ours, then replayed where they were working. ShieldState decides; the hooks below only act on it.
 
-    long _shieldUntil;
-    bool _shieldAborted, _shieldKeysOnly, _shieldOpen;
-    readonly Lock _shieldLock = new();
-    readonly List<RawInput> _shieldBuf = [];
-
-    bool Shielding => Environment.TickCount64 < Volatile.Read(ref _shieldUntil);
+    readonly ShieldState _shield = new();
 
     /// <param name="keysOnly">Hold only the keyboard (background actions: the cursor is not ours, keys might land in the wrong window).</param>
-    public void ShieldBegin(int maxMs, bool keysOnly = false)
-    {
-        lock (_shieldLock) { _shieldBuf.Clear(); _shieldAborted = false; _shieldKeysOnly = keysOnly; _shieldOpen = true; }
-        Volatile.Write(ref _shieldUntil, Environment.TickCount64 + maxMs);
-    }
+    public void ShieldBegin(int maxMs, bool keysOnly = false) => _shield.Begin(maxMs, keysOnly ? ShieldMode.KeysOnly : ShieldMode.All);
 
-    /// <summary>
-    /// Ends the shield; returns the user's held-back input (to replay) and whether they pressed Esc. A key or button
-    /// pressed while held but released after the shield expired (its release went through live) gets its release
-    /// appended, so replaying the press can never leave Ctrl/Alt/a mouse button stuck down.
-    /// </summary>
-    public (List<RawInput> Held, bool Aborted) ShieldEnd()
-    {
-        Volatile.Write(ref _shieldUntil, 0);
-        lock (_shieldLock)
-        {
-            _shieldOpen = false;
-            var held = new List<RawInput>(_shieldBuf);
-            _shieldBuf.Clear();
-            var openKeys = new Dictionary<uint, RawInput>();
-            var openButtons = new Dictionary<uint, RawInput>();
-            foreach (var e in held)
-            {
-                if (e.Keyboard)
-                {
-                    if (e.IsRelease) openKeys.Remove(e.Vk);
-                    else openKeys[e.Vk] = e;
-                }
-                else if (ButtonUpOf(e.Msg) is { } up) openButtons[up] = e;
-                else if (e.IsRelease) openButtons.Remove(e.Msg);
-            }
-            foreach (var (vk, down) in openKeys)
-                if (!_keyDown[vk & 0xFF])
-                    held.Add(down with { Msg = down.Msg == WM_SYSKEYDOWN ? (uint)WM_SYSKEYUP : WM_KEYUP });
-            foreach (var (up, down) in openButtons)
-            {
-                bool stillDown;
-                lock (_buttonDown) stillDown = _buttonDown.Contains(down.Msg);
-                if (!stillDown) held.Add(down with { Msg = up });
-            }
-            return (held, _shieldAborted);
-        }
-    }
+    /// <summary>Ends the shield: the user's held-back input (to replay), whether they pressed Esc, what overflowed.</summary>
+    public ShieldResult ShieldEnd() => _shield.End();
 
-    static uint? ButtonUpOf(uint msg) => msg switch
-    {
-        WM_LBUTTONDOWN => WM_LBUTTONUP, WM_RBUTTONDOWN => WM_RBUTTONUP, WM_MBUTTONDOWN => WM_MBUTTONUP, _ => null,
-    };
-
-    /// <summary>Holds the event if the shield is still open; false = let it through (ShieldEnd already took the buffer).</summary>
-    bool Hold(RawInput e)
-    {
-        lock (_shieldLock)
-        {
-            if (!_shieldOpen || !Shielding) return false;
-            if (_shieldBuf.Count < 2000) _shieldBuf.Add(e);
-            return true;
-        }
-    }
+    static InputOrigin OriginOf(bool injected, nint extraInfo) =>
+        !injected ? InputOrigin.Physical : extraInfo == UcaInputMarker ? InputOrigin.UcaMarked : InputOrigin.ForeignInjected;
 
     unsafe nint MouseHook(int code, nint wParam, nint lParam)
     {
@@ -204,20 +143,9 @@ public sealed class UiThread : IDisposable
         {
             var s = (MSLLHOOKSTRUCT*)lParam;
             int msg = (int)wParam;
-            if ((s->flags & LLMHF_INJECTED) == 0)
-            {
-                lock (_buttonDown)
-                {
-                    if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN) _buttonDown.Add((uint)msg);
-                    else if (msg is WM_LBUTTONUP or WM_RBUTTONUP or WM_MBUTTONUP) _buttonDown.Remove((uint)msg - 1);
-                }
-            }
-            if ((s->flags & LLMHF_INJECTED) == 0 && Shielding && !_shieldKeysOnly)
-            {
-                if (msg == WM_MOUSEMOVE) return 1; // moves are dropped: the cursor goes back to where the user left it anyway
-                if (Hold(new RawInput(false, (uint)msg, 0, 0, 0, s->pt.X, s->pt.Y, s->mouseData))) return 1;
-            }
-            if ((s->flags & LLMHF_INJECTED) == 0)
+            var origin = OriginOf((s->flags & LLMHF_INJECTED) != 0, s->dwExtraInfo);
+            if (_shield.OnMouse(origin, (uint)msg, s->pt.X, s->pt.Y, s->mouseData) is ShieldDecision.Hold or ShieldDecision.Swallow) return 1;
+            if (origin == InputOrigin.Physical)
             {
                 if (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN)
                 {
@@ -242,32 +170,23 @@ public sealed class UiThread : IDisposable
         {
             var s = (KBDLLHOOKSTRUCT*)lParam;
             int m = (int)wParam;
-            bool physical = (s->flags & LLKHF_INJECTED) == 0;
-            if (physical) _keyDown[s->vkCode & 0xFF] = m is WM_KEYDOWN or WM_SYSKEYDOWN;
-            if (physical && Shielding)
+            var origin = OriginOf((s->flags & LLKHF_INJECTED) != 0, s->dwExtraInfo);
+            switch (_shield.OnKey(origin, (uint)m, s->vkCode, s->scanCode, s->flags))
             {
-                if (s->vkCode == 0x1B) // Esc: the user wants their machine back now
-                {
-                    Volatile.Write(ref _shieldUntil, 0);
-                    lock (_shieldLock) _shieldAborted = true;
+                case ShieldDecision.Hold or ShieldDecision.Swallow:
+                    return 1;
+                case ShieldDecision.Abort:
                     _monitor.MarkInput();
-                    // Ctrl and Alt were held back, so the system never sees the kill-switch hotkey: honour it here.
-                    if (m is WM_KEYDOWN or WM_SYSKEYDOWN && IsDown(0x11, 0xA2, 0xA3) && IsDown(0x12, 0xA4, 0xA5))
-                    {
-                        Post(() => { if (!ControlDisabled) SetDisabled(true); });
-                        return 1;
-                    }
                     return CallNextHookEx(0, code, wParam, lParam);
-                }
-                if (Hold(new RawInput(true, (uint)m, s->vkCode, s->scanCode, s->flags, 0, 0, 0))) return 1;
+                case ShieldDecision.KillSwitch:
+                    _monitor.MarkInput();
+                    Post(() => { if (!ControlDisabled) SetDisabled(true); });
+                    return 1;
             }
-            if (physical && m is WM_KEYDOWN or WM_SYSKEYDOWN) _monitor.MarkInput();
+            if (origin == InputOrigin.Physical && m is WM_KEYDOWN or WM_SYSKEYDOWN) _monitor.MarkInput();
         }
         return CallNextHookEx(0, code, wParam, lParam);
     }
-
-    bool IsDown(params uint[] vks) => vks.Any(vk => _keyDown[vk]);
-
     void OnWinEvent(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {
         if (ev >= EVENT_OBJECT_CREATE)
