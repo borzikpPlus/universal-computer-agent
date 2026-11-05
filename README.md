@@ -9,6 +9,8 @@ dotnet build src\Uca.Host -c Release
 src\Uca.Host\bin\Release\net10.0-windows10.0.26100.0\uca.exe install
 ```
 
+Сборка с ReadyToRun (демон стартует без повторного JIT): `dotnet publish src\Uca.Host -p:PublishProfile=install`, затем `src\Uca.Host\bin\publish\uca.exe install` (при первом publish NuGet скачивает пакет crossgen2).
+
 `install` копирует сборку в `%LOCALAPPDATA%\UCA\bin`, регистрирует native host `com.uca.bridge` для Firefox/Chrome/Edge/Brave (HKCU) и MCP-сервер `uca` в Claude Code (user scope). Новые сессии Claude Code увидят инструменты `mcp__uca__*`. Откат: `uca uninstall`.
 
 Расширение браузера (один раз):

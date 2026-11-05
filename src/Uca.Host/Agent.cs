@@ -90,6 +90,7 @@ public sealed partial class Agent : IDisposable
         Browser.Changed += State.Bump;
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
+        if (Ui.QosState is { } qos) Host.Log.Write(qos);
         Policy = new PolicyStore(Ui, Journal);
         Policy.Start();
     }

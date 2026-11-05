@@ -37,6 +37,8 @@ public sealed class UiThread : IDisposable
     public (int X, int Y) LastPhysicalClick { get; private set; }
     /// <summary>Set when a hook or the kill-switch hotkey could not be installed (the host logs it).</summary>
     public string? SetupError { get; private set; }
+    /// <summary>The startup self-check of this thread's QoS and priority (the host logs it).</summary>
+    public string? QosState { get; private set; }
 
     // What the user physically holds down right now (keys by VK, mouse buttons by their down message), as the hooks saw it.
     readonly bool[] _keyDown = new bool[256];
@@ -60,6 +62,9 @@ public sealed class UiThread : IDisposable
 
     void Run()
     {
+        // The hook owner must answer every input event within the hook timeout even when UCA is a background process
+        // on battery: a demoted thread here lags the user's own mouse and keyboard.
+        QosState = ThreadTuning.ApplyToCurrent(Uca.Core.ThreadRole.InputHooks);
         Application.EnableVisualStyles();
         _host = new Form { ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow, Opacity = 0 };
         _ = _host.Handle; // create the window without showing it
