@@ -798,18 +798,53 @@ public sealed partial class Agent
     {
         var cond = A.Obj(a, "until") ?? throw new UcaException(ErrorCodes.BadArgs, "wait needs until: {condition}");
         var sw = Stopwatch.StartNew();
-        await WaitFor(s, cond, Math.Clamp(A.Int(a, "timeoutMs") ?? 10_000, 0, 300_000), ct);
-        return $"ok {sw.ElapsedMilliseconds}ms\n" + Delta(s);
+        var seen = s.Seen; // windows this session knew when the wait began: any other one appeared meanwhile
+        var hits = new List<Hit>();
+        var src = new HostConditions(this, s, ct);
+        await WaitFor(s, cond, Math.Clamp(A.Int(a, "timeoutMs") ?? 10_000, 0, 300_000), ct, hits, src);
+        var took = sw.ElapsedMilliseconds;
+        // The tN.eM refs in the evidence belong to the page the condition read.
+        foreach (var tab in hits.Where(h => h.Tab != 0).Select(h => h.Tab).Distinct())
+            if (src.Docs.TryGetValue(tab, out var doc)) s.TabDocs[tab] = doc;
+        var evidence = await Task.Run(() => WaitEvidence(s, hits, seen), ct);
+        return $"ok {took}ms\n" + Delta(s) + evidence;
     }
 
-    async Task WaitFor(Session s, JsonElement cond, int timeoutMs, CancellationToken ct)
+    /// <summary>
+    /// What the wait matched and what changed around it: the observe the model would make next, in this result.
+    /// Evidence only: the condition already held, so a failure here reads "effects unavailable".
+    /// </summary>
+    string WaitEvidence(Session s, List<Hit> hits, Dictionary<long, WindowInfo>? seen) => Evidence.Safe(() =>
+    {
+        var handles = hits.Where(h => h.Tab == 0).Select(h => (nint)h.Window).Distinct().Take(2).ToList();
+        // Nothing matched as such (stable, gone, not): what changed in the window the session works in.
+        if (hits.Count == 0 && s.LastWindow != 0 && s.WinLines.ContainsKey(s.LastWindow)) handles.Add(s.LastWindow);
+        var matched = new List<(string, ElementNode)>();
+        var windows = new List<EvidenceWindow>();
+        foreach (var h in handles)
+        {
+            if (Windows.Describe(h) is not { } info) continue; // closed since
+            s.RefWindows.TryAdd(h, 0); // its eN are in this result
+            matched.AddRange(hits.Where(x => x.Window == h && x.Node is not null).Select(x => (info.Id, x.Node!)));
+            if (info.Has(WindowFlags.Minimized) || info.Has(WindowFlags.Elevated)) continue;
+            if (info.Has(WindowFlags.Hidden) && !TrayWindows.ReadPlan(info.ClassName, info.App).Read) continue; // untrusted tree
+            bool had = s.WinLines.TryGetValue(h, out var before), appeared = seen is not null && !seen.ContainsKey(h);
+            if (!had && !appeared) continue; // nothing to diff against and not news: the matched lines say enough
+            var after = Format.LinesById(Format.Tree(Uia.SnapshotAuto(h, info.Bounds), CacheOptions(info)).Text);
+            s.WinLines[h] = after;
+            windows.Add(new EvidenceWindow(info.Id, had ? before : null, after, appeared));
+        }
+        return Format.Evidence(matched, windows) + Format.TabEvidence(hits);
+    }, ex => Host.Log.Error(ex, "wait evidence"));
+
+    async Task WaitFor(Session s, JsonElement cond, int timeoutMs, CancellationToken ct, List<Hit>? hits = null, HostConditions? src = null)
     {
         var stats = new WaitStats();
-        try { await WaitForCore(s, cond, timeoutMs, stats, ct); }
+        try { await WaitForCore(s, cond, timeoutMs, stats, ct, hits, src); }
         finally { NoteWait(stats); }
     }
 
-    async Task WaitForCore(Session s, JsonElement cond, int timeoutMs, WaitStats stats, CancellationToken ct)
+    async Task WaitForCore(Session s, JsonElement cond, int timeoutMs, WaitStats stats, CancellationToken ct, List<Hit>? hits, HostConditions? src)
     {
         if (A.Int(cond, "stable") is int quiet)
         {
@@ -817,20 +852,26 @@ public sealed partial class Agent
             await State.WaitQuietAsync(quiet, timeoutMs, ct);
             return;
         }
+        // One watch for the whole wait: new:true and changed compare against what its first check saw.
+        var watch = new ConditionWatch(src ?? new HostConditions(this, s, ct));
         var start = Environment.TickCount64;
         var deadline = start + timeoutMs;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
             var checkedAt = Environment.TickCount64;
-            var read = t_read = [];
-            bool met = false;
-            string? undecided = null;
-            UiaService.Polling = true;
-            // A busy or hung app answers neither yes nor no: keep polling until the wait's own deadline.
-            try { met = Eval(s, cond); }
-            catch (UcaException e) when (e.Code is ErrorCodes.AppBusy or ErrorCodes.AppHung) { undecided = e.Code; }
-            finally { t_read = null; UiaService.Polling = false; }
+            hits?.Clear();
+            // Each check is UI Automation work that can block on a busy app: never on the caller's thread. The thread
+            // that runs it records which windows it read (their budget paces the next check) and charges it as polling.
+            var (met, undecided, read) = await Task.Run(() =>
+            {
+                var windows = t_read = [];
+                UiaService.Polling = true;
+                // A busy or hung app answers neither yes nor no: keep polling until the wait's own deadline.
+                try { return (watch.Eval(cond, hits), (string?)null, windows); }
+                catch (UcaException e) when (e.Code is ErrorCodes.AppBusy or ErrorCodes.AppHung) { return (false, e.Code, windows); }
+                finally { t_read = null; UiaService.Polling = false; }
+            }, ct);
             long now = Environment.TickCount64, checkMs = now - checkedAt;
             stats.NoteCheck(checkMs);
             if (met) return;
@@ -853,65 +894,124 @@ public sealed partial class Agent
         }
     }
 
-    bool Eval(Session s, JsonElement c)
-    {
-        if (A.Get(c, "any") is { ValueKind: JsonValueKind.Array } any) return any.EnumerateArray().Any(x => Eval(s, x));
-        if (A.Get(c, "all") is { ValueKind: JsonValueKind.Array } all) return all.EnumerateArray().All(x => Eval(s, x));
-        if (A.Obj(c, "not") is { } not) return !Eval(s, not);
-        if (A.Obj(c, "window") is { } ws && !c.TryGetProperty("role", out _) && WindowSelector.FromJson(ws) is { } wsel && c.EnumerateObject().Count() == 1)
-            return Windows.List(hidden: wsel.Hidden).Any(wsel.Matches);
-        if (A.Obj(c, "fg") is { } fgs && WindowSelector.FromJson(fgs) is { } fsel)
-            return Windows.Describe(WindowService.Foreground()) is { } fw && fsel.Matches(fw);
-        if (A.Get(c, "gone") is { } gone)
-        {
-            if (gone.ValueKind == JsonValueKind.String) return !RefAlive(s, gone.GetString()!);
-            if (WindowSelector.FromJson(gone) is { } gsel) return !Windows.List(hidden: gsel.Hidden).Any(gsel.Matches);
-        }
-        if (A.Obj(c, "exists") is { } ex) return FindIn(s, ex, Selector.FromJson(ex)) > 0;
-        if (A.Str(c, "text") is { } text) return FindIn(s, c, new Selector { NameContains = text }) > 0;
-        throw new UcaException(ErrorCodes.BadArgs, $"unknown condition {Format.Clip(c.GetRawText(), 120)}");
-    }
-
     /// <summary>Windows the running wait check read through UIA, so its next check can wait for their budget.</summary>
     [ThreadStatic] static List<nint>? t_read;
 
-    int FindIn(Session s, JsonElement scope, Selector? sel)
-    {
-        if (sel is null) throw new UcaException(ErrorCodes.BadArgs, "condition needs an element selector");
-        nint hwnd;
-        try
-        {
-            var winRef = A.Str(scope, "window");
-            var winObj = A.Obj(scope, "window");
-            if (winRef is not null) hwnd = Windows.HandleOf(winRef);
-            else if (winObj is { } wo && WindowSelector.FromJson(wo) is { } wsel)
-            {
-                var w = Windows.List(hidden: wsel.Hidden).FirstOrDefault(wsel.Matches);
-                if (w is null) return 0;
-                hwnd = (nint)w.Handle;
-            }
-            else hwnd = SessionWindow(s);
-            TrayWindows.RefuseRead(Windows.Describe(hwnd)); // a hidden Electron/Qt tree is not trusted: no match
-            t_read?.Add(hwnd);
-            return Uia.FindLean(hwnd, sel).Count;
-        }
-        catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound or ErrorCodes.WindowHidden) { return 0; }
-    }
+    /// <summary>One check of a condition (an if step without wait): new:true and changed never hold here.</summary>
+    bool Eval(Session s, JsonElement c, List<Hit>? hits = null) => new ConditionWatch(new HostConditions(this, s, default)).Eval(c, hits);
 
-    bool RefAlive(Session s, string r)
+    /// <summary>Conditions answered from this PC: windows through UI Automation, browser tabs through the extension.</summary>
+    sealed class HostConditions(Agent ag, Session s, CancellationToken ct) : IConditionSource
     {
-        try
+        /// <summary>Document id of each tab page the conditions read, so the refs they report are accepted later.</summary>
+        public readonly Dictionary<int, string> Docs = [];
+
+        public WindowInfo? Window(WindowSelector sel) => ag.Windows.List(hidden: sel.Hidden).FirstOrDefault(sel.Matches);
+
+        public WindowInfo? Foreground() => ag.Windows.Describe(WindowService.Foreground());
+
+        public bool Alive(Ref r)
         {
-            var p = Ref.Parse(r);
-            var h = Windows.HandleOf(p.ScopeRef);
-            if (p.Item == 'e')
+            try
             {
-                t_read?.Add(h); // a re-created element costs a rebind (a full FindAll): the next check waits for it
-                Uia.Resolve(h, p.ItemId);
+                if (r.Scope == 't')
+                {
+                    ag.Browser.Tab(r.ScopeId); // a tab is no window: HandleOf("t3") failing made gone:"t3" true at once
+                    try { if (r.HasItem) Page(r.ScopeId, "describe", new { id = r.ItemId }); }
+                    catch (UcaException e) when (Transient(e)) { } // a busy or navigating page: cannot tell yet, not gone
+                    return true;
+                }
+                var h = ag.Windows.HandleOf(r.ScopeRef);
+                if (r.Item == 'e')
+                {
+                    t_read?.Add(h); // a re-created element costs a rebind (a full FindAll): the next check waits for it
+                    ag.Uia.Resolve(h, r.ItemId);
+                }
+                return true;
             }
-            return true;
+            // APP_BUSY / APP_HUNG mean "not known yet" and reach WaitFor; anything else means it is gone.
+            catch (UcaException e) when (e.Code is not (ErrorCodes.AppBusy or ErrorCodes.AppHung)) { return false; }
         }
-        // Only a vanished window or element is gone; APP_BUSY / APP_HUNG mean "not known yet" and reach WaitFor.
-        catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound) { return false; }
+
+        public IReadOnlyList<Match> Find(ConditionSpec spec, int limit)
+        {
+            try
+            {
+                if (spec.Scope is { IsTab: true, Ref: { } tr })
+                {
+                    ag.Browser.Tab(tr.ScopeId);
+                    var res = Page(tr.ScopeId, "find", new { sel = WebSelector(spec.Query), max = limit });
+                    // DOM ids are per element; the line without its id stands in for text+position.
+                    return [.. Format.LinesById(A.Str(res, "text") ?? "").Select(kv => new Match(new Hit(0, null, tr.ScopeId, kv.Value), kv.Key,
+                        kv.Value[(kv.Value.IndexOf(' ') + 1)..].Replace(" offscreen", "")))];
+                }
+                nint hwnd;
+                int? within = null;
+                if (spec.Scope.Ref is { } r)
+                {
+                    hwnd = ag.Windows.HandleOf(r.ScopeRef);
+                    if (r.Item == 'e') within = r.ItemId;
+                }
+                else if (spec.Scope.Window is { } wsel)
+                {
+                    if (Window(wsel) is not { } w) return [];
+                    hwnd = (nint)w.Handle;
+                }
+                else hwnd = ag.SessionWindow(s);
+                TrayWindows.RefuseRead(ag.Windows.Describe(hwnd)); // a hidden Electron/Qt tree is not trusted: no match
+                t_read?.Add(hwnd);
+                // Lean first (P1.T6: few properties, FindFirst when the provider alone decides): most checks find
+                // nothing. new:true needs the elements' identities and a scope inside an element needs the full
+                // search; a match is searched again in full once, so its evidence lines carry refs.
+                if (within is null && !spec.New && ag.Uia.FindLean(hwnd, spec.Element!).Count == 0) return [];
+                // FindAll searches the whole window either way: more results only cost their conversion.
+                return [.. ag.Uia.Find(hwnd, spec.Element!, within, limit).Select(n => new Match(new Hit(hwnd, n), n.Id, Match.KeyOf(n)))];
+            }
+            catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound or ErrorCodes.WindowHidden) { return []; }
+            catch (UcaException e) when (spec.Scope.IsTab && Transient(e)) { return []; } // not met yet: keep polling
+        }
+
+        public ScopeView? View(Ref scope)
+        {
+            try
+            {
+                if (scope.Scope == 't')
+                {
+                    ag.Browser.Tab(scope.ScopeId);
+                    var res = Page(scope.ScopeId, "snapshot", new { max = 2000, offset = 0, full = false });
+                    var lines = Format.LinesById(A.Str(res, "text") ?? "");
+                    return new ScopeView(lines, id => new Hit(0, null, scope.ScopeId, lines.GetValueOrDefault(id)));
+                }
+                var h = ag.Windows.HandleOf(scope.ScopeRef);
+                if (ag.Windows.Describe(h) is not { } info) return null;
+                TrayWindows.RefuseRead(info); // a hidden Electron/Qt tree is not trusted: nothing to compare
+                t_read?.Add(h);
+                var root = ag.Uia.SnapshotAuto(h, info.Bounds);
+                var all = Format.LinesById(Format.Tree(root, CacheOptions(info)).Text);
+                var nodes = new Dictionary<int, ElementNode>();
+                foreach (var n in root.Descendants()) nodes.TryAdd(n.Id, n);
+                IReadOnlyDictionary<int, string> mine = all;
+                if (scope.Item == 'e')
+                {
+                    // Inside one element: its own line and its descendants'. Gone, it shows nothing (removals do not count).
+                    var keep = nodes.TryGetValue(scope.ItemId, out var sub) ? sub.Descendants().Select(n => n.Id).Append(sub.Id).ToHashSet() : [];
+                    mine = all.Where(kv => keep.Contains(kv.Key)).ToDictionary();
+                }
+                return new ScopeView(mine, id => new Hit(h, nodes.GetValueOrDefault(id)));
+            }
+            catch (UcaException e) when (e.Code is ErrorCodes.StaleRef or ErrorCodes.TargetNotFound or ErrorCodes.WindowHidden) { return null; }
+            catch (UcaException e) when (scope.Scope == 't' && Transient(e)) { return null; } // not met yet: keep polling
+        }
+
+        /// <summary>A page that did not answer in time or lost its content script mid-navigation: nothing is known yet.</summary>
+        static bool Transient(UcaException e) => e.Code is ErrorCodes.Timeout or ErrorCodes.ActionFailed;
+
+        /// <summary>A page call from a condition check, which already runs on a pool thread of its own (WaitFor's Task.Run).</summary>
+        JsonElement Page(int tab, string op, object args)
+        {
+            var res = ag.Browser.Page(tab, op, args, ct, timeoutMs: 5000).GetAwaiter().GetResult();
+            if (A.Str(res, "doc") is { } doc) Docs[tab] = doc;
+            return res;
+        }
     }
 }

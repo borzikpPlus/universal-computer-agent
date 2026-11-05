@@ -80,6 +80,11 @@ public sealed record Target(nint Hwnd, WindowInfo? Window, UiaEntry? Element, (i
 /// <summary>Wires the backends together; one instance per daemon, shared by all sessions.</summary>
 public sealed partial class Agent : IDisposable
 {
+    const string CoveredBrowserNote = "(the covered browser hides its content from UI Automation; read pages via tab refs: observe {tabs:true})\n";
+
+    /// <summary>Text paging stops here: each page reads offset + its size through COM or the extension.</summary>
+    const int MaxTextOffset = 10_000_000;
+
     public WindowService Windows { get; } = new();
     public UiaService Uia { get; } = new();
     public CaptureService Capture { get; } = new();
@@ -197,25 +202,53 @@ public sealed partial class Agent : IDisposable
         {
             var t0 = sw.ElapsedMilliseconds;
             var e = Uia.Resolve(hwnd, eid);
-            var text = Uia.ReadText(e, Math.Clamp(A.Int(a, "max") ?? 6000, 100, 100_000));
+            sb.Append(Format.ElementLine(e.Node)).Append('\n');
+            if (e.Node.Has(ElementFlags.Password)) sb.Append("(password field: its text is never read)\n");
+            else
+            {
+                // Read one char past the page, so the footer knows whether more follows.
+                int offset = Math.Clamp(A.Int(a, "offset") ?? 0, 0, MaxTextOffset), take = Math.Clamp(A.Int(a, "max") ?? 6000, 100, Format.TreeChars);
+                sb.Append(Format.TextPage(Uia.ReadText(e, offset + take + 1), offset, take));
+            }
             (strategy, snapMs) = ("text", sw.ElapsedMilliseconds - t0);
-            sb.Append(Format.ElementLine(e.Node)).Append('\n').Append("⟦untrusted:text⟧\n").Append(Format.Fence(text)).Append("\n⟦/untrusted⟧\n");
+        }
+        else if (A.Bool(a, "text") && elemId is null)
+        {
+            // The window's visible text, no element tree: the cheap way to re-read a chat or a page without the extension.
+            // Read where it is, like the tree below: never brought in front.
+            var t0 = sw.ElapsedMilliseconds;
+            var read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info));
+            var text = read.Root is null ? "" : Format.VisibleText(read.Root, new TreeOptions(Viewport: read.Viewport), n => Uia.ReadVisibleText(hwnd, n.Id, Format.TreeChars));
+            (strategy, snapMs, nodes) = ("text", sw.ElapsedMilliseconds - t0, read.Root is null ? null : UiaService.Count(read.Root));
+            if (read.Root is null) sb.Append(read.Note);
+            else if (text.Length == 0)
+                // Covered Firefox flags all content offscreen: the tree path answers honestly or points to the tab refs.
+                sb.Append(UiaService.Count(read.Root) <= 100 || info.Has(WindowFlags.Foreground)
+                        ? info.Has(WindowFlags.Hidden) ? "(no readable text)\n" : "(no readable text: try capture with ocr)\n"
+                    : Browser.Tabs().Any(t => t.Browser == info.App) ? CoveredBrowserNote
+                    : "(content hidden while the window is covered: observe without text)\n");
+            else sb.Append(read.Note).Append(Format.TextPage(text, A.Int(a, "offset") ?? 0, Math.Clamp(A.Int(a, "max") ?? Format.TreeChars, 100, Format.TreeChars)));
         }
         else if (elemId is not null)
         {
+            if (A.Bool(a, "changes"))
+                throw new UcaException(ErrorCodes.BadArgs, "changes compares a whole window: target w9, not an element");
             var t0 = sw.ElapsedMilliseconds;
             var root = Uia.Snapshot(hwnd, elemId);
             (strategy, snapMs, nodes) = ("subtree", sw.ElapsedMilliseconds - t0, UiaService.Count(root));
-            var (text, _, _) = Format.Tree(root, new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds));
+            var (text, _, _) = Format.Tree(root, new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, Viewport: info.Bounds, MaxChars: Format.TreeChars));
             sb.Append(text.Length > 0 ? Format.Untrusted("ui", text) : QuietRead.NoElements(info));
         }
         else
         {
+            // changes:true answers with a diff against what this session last saw; with no baseline yet, the full view.
+            Dictionary<int, string>? before = null;
+            if (A.Bool(a, "changes") && !A.Bool(a, "full")) s.WinLines.TryGetValue(hwnd, out before);
             // Read where it is, never brought in front: covered and minimized windows are answered honestly instead.
             var t0 = sw.ElapsedMilliseconds;
             var read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info));
             (strategy, snapMs, nodes) = ("tree", sw.ElapsedMilliseconds - t0, read.Root is null ? null : UiaService.Count(read.Root));
-            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds);
+            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, MaxChars: Format.TreeChars);
             var tabs = opts.Full ? [] : Browser.Tabs().Where(t => t.Browser == info.App).ToList();
             (long, string)? last = s.LastSeen.TryGetValue(hwnd, out var ls) && ls.Pid == info.Pid ? (Environment.TickCount64 - ls.Tick, ls.Lines) : null;
             var body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last);
@@ -232,6 +265,13 @@ public sealed partial class Agent : IDisposable
                     foreach (var gone in s.LastSeen.Keys.Where(h => !WindowService.Exists(h))) s.LastSeen.TryRemove(gone, out _);
                     s.LastSeen[hwnd] = (Environment.TickCount64, info.Pid, body.Tree);
                 }
+            }
+            // Content hidden right now (covered Firefox, suspended app): the full answer says so; the baseline is kept.
+            if (before is not null && !body.Hidden && s.WinLines.TryGetValue(hwnd, out var after))
+            {
+                var changes = Format.Changes(info.Id, before, after, max) + Delta(s);
+                Log(s, "observe", info.Id, sw, extra: ObserveStats(strategy, snapMs, nodes));
+                return changes;
             }
             sb.Append(body.Text);
         }

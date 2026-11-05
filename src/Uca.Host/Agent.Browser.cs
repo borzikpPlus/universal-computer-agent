@@ -99,14 +99,36 @@ public sealed partial class Agent
         JsonElement res;
         string strategy = A.Bool(a, "text") ? "dom_text" : A.Obj(a, "query") is not null ? "dom_query" : "dom";
         if (A.Bool(a, "text"))
-            res = await Browser.Page(r.ScopeId, "act", new { id = r.Item == 'e' ? r.ItemId : (int?)null, action = "text", max = Math.Clamp(A.Int(a, "max") ?? 6000, 100, 200_000) }, ct);
-        else if (A.Obj(a, "query") is { } q)
+        {
+            // Read one char past the page, so the footer knows whether more follows.
+            int offset = Math.Clamp(A.Int(a, "offset") ?? 0, 0, MaxTextOffset), take = Math.Clamp(A.Int(a, "max") ?? 6000, 100, Format.TreeChars);
+            res = await Browser.Page(r.ScopeId, "act", new { id = r.Item == 'e' ? r.ItemId : (int?)null, action = "text", max = offset + take + 1 }, ct);
+            RememberDoc(s, r.ScopeId, res);
+            sb.Append(Format.TextPage(A.Str(res, "text") ?? "", offset, take)).Append(Delta(s));
+            Log(s, "observe", tab.Ref, sw);
+            return sb.ToString();
+        }
+        if (A.Obj(a, "query") is { } q)
             res = await Browser.Page(r.ScopeId, "find", new { sel = WebSelector(q), max }, ct);
         else
         {
-            res = await Browser.Page(r.ScopeId, "snapshot", new { max, offset = A.Int(a, "offset") ?? 0, full = A.Bool(a, "full") }, ct);
-            if (!A.Bool(a, "full") && (A.Int(a, "offset") ?? 0) == 0)
-                s.TabLines[r.ScopeId] = (A.Str(res, "url") ?? tab.Url, Format.LinesById(A.Str(res, "text") ?? ""));
+            // changes:true answers with a diff against this session's last look at the same page, else the full view.
+            bool changes = A.Bool(a, "changes") && !A.Bool(a, "full"), had = s.TabLines.TryGetValue(r.ScopeId, out var prev);
+            if (changes && had) max = Math.Min(2000, Math.Max(max, prev.Lines.Count)); // fewer lines would read as gone
+            res = await Browser.Page(r.ScopeId, "snapshot", new { max, offset = changes ? 0 : A.Int(a, "offset") ?? 0, full = A.Bool(a, "full") }, ct);
+            if (!A.Bool(a, "full") && (changes || (A.Int(a, "offset") ?? 0) == 0))
+            {
+                var url = A.Str(res, "url") ?? tab.Url;
+                var lines = Format.LinesById(A.Str(res, "text") ?? "");
+                s.TabLines[r.ScopeId] = (url, lines);
+                if (changes && had && prev.Url == url)
+                {
+                    RememberDoc(s, r.ScopeId, res);
+                    var diff = Format.Changes(tab.Ref, prev.Lines, lines, max, "web") + Delta(s);
+                    Log(s, "observe", tab.Ref, sw);
+                    return diff;
+                }
+            }
         }
         RememberDoc(s, r.ScopeId, res); // the refs just shown belong to this page
         var body = A.Str(res, "text") ?? "";
