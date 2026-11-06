@@ -132,7 +132,8 @@ public sealed partial class Agent
                     var values = A.Bool(st, "all")
                         ? ReadAll(s, what, prop, Math.Clamp(A.Int(st, "max") ?? MaxReadAll, 1, MaxReadAll))
                         : [await ReadValue(s, what, prop, ct)];
-                    var value = string.Join("\n", values);
+                    // Not newline-joined: ${x} in a later type would press Enter between items (send a message, submit).
+                    var value = string.Join(" | ", values);
                     if (name is not null)
                     {
                         rc.Vars[name] = value;
@@ -145,7 +146,7 @@ public sealed partial class Agent
                     rc.Out.Append('\n');
                     // show:true: what was read, for the model to see (app text: fenced as untrusted).
                     if (A.Bool(st, "show"))
-                        rc.Out.Append(Format.Untrusted("ui", Format.ClipBlock(A.Bool(st, "all") ? string.Concat(values.Select(v => "- " + v.Replace('\n', ' ') + "\n")) : value + "\n", MaxShowChars)));
+                        rc.Out.Append(Format.Untrusted("ui", Format.ClipBlock(A.Bool(st, "all") ? string.Concat(values.Select(v => "- " + v.Replace("\r", "").Replace('\n', ' ') + "\n")) : value + "\n", MaxShowChars)));
                 }
                 else if (A.Obj(st, "set") is { } set)
                 {

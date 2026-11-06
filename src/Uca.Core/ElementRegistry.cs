@@ -18,6 +18,8 @@ public sealed class ElementRegistry<TEl>
         public ElementNode Node { get; set; } = node;
         public string RuntimeKey { get; set; } = runtimeKey;
         public bool Rebound { get; set; }
+        /// <summary>When a read last saw it (TickCount64).</summary>
+        public long Seen { get; set; } = Environment.TickCount64;
     }
 
     /// <summary>One element a snapshot read, not yet given an id.</summary>
@@ -77,16 +79,20 @@ public sealed class ElementRegistry<TEl>
     }
 
     /// <summary>
+    /// The nodes of the entries a read saw within <paramref name="maxAgeMs"/> that still hold a live handle (a copy,
+    /// read under the lock): what the window showed lately, not every control it ever had.
+    /// </summary>
+    public List<ElementNode> Nodes(long maxAgeMs)
+    {
+        long since = Environment.TickCount64 - maxAgeMs;
+        lock (_lock) return [.. _entries.Values.Where(e => e.El is not null && e.Seen >= since).Select(e => e.Node)];
+    }
+
+    /// <summary>
     /// Drops every live element handle; ids, nodes and RuntimeIds stay. An idle window's provider can then free what
     /// UCA held (thousands of COM references keep Chromium's accessibility tree alive). A released entry has a null El:
     /// the caller looks it up again by its RuntimeId, and the next snapshot refreshes it anyway. Returns how many.
     /// </summary>
-    /// <summary>The nodes of every entry (a copy, read under the lock).</summary>
-    public List<ElementNode> Nodes()
-    {
-        lock (_lock) return [.. _entries.Values.Select(e => e.Node)];
-    }
-
     public int Release()
     {
         lock (_lock)

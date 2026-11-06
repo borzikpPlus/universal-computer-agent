@@ -214,7 +214,7 @@ public sealed partial class Agent
         if (query is not null)
         {
             var hits = Uia.Find(hwnd, query, elem, limit: 20);
-            if (hits.Count == 0 && query.Nth is null) NotFoundWithNearest(hwnd, query, info);
+            if (hits.Count == 0 && query.Nth is null) NotFoundWithNearest(hwnd, query, elem, info);
             var hit = query.PickOne(hits, info.Id);
             elem = hit.Id;
         }
@@ -775,12 +775,12 @@ public sealed partial class Agent
     /// TARGET_NOT_FOUND carrying the closest names of the same role (P1.T8), registered refs the agent can act on at once
     /// instead of an observe and a retry. Without any close name: nothing here, the plain error follows.
     /// </summary>
-    void NotFoundWithNearest(nint hwnd, Selector query, WindowInfo info)
+    void NotFoundWithNearest(nint hwnd, Selector query, int? within, WindowInfo info)
     {
         if (NearMatch.Wanted(query) is not { } wanted) return;
         // Ranked among what this window's refs already stand for (the last reads): no second search of the app, which
         // on a big tree or a Qt UI thread costs as much as the first.
-        var near = NearMatch.Rank(wanted, Uia.KnownNodes(hwnd, query.Role));
+        var near = NearMatch.Rank(wanted, Uia.KnownNodes(hwnd, query.Role, within));
         if (near.Count == 0) return;
         throw new UcaException(ErrorCodes.TargetNotFound, $"{query} not found in {info.Id}; closest names it has (check one is meant before acting)", retryable: true)
         {

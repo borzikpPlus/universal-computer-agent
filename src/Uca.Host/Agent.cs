@@ -115,6 +115,7 @@ public sealed partial class Agent : IDisposable
         Ui = new UiThread(Monitor, dataDir, Journal.Directory);
         Input.Heartbeat = Ui.ShieldHeartbeat; // every input step of a burst extends its shield (up to the hard cap)
         Input.NameWindow = h => Windows.Describe(h) is { } w ? $"{w.Id} {w.App}" : "another window";
+        Uia.RestoredBounds = Windows.RestoredBounds;
         Ui.WinEvent += State.OnWinEvent;
         // Monitor plugged, resolution changed (WM_DISPLAYCHANGE): points from earlier captures no longer map to the screen.
         Ui.DisplayChanged += Windows.Displays.Invalidate;

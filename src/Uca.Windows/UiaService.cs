@@ -8,16 +8,16 @@ using Seen = Uca.Core.ElementRegistry<Interop.UIAutomationClient.IUIAutomationEl
 
 namespace Uca.Windows;
 
-/// <summary>
-/// UI Automation client: cached subtree snapshots (one cross-process round trip), provider-side search,
-/// stable element ids (eN) keyed by RuntimeId, pattern-based actions.
-/// </summary>
 /// <summary>Where the keyboard focus is relative to an element.</summary>
 public enum FocusPlace { Unknown, Inside, Container, Elsewhere }
 
 /// <summary>What a background scroll did.</summary>
 public enum ScrollResult { None, Scrolled, AtEnd }
 
+/// <summary>
+/// UI Automation client: cached subtree snapshots (one cross-process round trip), provider-side search,
+/// stable element ids (eN) keyed by RuntimeId, pattern-based actions.
+/// </summary>
 public sealed class UiaService
 {
     // Property ids (UIAutomationClient.h)
@@ -576,28 +576,42 @@ public sealed class UiaService
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"e{id}"); }
     });
 
+    /// <summary>Restored rect of a minimized window (set by the host: WindowService.RestoredBounds, maximized and work
+    /// area accounted for).</summary>
+    public Func<nint, Rect?>? RestoredBounds { get; set; }
+
+    /// <summary>
+    /// Where a window's content can be read: its bounds; for a minimized one both places a provider may report it (the
+    /// restored rect, or the restored size at -32000), since the iconic stub rect says nothing about it.
+    /// </summary>
+    Rect ContentViewport(nint hwnd)
+    {
+        if (!Native.IsIconic(hwnd)) return WindowService.Bounds(hwnd);
+        var r = RestoredBounds?.Invoke(hwnd) ?? new Rect(0, 0, 4000, 3000);
+        int x0 = Math.Min(QuietRead.IconicOrigin, r.X), y0 = Math.Min(QuietRead.IconicOrigin, r.Y);
+        int x1 = Math.Max(QuietRead.IconicOrigin + r.W, r.Right), y1 = Math.Max(QuietRead.IconicOrigin + r.H, r.Bottom);
+        return new Rect(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    /// <summary>How recent a read must be for its elements to be offered as near matches.</summary>
+    public const int KnownMaxAgeMs = 120_000;
+
+    /// <summary>
+    /// What this window showed lately (reads within <see cref="KnownMaxAgeMs"/>, live handles), optionally of one role and
+    /// inside one element's bounds: no UIA call.
+    /// </summary>
+    public List<ElementNode> KnownNodes(nint hwnd, string? role, int? within = null)
+    {
+        var reg = Registry(hwnd);
+        Rect? scope = within is int w && reg.Get(w) is { } we && !we.Node.Bounds.IsEmpty ? we.Node.Bounds : null;
+        return [.. reg.Nodes(KnownMaxAgeMs).Where(n => (role is null || n.Role == role) && (scope is not { } sc || sc.Contains(n.Bounds)))];
+    }
+
     /// <summary>
     /// A ref whose handle was released: one bounded snapshot, as an observe reads the window (no unbounded search of a
     /// 20k-node Chromium tree), registers what is still there under the same ids. The caller's entry gets the fresh
     /// handle too, so a target resolved earlier in the same act keeps working. Not seen: STALE_REF.
     /// </summary>
-    /// <summary>
-    /// Where a window's content can be read: its bounds; for a minimized one both places a provider may report it (the
-    /// restored rect, or the restored size at -32000), since the iconic stub rect says nothing about it.
-    /// </summary>
-    static Rect ContentViewport(nint hwnd)
-    {
-        if (!Native.IsIconic(hwnd)) return WindowService.Bounds(hwnd);
-        var wp = new Native.WINDOWPLACEMENT { length = System.Runtime.InteropServices.Marshal.SizeOf<Native.WINDOWPLACEMENT>() };
-        int right = 4000, bottom = 3000;
-        if (Native.GetWindowPlacement(hwnd, ref wp)) (right, bottom) = (wp.rcNormalPosition.Right, wp.rcNormalPosition.Bottom);
-        return new Rect(QuietRead.IconicOrigin, QuietRead.IconicOrigin, right - QuietRead.IconicOrigin, bottom - QuietRead.IconicOrigin);
-    }
-
-    /// <summary>The nodes this window's refs stand for (from the last reads), optionally of one role: no UIA call.</summary>
-    public List<ElementNode> KnownNodes(nint hwnd, string? role) =>
-        [.. Registry(hwnd).Nodes().Where(n => role is null || n.Role == role)];
-
     Entry Reacquire(nint hwnd, WindowElements reg, int id, Entry e)
     {
         SnapshotAuto(hwnd, ContentViewport(hwnd)); // the read observe takes: bounded, and never a full Qt walk
@@ -713,15 +727,19 @@ public sealed class UiaService
             if (f is null) return FocusPlace.Unknown;
             if (_uia.CompareElements(el, f) != 0) return FocusPlace.Inside;
             var role = e.Node.Role;
-            // A combo's list: aria-activedescendant puts the focus on the option in its popup.
-            if (role == "combo" && RoleOf(f.CurrentControlType) is "item" or "listitem" or "list") return FocusPlace.Inside;
+            // An open combo's list: aria-activedescendant puts the focus on the option in its popup. Only while it is
+            // expanded: a closed combo with the focus on some list elsewhere (a dialog's file list) is not focused.
+            if (role == "combo" && RoleOf(f.CurrentControlType) is "item" or "listitem" or "list"
+                && el.GetCurrentPattern(Pat_ExpandCollapse) is IUIAutomationExpandCollapsePattern ec
+                && ec.CurrentExpandCollapseState == ExpandCollapseState.ExpandCollapseState_Expanded)
+                return FocusPlace.Inside;
             var walker = _uia.RawViewWalker;
-            // Inside a field-like target (a combo's edit, an editor's text) is the target; inside a pane or form is not:
-            // the keys would go to whichever field there holds the focus.
-            if (role is "edit" or "combo" or "doc" or "spinner")
-                for (var (x, i) = (walker.GetParentElement(f), 0); x is not null && i < 64; x = walker.GetParentElement(x), i++)
+            // Inside the target counts (a combo's edit, an editor's text, a list's focused item for key Down), except in
+            // a pane, group or window: the keys would go to whichever field there holds the focus.
+            if (role is not ("pane" or "group" or "window" or "custom"))
+                for (var (x, i) = (walker.GetParentElement(f), 0); x is not null && i < 32; x = walker.GetParentElement(x), i++)
                     if (_uia.CompareElements(el, x) != 0) return FocusPlace.Inside;
-            for (var (x, i) = (walker.GetParentElement(el), 0); x is not null && i < 64; x = walker.GetParentElement(x), i++)
+            for (var (x, i) = (walker.GetParentElement(el), 0); x is not null && i < 32; x = walker.GetParentElement(x), i++)
                 if (_uia.CompareElements(x, f) != 0) return FocusPlace.Container;
             return FocusPlace.Elsewhere;
         }
