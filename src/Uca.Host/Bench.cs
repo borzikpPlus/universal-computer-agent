@@ -49,7 +49,7 @@ static class Bench
                 var full = Time(5, () => root = uia.Snapshot(h));
                 ElementNode? vis = null;
                 var bounded = Time(5, () => vis = uia.SnapshotBounded(h, 6000, w.Bounds));
-                var opts = new TreeOptions(MaxItems: 100_000, Viewport: w.Bounds);
+                var opts = new TreeOptions(MaxItems: 100_000, Viewport: w.Bounds, Collapse: false); // every element on its own line
                 var (text, lines, _) = Format.Tree(root!, opts);
                 var fullLines = Format.LinesById(text);
                 var visLines = Format.LinesById(Format.Tree(vis!, opts).Text);

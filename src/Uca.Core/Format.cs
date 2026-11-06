@@ -9,8 +9,20 @@ public sealed record EvidenceWindow(string Id, IReadOnlyDictionary<int, string>?
 /// <param name="Viewport">Window bounds: elements entirely outside are hidden (Qt never reports offscreen).</param>
 /// <param name="TrustOffscreen">False when the app flags everything offscreen merely because the window is covered.</param>
 /// <param name="MaxChars">Stop listing past this many chars; the footer then gives the exact offset to go on from.</param>
+/// <param name="Collapse">
+/// Template collapse and the skeleton over budget (see <see cref="Format.Tree"/>). Off for the per-window line cache
+/// that action diffs compare: there every element keeps its own line.
+/// </param>
 public sealed record TreeOptions(bool Full = false, int MaxItems = 150, int Offset = 0, bool Bounds = false,
-    Rect? Viewport = null, bool TrustOffscreen = true, int MaxChars = int.MaxValue);
+    Rect? Viewport = null, bool TrustOffscreen = true, int MaxChars = int.MaxValue, bool Collapse = true,
+    int TokenBudget = TreeOptions.DefaultTokenBudget)
+{
+    /// <summary>
+    /// Default observe body budget: above it the skeleton folds lists the focus is not in (P3.T8: a Discord-sized chat
+    /// window lands under 900 tokens). 0 = lines only.
+    /// </summary>
+    public const int DefaultTokenBudget = 800;
+}
 
 /// <summary>Token-lean text rendering. One element per line, refs first, no JSON noise.</summary>
 public static partial class Format
@@ -148,27 +160,91 @@ public static partial class Format
         return o.Viewport is { } v && !n.Bounds.IsEmpty && n.Bounds.Intersect(v).IsEmpty;
     }
 
+    /// <summary>One output line: an element, or a template legend (Node null).</summary>
+    sealed class Line(int depth, ElementNode? node, string? text = null)
+    {
+        public readonly int Depth = depth;
+        public readonly ElementNode? Node = node;
+        public readonly string? Text = text;
+        /// <summary>Refs of the shared controls this record holds, in legend order (0: the record lacks that one).</summary>
+        public List<int>? Refs;
+        /// <summary>The legend line that says what <see cref="Refs"/> are.</summary>
+        public Line? Legend;
+        /// <summary>Skeleton: this many lines below it were folded away.</summary>
+        public int Folded;
+        /// <summary>Skeleton: only the first records were folded; the rest still follow the header.</summary>
+        public bool Head;
+        /// <summary>Cached <see cref="Format.Template"/> of Node.</summary>
+        public string? Tpl;
+    }
+
     /// <summary>
     /// Renders a subtree. Interactive mode drops offscreen subtrees, unnamed containers (children promoted)
     /// and noise; named containers are kept only as headers for included descendants.
+    /// With <see cref="TreeOptions.Collapse"/>: controls repeated identically in the records of a list (a "React"
+    /// button per message, "Close" per tab) print once as a legend, and each record's line carries their refs; and when
+    /// the view still exceeds MaxItems lines or <see cref="TreeOptions.TokenBudget"/>, large containers without the focus
+    /// fold to their header line (a skeleton), so every region of the window stays visible instead of the tail being cut.
+    /// Total counts the view's lines before any skeleton folding.
     /// </summary>
     public static (string Text, int Emitted, int Total) Tree(ElementNode root, TreeOptions o)
     {
-        var lines = new List<(int Depth, ElementNode Node)>();
+        var lines = new List<Line>();
         Collect(root, 0, lines, o, isRoot: true);
+        int total = lines.Count;
+        if (o.Collapse && !o.Full && o.Offset <= 0 && Skeleton(lines, o) is { } skeleton)
+        {
+            var folded = Page(skeleton, o);
+            if (folded.Left == 0) return (folded.Text, folded.Emitted, total);
+            // Cut by MaxChars: the footer's offset must index the unfolded view (paging never folds), so page that.
+            foreach (var l in lines) l.Folded = 0;
+        }
+        var page = Page(lines, o);
+        return (page.Text, page.Emitted, total);
+    }
+
+    static (string Text, int Emitted, int Left) Page(List<Line> lines, TreeOptions o)
+    {
         var sb = new StringBuilder();
         int emitted = 0, start = Math.Max(0, o.Offset);
+        HashSet<Line>? legends = null;
         for (int i = start; i < lines.Count && emitted < o.MaxItems && sb.Length < o.MaxChars; i++, emitted++)
         {
-            var (d, n) = lines[i];
-            sb.Append(' ', d).Append(ElementLine(n, o.Bounds)).Append('\n');
+            var l = lines[i];
+            if (l.Node is null) (legends ??= []).Add(l);
+            // A page that starts inside a folded run repeats the legend its refs need (not counted as an item).
+            else if (l.Legend is { } legend && (legends ??= []).Add(legend)) Render(sb, legend, o.Bounds);
+            Render(sb, l, o.Bounds);
         }
         int rest = lines.Count - start - emitted;
         if (rest > 0) sb.Append("… +").Append(rest).Append(" more (offset=").Append(start + emitted).Append(")\n");
-        return (sb.ToString(), emitted, lines.Count);
+        return (sb.ToString(), emitted, rest);
     }
 
-    static bool Collect(ElementNode n, int depth, List<(int, ElementNode)> lines, TreeOptions o, bool isRoot = false, bool inItem = false)
+    static void Render(StringBuilder sb, Line l, bool bounds)
+    {
+        sb.Append(' ', l.Depth);
+        if (l.Node is null) { sb.Append(l.Text).Append('\n'); return; }
+        sb.Append(ElementLine(l.Node, bounds));
+        if (l.Refs is { } refs)
+        {
+            sb.Append(" [");
+            for (int r = 0; r < refs.Count; r++)
+            {
+                if (r > 0) sb.Append(' ');
+                if (refs[r] == 0) sb.Append('-');
+                else sb.Append('e').Append(refs[r]);
+            }
+            sb.Append(']');
+        }
+        if (l.Folded > 0) sb.Append(FoldNote(l.Folded, l.Node.Id, l.Head));
+        sb.Append('\n');
+    }
+
+    static string FoldNote(int folded, int id, bool head) =>
+        head ? $" +{folded} earlier folded (observe e{id})" : $" +{folded} folded (observe e{id})";
+
+    static bool Collect(ElementNode n, int depth, List<Line> lines, TreeOptions o, bool isRoot = false, bool inItem = false)
     {
         if (!isRoot && !o.Full)
         {
@@ -189,17 +265,15 @@ public static partial class Format
         bool header = !self && !isRoot && !o.Full && n.Name.Length > 0 && Roles.Containers.Contains(n.Role);
         int at = lines.Count;
         int childDepth = self || header ? depth + 1 : depth;
-        if (self) lines.Add((depth, n));
+        if (self) lines.Add(new(depth, n));
 
         bool childInItem = inItem || (self && n.Role is "item" or "row" or "treeitem" or "headeritem" or "cell");
-        bool any = self;
         // A password field's subtree may hold its text (a provider's text child): never listed, nor diffed.
-        if (!n.Has(ElementFlags.Password))
-            foreach (var c in n.Children) any |= Collect(c, childDepth, lines, o, inItem: childInItem);
+        bool any = (!n.Has(ElementFlags.Password) && CollectChildren(n, childDepth, lines, o, childInItem)) | self;
 
         if (header && lines.Count > at)
         {
-            lines.Insert(at, (depth, n));
+            lines.Insert(at, new(depth, n));
             return true;
         }
         if (header && lines.Count == at)
@@ -208,6 +282,291 @@ public static partial class Format
             return false;
         }
         return any;
+    }
+
+    /// <summary>Records sharing a control before it folds into a legend: with fewer the legend costs more than it saves.</summary>
+    const int MinRecords = 3;
+
+    /// <summary>Skeleton: containers with fewer lines below them are not worth folding.</summary>
+    const int MinFold = 6;
+
+    /// <summary>
+    /// Template collapse over one parent's children ("records": lines [starts[r], starts[r+1])). A control line folds
+    /// only when its whole text (role, name, value, states) is identical in at least <see cref="MinRecords"/> records
+    /// and in at least half of those shown, so the legend states that text exactly once and differing text is never dropped; every folded ref stays printed
+    /// on its record's first remaining line.
+    /// </summary>
+    static void Fold(List<Line> lines, List<int> starts)
+    {
+        int records = starts.Count - 1, from = starts[0], to = starts[records];
+        if (records < MinRecords || to - from < MinRecords) return;
+        // A nested list promoted to this depth already has its legend here: a second one would leave a reader unable
+        // to tell which legend a record's refs follow (the nearest legend above at the record's depth governs it).
+        for (int i = from; i < to; i++)
+            if (lines[i].Node is null && lines[i].Depth == lines[from].Depth) return;
+        var sigs = new string?[to - from];
+        var count = new Dictionary<string, int>(StringComparer.Ordinal);
+        var dup = new HashSet<string>(StringComparer.Ordinal);
+        for (int r = 0; r < records; r++)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = starts[r]; i < starts[r + 1]; i++)
+            {
+                if (!Foldable(lines, i, starts[r + 1])) continue;
+                var sig = sigs[i - from] = $"{lines[i].Depth - lines[starts[r]].Depth}|{lines[i].Tpl ??= Template(lines[i].Node!)}";
+                if (!seen.Add(sig)) dup.Add(sig); // twice in one record: which ref is which would be ambiguous
+                else count[sig] = count.GetValueOrDefault(sig) + 1;
+            }
+        }
+        // Shared means most records hold it: a name that merely recurs (one author's button in a few messages) stays put.
+        int present = 0;
+        for (int r = 0; r < records; r++) if (starts[r + 1] > starts[r]) present++;
+        var shared = new Dictionary<string, int>(StringComparer.Ordinal); // signature -> legend slot
+        foreach (var sig in sigs)
+            if (sig is not null && !dup.Contains(sig) && count[sig] >= MinRecords && count[sig] * 2 >= present)
+                shared.TryAdd(sig, shared.Count);
+        if (shared.Count == 0) return;
+
+        var output = new List<Line>(to - from);
+        Line? legend = null;
+        for (int r = 0; r < records; r++)
+        {
+            int s = starts[r], e = starts[r + 1];
+            Line? anchor = null;
+            for (int i = s; i < e && anchor is null; i++)
+                if (sigs[i - from] is not { } sig || !shared.ContainsKey(sig)) anchor = lines[i];
+            // Only a plain element line can carry the refs; otherwise the record keeps its controls as they are.
+            if (anchor is null || anchor.Node is null || anchor.Refs is not null || !HasShared(s, e, sigs, from, shared))
+            {
+                for (int i = s; i < e; i++) output.Add(lines[i]);
+                continue;
+            }
+            if (legend is null)
+            {
+                legend = new(lines[s].Depth, null, "per item [refs]: " + string.Join(", ", shared.OrderBy(x => x.Value).Select(x => x.Key[(x.Key.IndexOf('|') + 1)..])));
+                output.Add(legend);
+            }
+            anchor.Legend = legend;
+            anchor.Refs = [.. Enumerable.Repeat(0, shared.Count)];
+            for (int i = s; i < e; i++)
+            {
+                if (sigs[i - from] is { } sig && shared.TryGetValue(sig, out var k)) anchor.Refs[k] = lines[i].Node!.Id;
+                else output.Add(lines[i]);
+            }
+        }
+        lines.RemoveRange(from, to - from);
+        lines.InsertRange(from, output);
+    }
+
+    /// <summary>The record holds at least one shared control.</summary>
+    static bool HasShared(int s, int e, string?[] sigs, int from, Dictionary<string, int> shared)
+    {
+        for (int i = s; i < e; i++)
+            if (sigs[i - from] is { } sig && shared.ContainsKey(sig)) return true;
+        return false;
+    }
+
+    /// <summary>An unfocused control line with nothing nested under it and no refs of its own.</summary>
+    static bool Foldable(List<Line> lines, int i, int end)
+    {
+        var l = lines[i];
+        // The focused control keeps its own line: the skeleton must never fold it away inside a record's refs.
+        if (l.Node is not { } n || l.Refs is not null || n.Has(ElementFlags.Focused)) return false;
+        if (!StrongInteractive.Contains(n.Role) && !n.Has(ElementFlags.CanToggle)) return false;
+        return i + 1 >= end || lines[i + 1].Depth <= l.Depth;
+    }
+
+    /// <summary>An element line without its "eN " ref: what identical controls share.</summary>
+    static string Template(ElementNode n)
+    {
+        var line = ElementLine(n);
+        return line[(line.IndexOf(' ') + 1)..];
+    }
+
+    /// <summary>
+    /// Over budget (more than MaxItems lines or TokenBudget tokens): fold whole containers that do not hold the focus to
+    /// their header line until the view fits: the smallest single fold that is enough, else list-like ones first (most
+    /// lines directly under them) with the container covering most of the window, the main content, last. The main content
+    /// never folds whole, nor does a container around it: its first records fold until the view fits, so a chat keeps its
+    /// newest messages. Each folded line
+    /// says how many lines it hides and how to read them, so nothing disappears silently. Null when nothing needs
+    /// folding, or when folding cannot bring the lines under MaxItems: plain paging applies then, and its offsets keep
+    /// meaning the same lines. Over the token budget alone, the most it could fold is used.
+    /// </summary>
+    static List<Line>? Skeleton(List<Line> lines, TreeOptions o)
+    {
+        int n = lines.Count;
+        if (n <= o.MaxItems && o.TokenBudget <= 0) return null;
+        var cost = new int[n];
+        var sb = new StringBuilder();
+        long tokens = 0;
+        for (int i = 0; i < n && o.TokenBudget > 0; i++)
+        {
+            sb.Clear();
+            Render(sb, lines[i], o.Bounds);
+            tokens += cost[i] = Tokens.Estimate(sb.ToString());
+        }
+        bool Over(int count) => count > o.MaxItems || (o.TokenBudget > 0 && tokens > o.TokenBudget);
+        if (!Over(n)) return null;
+
+        var end = new int[n]; // first line after i's subtree
+        for (int i = n - 1; i >= 0; i--)
+        {
+            int j = i + 1;
+            while (j < n && lines[j].Depth > lines[i].Depth) j = end[j];
+            end[i] = j;
+        }
+        var candidates = new List<(int Index, int Direct)>();
+        for (int i = 0; i < n; i++)
+        {
+            if (lines[i].Node is null || end[i] - i - 1 < MinFold) continue;
+            bool focused = false;
+            int direct = 0;
+            for (int j = i; j < end[i] && !focused; j++)
+            {
+                focused = lines[j].Node?.Has(ElementFlags.Focused) == true;
+                if (lines[j].Depth == lines[i].Depth + 1) direct++;
+            }
+            if (!focused) candidates.Add((i, direct));
+        }
+        candidates.Sort((a, b) => a.Direct != b.Direct ? b.Direct.CompareTo(a.Direct) : a.Index.CompareTo(b.Index));
+        // The container covering most of the window is its main content (a chat's messages, a page's document; flat ones
+        // have the most direct lines, but a side list can hold more lines): it folds last.
+        long Area(int i)
+        {
+            var r = lines[i].Node!.Bounds;
+            if (o.Viewport is { } v) r = r.Intersect(v);
+            return r.IsEmpty ? 0 : (long)r.W * r.H;
+        }
+        int mainAt = -1;
+        if (candidates.Count > 0 && candidates.MaxBy(c => Area(c.Index)) is var main && Area(main.Index) > 0)
+        {
+            // Inside a wrapper (a pane around the conversation and its sidebar, a page around its comments) the main
+            // content is the list that holds more lines directly and still covers a good part of it.
+            for (bool deeper = true; deeper;)
+            {
+                deeper = false;
+                var outer = main;
+                foreach (var c in candidates)
+                    if (c.Index > outer.Index && c.Index < end[outer.Index] && c.Direct > outer.Direct
+                        && Area(c.Index) * 4 >= Area(outer.Index) && (!deeper || Area(c.Index) > Area(main.Index)))
+                        (main, deeper) = (c, true);
+            }
+            mainAt = main.Index;
+            // Folding a container around the main content would hide it whole: those never fold.
+            candidates.RemoveAll(c => c.Index <= mainAt && end[c.Index] > mainAt);
+            candidates.Add(main);
+        }
+
+        var gone = new bool[n];
+        var folded = new Dictionary<int, int>();
+        var heads = new HashSet<int>(); // folded from the head only
+        int count = n;
+
+        long Note(int i) => Tokens.Estimate(FoldNote(folded[i], lines[i].Node!.Id, heads.Contains(i)));
+
+        // What hiding lines [from, to) would save now: lines, and tokens with the notes of folds among them.
+        (int Lines, long Tokens) Span(int from, int to)
+        {
+            int k = 0;
+            long t = 0;
+            for (int j = from; j < to; j++)
+            {
+                if (gone[j]) continue;
+                k++;
+                t += cost[j];
+                if (folded.ContainsKey(j)) t += Note(j);
+            }
+            return (k, t);
+        }
+
+        // What folding i would save now, net of its own note.
+        (int Lines, long Tokens) Saves(int i)
+        {
+            var (k, t) = Span(i + 1, end[i]);
+            return (k, t - Tokens.Estimate(FoldNote(end[i] - i - 1, lines[i].Node!.Id, false)));
+        }
+
+        bool Fits((int Lines, long Tokens) s) =>
+            !(count - s.Lines > o.MaxItems || (o.TokenBudget > 0 && tokens - s.Tokens > o.TokenBudget));
+
+        void Hide(int from, int to)
+        {
+            for (int j = from; j < to; j++)
+            {
+                if (gone[j]) continue;
+                gone[j] = true;
+                count--;
+                tokens -= cost[j];
+                if (folded.ContainsKey(j)) { tokens -= Note(j); folded.Remove(j); heads.Remove(j); }
+            }
+        }
+
+        // The main content folds from its head, record by record: a chat keeps its newest messages (at the bottom)
+        // instead of vanishing behind one note. A record that is a list itself is trimmed the same way when hiding it
+        // whole would be more than enough.
+        void TrimHead(int at)
+        {
+            for (int j = at + 1; j < end[at] && Over(count); j = end[j])
+            {
+                if (lines[j].Node is null) continue; // a legend stays while records below it need it
+                if (end[j] - j - 1 >= MinFold && !folded.ContainsKey(j) && Fits(Span(j, end[j])))
+                {
+                    TrimHead(j);
+                    if (!Over(count)) break;
+                }
+                HideRecord(at, j, end[j]);
+            }
+            // A legend whose records all folded explains nothing any more.
+            for (int j = at + 1; j < end[at]; j = end[j])
+                if (lines[j].Node is null && !gone[j] && !Explains(j, end[at])) HideRecord(at, j, j + 1);
+        }
+
+        void HideRecord(int at, int from, int to)
+        {
+            if (folded.ContainsKey(at)) tokens -= Note(at);
+            Hide(from, to);
+            folded[at] = folded.GetValueOrDefault(at) + to - from;
+            heads.Add(at);
+            tokens += Note(at);
+        }
+
+        bool Explains(int legend, int to)
+        {
+            for (int k = legend + 1; k < to; k++)
+                if (!gone[k] && lines[k].Legend == lines[legend]) return true;
+            return false;
+        }
+
+        while (Over(count))
+        {
+            // The smallest fold that is enough on its own; failing that, the next in order, and look again.
+            int pick = -1;
+            long least = long.MaxValue;
+            foreach (var (i, _) in candidates)
+            {
+                if (gone[i] || folded.ContainsKey(i) || i == mainAt) continue; // the main content only as a last resort
+                var s = Saves(i);
+                if (s.Tokens < least && Fits(s)) (pick, least) = (i, s.Tokens);
+            }
+            if (pick < 0)
+                foreach (var (i, _) in candidates)
+                    if (!gone[i] && !folded.ContainsKey(i)) { pick = i; break; }
+            if (pick < 0) break;
+            if (pick == mainAt) { TrimHead(pick); break; }
+            Hide(pick + 1, end[pick]);
+            folded[pick] = end[pick] - pick - 1;
+            tokens += Note(pick);
+        }
+        if (count > o.MaxItems || folded.Count == 0) return null;
+        var result = new List<Line>(count);
+        for (int i = 0; i < n; i++)
+        {
+            if (gone[i]) continue;
+            if (folded.TryGetValue(i, out var f)) (lines[i].Folded, lines[i].Head) = (f, heads.Contains(i));
+            result.Add(lines[i]);
+        }
+        return result;
     }
 
     /// <summary>Element lines keyed by id ("e12 button …" → 12), from Tree/DOM snapshot text.</summary>
@@ -310,10 +669,21 @@ public static partial class Format
         return sb.ToString();
     }
 
-    static bool CollectChildren(ElementNode n, int depth, List<(int, ElementNode)> lines, TreeOptions o, bool inItem)
+    static bool CollectChildren(ElementNode n, int depth, List<Line> lines, TreeOptions o, bool inItem)
     {
         bool any = false;
-        foreach (var c in n.Children) any |= Collect(c, depth, lines, o, inItem: inItem);
+        // Bounds asked for: every control keeps its own rectangle, so nothing folds into a legend.
+        var starts = o.Collapse && !o.Full && !o.Bounds && n.Children.Count >= MinRecords ? new List<int>(n.Children.Count + 1) : null;
+        foreach (var c in n.Children)
+        {
+            starts?.Add(lines.Count);
+            any |= Collect(c, depth, lines, o, inItem: inItem);
+        }
+        if (starts is not null)
+        {
+            starts.Add(lines.Count);
+            Fold(lines, starts);
+        }
         return any;
     }
 }

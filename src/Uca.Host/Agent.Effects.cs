@@ -13,7 +13,7 @@ public sealed partial class Agent
 {
     const int EffectLines = 30, NewWindowLines = 40;
 
-    static TreeOptions CacheOptions(WindowInfo w) => new(MaxItems: 2000, Viewport: w.Bounds);
+    static TreeOptions CacheOptions(WindowInfo w) => new(MaxItems: 2000, Viewport: w.Bounds, Collapse: false);
 
     void RememberWindow(Session s, nint hwnd, ElementNode root, WindowInfo info)
     {

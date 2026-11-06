@@ -194,7 +194,7 @@ public static class BrowserUia
     {
         if (KindOf(w) != BrowserKind.None && Render(root, o, bridgeTab) is { } view) return view;
         var (text, emitted, total) = Format.Tree(root, o);
-        return (text, emitted, total, emitted < 3);
+        return (text, emitted, total, total < 3); // the view before any skeleton fold: a folded list is not hidden content
     }
 
     /// <summary>
@@ -267,7 +267,7 @@ public static class BrowserUia
             if (!line.IsEmpty) sb.Append(' ').Append(line).Append('\n');
         // The page shows almost nothing and its document is flagged offscreen (Firefox while covered): the header lines
         // must not keep the caller from reading the window in front or saying why it is empty.
-        bool hidden = doc.Has(ElementFlags.Offscreen) && body.Emitted < 3;
+        bool hidden = doc.Has(ElementFlags.Offscreen) && body.Total < 3;
         return (sb.ToString(), emitted + body.Emitted, total + 1 + body.Total, hidden);
     }
 }

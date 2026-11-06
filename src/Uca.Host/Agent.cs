@@ -248,7 +248,9 @@ public sealed partial class Agent : IDisposable
             var t0 = sw.ElapsedMilliseconds;
             var read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info));
             (strategy, snapMs, nodes) = ("tree", sw.ElapsedMilliseconds - t0, read.Root is null ? null : UiaService.Count(read.Root));
-            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, MaxChars: Format.TreeChars);
+            // An explicit max asks for that many lines: then only it bounds the view, not the default token budget.
+            var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, MaxChars: Format.TreeChars,
+                TokenBudget: A.Int(a, "max") is null ? TreeOptions.DefaultTokenBudget : 0);
             var tabs = opts.Full ? [] : Browser.Tabs().Where(t => t.Browser == info.App).ToList();
             (long, string)? last = s.LastSeen.TryGetValue(hwnd, out var ls) && ls.Pid == info.Pid ? (Environment.TickCount64 - ls.Tick, ls.Lines) : null;
             var body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last, opts.Full ? null : BridgeTabOf(info));

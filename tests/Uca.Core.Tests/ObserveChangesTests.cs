@@ -179,15 +179,23 @@ public class ObserveChangesTests(ITestOutputHelper log)
         Assert.EndsWith("\"\n", body);
     }
 
-    [Fact]
-    public void LongTreesStopWithAnExactOffset()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(900)] // over the token budget: the skeleton folds, but a page cut by MaxChars is the unfolded view
+    public void LongTreesStopWithAnExactOffset(int taller)
     {
         var f = Corpus.All().Single(x => x.Name == "qt-chat");
-        var all = Format.Tree(f.Root, new TreeOptions(MaxItems: 2000, Viewport: f.Window.Bounds));
-        var page = Format.Tree(f.Root, new TreeOptions(MaxItems: 2000, Viewport: f.Window.Bounds, MaxChars: 1000));
+        var b = f.Window.Bounds;
+        var o = new TreeOptions(MaxItems: 2000, Viewport: new Rect(b.X, b.Y - taller, b.W, b.H + taller));
+        var all = Format.Tree(f.Root, o with { TokenBudget = 0 });
+        var page = Format.Tree(f.Root, o with { MaxChars = 1000 });
         Assert.True(page.Text.Length < 1300, $"{page.Text.Length}");
         Assert.Contains($"(offset={page.Emitted})", page.Text);
-        var next = Format.Tree(f.Root, new TreeOptions(MaxItems: 2000, Offset: page.Emitted, Viewport: f.Window.Bounds));
-        Assert.Equal(all.Text, page.Text[..page.Text.IndexOf("… +", StringComparison.Ordinal)] + next.Text);
+        Assert.DoesNotContain(" folded (observe", page.Text);
+        var next = Format.Tree(f.Root, o with { Offset = page.Emitted });
+        // A page that starts inside a run of records repeats the legend their refs need, before the first of them.
+        var head = page.Text[..page.Text.IndexOf("… +", StringComparison.Ordinal)];
+        var rest = new System.Text.RegularExpressions.Regex(@"(?m)^ *per item \[refs\]: [^\n]*\n").Replace(next.Text, "", 1);
+        Assert.True(all.Text == head + next.Text || all.Text == head + rest, head + next.Text);
     }
 }

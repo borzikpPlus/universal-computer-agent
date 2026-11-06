@@ -2,17 +2,18 @@
   "calibration": "chars/token latin=4.5 cyrillic=2.5 symbol=1.5 other=0.6",
   "fixtures": {
     "canvas-sparse": 74,
+    "electron-chat": 681,
     "electron-partial": 37,
     "firefox-covered": 35,
-    "ide-3k": 1278,
+    "ide-3k": 768,
     "minimized-chromium": 221,
-    "minimized-qt": 517,
-    "minimized-qt-maximized": 490,
+    "minimized-qt": 490,
+    "minimized-qt-maximized": 463,
     "minimized-win32": 88,
     "owner-drawn": 56,
-    "qt-chat": 576,
+    "qt-chat": 548,
     "qt-hidden": 12,
-    "terminal": 103,
+    "terminal": 101,
     "uwp-minimized": 18
   }
 }
