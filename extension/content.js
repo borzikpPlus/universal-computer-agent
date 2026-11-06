@@ -19,20 +19,22 @@
   // (__ucaIdSpan: tests only; a page cannot set this isolated world's globals.)
   const ID_SPAN = Object.hasOwn(globalThis, "__ucaIdSpan") ? Number(globalThis.__ucaIdSpan) : 1_000_000;
   const PRUNE_EVERY = Math.min(50_000, ID_SPAN);
-  function prune() {
+  // gone: only elements the page let go of (a virtual list's row, detached for a moment, keeps its id); detached ones
+  // too when the span is full and their ids are needed.
+  function prune(detachedToo) {
     for (const [id, ref] of els) {
       const e = ref.deref();
-      if (!e || !e.isConnected) { els.delete(id); if (e) ids.delete(e); }
+      if (!e || (detachedToo && !e.isConnected)) { els.delete(id); if (e) ids.delete(e); }
     }
   }
   const idOf = (el) => {
     let id = ids.get(el);
     if (!id) {
-      if ((nextId - idBase) % PRUNE_EVERY === 0) prune();
+      if ((nextId - idBase) % PRUNE_EVERY === 0) prune(false);
       if (nextId >= idBase + ID_SPAN) {
         // Past the span's end: ids of elements gone from the page are given out again, under a new document id, so
         // the daemon refuses every ref from before (one could now name another element) and the agent observes again.
-        prune();
+        prune(true);
         if (els.size >= ID_SPAN - 1) throw new Error("NOT_INTERACTABLE this page holds too many elements to number");
         nextId = idBase + 1;
         doc = Math.random().toString(36).slice(2, 10);

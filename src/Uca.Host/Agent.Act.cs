@@ -415,7 +415,15 @@ public sealed partial class Agent
         int tabRef = int.Parse(tab.Ref[1..]);
         try
         {
-            if (t.Element is null) return A.Str(await Browser.Page(tabRef, "focused", new { }, ct, BurstPageMs), "submit");
+            // The tab matched by title must be this window's page (its address field names the tab's host), as for observe.
+            if (t.Window is null || BrowserUia.HostOf(BrowserChromeOf(t.Window).Bar) is not { } host || host != BrowserUia.HostFromAddress(tab.Url))
+                return null;
+            if (t.Element is null)
+            {
+                // Keys go to the browser's focus: the address field (a URL typed there) is no page field.
+                if (WindowService.Foreground() == t.Hwnd && Uia.FocusedElement(out _) is { } uf && BrowserUia.IsAddressBar(uf)) return null;
+                return A.Str(await Browser.Page(tabRef, "focused", new { }, ct, BurstPageMs), "submit");
+            }
             if (t.Element.Node.Role != "edit" || t.Element.Node.Name.Length == 0) return null;
             var found = await Browser.Page(tabRef, "find", new { sel = new { role = "edit", name = t.Element.Node.Name }, max = 3 }, ct, BurstPageMs);
             var ids = A.Get(found, "ids") is { ValueKind: JsonValueKind.Array } arr ? arr.EnumerateArray().Select(x => x.GetInt32()).ToList() : [];
@@ -1215,9 +1223,10 @@ public sealed partial class Agent
     }
 
     /// <summary>Turns a tab page's DOM watch on or off; the document it answered from, null when the page did not answer.</summary>
-    async Task<string?> PageWatch(int tab, bool on, string? doc = null)
+    /// <param name="frames">Its frames of another origin too (a wait on their content); not for an action's settle.</param>
+    async Task<string?> PageWatch(int tab, bool on, string? doc = null, bool frames = true)
     {
-        try { return A.Str(await Browser.Page(tab, "watch", new { on, doc }, CancellationToken.None, timeoutMs: 2000), "doc"); }
+        try { return A.Str(await Browser.Page(tab, "watch", new { on, doc, frames }, CancellationToken.None, timeoutMs: 2000), "doc"); }
         catch (UcaException) { return null; } // a closed or navigating tab: the wait polls as before
     }
 

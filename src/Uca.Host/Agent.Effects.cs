@@ -140,7 +140,7 @@ public sealed partial class Agent
     /// </summary>
     async Task SettleTab(int tab, CancellationToken ct)
     {
-        var doc = await PageWatch(tab, on: true);
+        var doc = await PageWatch(tab, on: true, frames: false);
         if (doc is null) { await Task.Delay(250, ct); return; }
         long acted = Environment.TickCount64;
         try
@@ -149,7 +149,7 @@ public sealed partial class Agent
             while ((wait = SettleClock.PageRemaining(acted, Environment.TickCount64, Browser.LastDomIn(tab))) > 0)
                 await Task.Delay(Math.Min(wait, 25), ct);
         }
-        finally { _ = PageWatch(tab, on: false, doc); }
+        finally { _ = PageWatch(tab, on: false, doc, frames: false); }
     }
 
     async Task<string> TabEffects(Session s, int tab, CancellationToken ct)

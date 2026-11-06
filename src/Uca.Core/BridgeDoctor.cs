@@ -12,7 +12,7 @@ public static class BridgeDoctor
     /// The bridge protocol this UCA speaks; extension/background.js sends the same number in its hello. Bump both
     /// whenever the extension changes: an older one asks to be reloaded.
     /// </summary>
-    public const int Protocol = 11;
+    public const int Protocol = 12;
 
     public enum State { Connected, Stale, Missing }
 
@@ -103,15 +103,23 @@ public static class BridgeDoctor
         string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)),
             StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>What the daemon last asked of one browser brand's extensions (see <see cref="ShouldAskReload"/>).</summary>
+    public sealed record ReloadAsks(long AskedAt, int AskedBridge, long QuietUntil);
+
     /// <summary>
     /// The daemon asks an attached extension to reload itself (it then picks up the files installed since) when it is
-    /// older than this UCA, at most <see cref="ReloadAsks"/> times per browser brand in <see cref="ReloadEveryMs"/>: one
-    /// whose folder holds old files too would otherwise reload forever. Several asks, not one: each profile of that
-    /// brand runs an extension of its own, and nothing it says tells the profiles apart.
+    /// older than this UCA. One that comes back within <see cref="LoopMs"/> of that ask with the same old number
+    /// reloaded old files (its folder is not UCA's): the brand is not asked again for <see cref="ReloadEveryMs"/>, or it
+    /// would reload forever, each time dropping its pages' refs and watches. Any other old one is asked: each profile of
+    /// a brand runs an extension of its own, and nothing it says tells the profiles apart.
     /// </summary>
-    /// <param name="askedTicks">When this brand was asked before (oldest first; the caller drops the expired ones).</param>
-    public static bool ShouldAskReload(int bridge, IReadOnlyCollection<long> askedTicks, long now) =>
-        bridge < Protocol && askedTicks.Count(t => now - t < ReloadEveryMs) < ReloadAsks;
+    public static (bool Ask, ReloadAsks? State) ShouldAskReload(int bridge, ReloadAsks? last, long now)
+    {
+        if (bridge >= Protocol) return (false, last);
+        if (last is { } q && now < q.QuietUntil) return (false, last);
+        if (last is { } p && now - p.AskedAt < LoopMs && bridge == p.AskedBridge) return (false, p with { QuietUntil = now + ReloadEveryMs });
+        return (true, new ReloadAsks(now, bridge, 0));
+    }
 
-    public const int ReloadEveryMs = 600_000, ReloadAsks = 4;
+    public const int ReloadEveryMs = 600_000, LoopMs = 60_000;
 }

@@ -108,17 +108,21 @@ public class BridgeDoctorTests
     }
 
     [Fact]
-    public void AsksAnOlderExtensionToReloadAFewTimesPerTenMinutes()
+    public void AsksAnOlderExtensionToReloadUnlessItCameBackStillOld()
     {
-        Assert.True(BridgeDoctor.ShouldAskReload(0, [], now: 5));
-        // Each profile of the brand gets its ask (nothing tells them apart), but a folder of old files cannot loop.
-        long[] three = [1000, 2000, 3000], four = [1000, 2000, 3000, 4000];
-        Assert.True(BridgeDoctor.ShouldAskReload(0, three, now: 5000));
-        Assert.False(BridgeDoctor.ShouldAskReload(0, four, now: 5000));
-        Assert.False(BridgeDoctor.ShouldAskReload(0, four, now: 1000 + BridgeDoctor.ReloadEveryMs - 1));
-        Assert.True(BridgeDoctor.ShouldAskReload(0, four, now: 1000 + BridgeDoctor.ReloadEveryMs)); // the first one expired
-        Assert.False(BridgeDoctor.ShouldAskReload(BridgeDoctor.Protocol, [], 5));
-        Assert.False(BridgeDoctor.ShouldAskReload(BridgeDoctor.Protocol + 1, [], 5)); // newer: a reload would not help
+        var (ask, s) = BridgeDoctor.ShouldAskReload(3, null, now: 1000);
+        Assert.True(ask);
+        // Back 5 s later with the same old number: its folder holds old files; quiet for 10 minutes, no reload loop.
+        (ask, s) = BridgeDoctor.ShouldAskReload(3, s, now: 6000);
+        Assert.False(ask);
+        Assert.False(BridgeDoctor.ShouldAskReload(3, s, now: 6000 + BridgeDoctor.ReloadEveryMs - 1).Ask);
+        Assert.True(BridgeDoctor.ShouldAskReload(3, s, now: 6000 + BridgeDoctor.ReloadEveryMs).Ask);
+        // Another profile of the brand, old by another number or a while after the ask: asked too.
+        var first = BridgeDoctor.ShouldAskReload(3, null, now: 1000).State;
+        Assert.True(BridgeDoctor.ShouldAskReload(2, first, now: 2000).Ask);
+        Assert.True(BridgeDoctor.ShouldAskReload(3, first, now: 1000 + BridgeDoctor.LoopMs).Ask);
+        Assert.False(BridgeDoctor.ShouldAskReload(BridgeDoctor.Protocol, null, 5).Ask);
+        Assert.False(BridgeDoctor.ShouldAskReload(BridgeDoctor.Protocol + 1, null, 5).Ask); // newer: a reload would not help
     }
 
     /// <summary>The extension and UCA must speak the same protocol number, or every hello asks for a reload.</summary>
