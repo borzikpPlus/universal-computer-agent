@@ -108,6 +108,10 @@ public sealed partial class Agent
                 ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(),
                 ["msg"] = Format.Clip(JournalRedact.Text(ex.Message, JournalRedact.HiddenIn(a.GetRawText()), s.Secret), 300),
             });
+            // A ref that went stale, or an element that cannot take the action now: the window as it is, so the agent
+            // retries from there instead of a second observe (P1.T8).
+            if (ex.Code is ErrorCodes.StaleRef or ErrorCodes.NotInteractable && ex.View is null && FreshView(s, a) is { } view)
+                throw ex.WithView(view);
             throw;
         }
         finally
@@ -136,6 +140,32 @@ public sealed partial class Agent
         }
         else if (t.Element is not null || t.Point is not null) s.Field = default;
         return t;
+    }
+
+    const int FreshViewLines = 40;
+
+    /// <summary>
+    /// The step's window read now (at most 40 lines, as refs valid in this session, and the window's new baseline);
+    /// null when its window cannot be told or read (gone, minimized, hung, elevated, UCA's own, a tab).
+    /// </summary>
+    string? FreshView(Session s, JsonElement a)
+    {
+        try
+        {
+            var target = A.Str(a, "target");
+            if (IsTabRef(target, out _)) return null;
+            nint hwnd;
+            if (target is not null && Ref.TryParse(target, out var r) && r.Scope == 'w') hwnd = Windows.HandleOf(r.ScopeRef);
+            else if (A.Obj(a, "window") is { } w && WindowSelector.FromJson(w) is { } sel) hwnd = (nint)FindWindow(sel).Handle;
+            else hwnd = s.LastWindow;
+            if (hwnd == 0 || Windows.Describe(hwnd) is not { } info || info.Has(WindowFlags.Minimized) || info.Has(WindowFlags.Elevated)
+                || info.Has(WindowFlags.Hidden) || WindowService.IsOwn(hwnd) || Windows.IsHung(hwnd)) return null;
+            var root = Uia.SnapshotAuto(hwnd, info.Bounds);
+            RememberWindow(s, hwnd, root, info);
+            var text = Format.Tree(root, new TreeOptions(MaxItems: FreshViewLines, Viewport: info.Bounds)).Text;
+            return text.Length == 0 ? null : $"{info.Id} now:\n" + Format.Untrusted("ui", text);
+        }
+        catch (UcaException) { return null; }
     }
 
     /// <summary>

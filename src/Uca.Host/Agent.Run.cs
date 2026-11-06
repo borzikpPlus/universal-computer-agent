@@ -193,6 +193,7 @@ public sealed partial class Agent
             {
                 rc.Out.Append(no).Append(" ERR ").Append(ex.Code).Append(": ").Append(ex.Message).Append('\n');
                 if (ex.Context is not null) rc.Out.Append("  ctx: ").Append(ex.Context).Append('\n');
+                if (ex.View is not null) rc.Out.Append(ex.View);
                 rc.FailedAt ??= no;
                 if (IsStop(ex.Code)) rc.Halt = true;
                 if (rc.StopOnError || rc.Halt) return false;

@@ -40,4 +40,9 @@ public sealed class UcaException(string code, string message, bool retryable = f
     public bool Retryable { get; } = retryable;
     /// <summary>Short state excerpt to spare Claude a follow-up observe call.</summary>
     public string? Context { get; init; }
+    /// <summary>A fresh view of the window (lines with refs, fenced) for a ref that went stale (P1.T8): retry from it.</summary>
+    public string? View { get; init; }
+
+    /// <summary>The same error with a fresh view attached.</summary>
+    public UcaException WithView(string view) => new(Code, Message, Retryable) { Context = Context, View = view };
 }

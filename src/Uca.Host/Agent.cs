@@ -612,6 +612,7 @@ public sealed partial class Agent : IDisposable
     {
         var sb = new StringBuilder("ERR ").Append(ex.Code).Append(": ").Append(ex.Message).Append('\n');
         if (ex.Context is not null) sb.Append("ctx: ").Append(ex.Context).Append('\n');
+        if (ex.View is not null) sb.Append(ex.View);
         try { sb.Append(Delta(s)); } catch { /* delta is best-effort */ }
         return sb.ToString();
     }
