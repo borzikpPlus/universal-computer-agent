@@ -238,6 +238,38 @@ public sealed class UiaService
         return tree.Root;
     });
 
+    /// <summary>
+    /// P3.T11: the items of every taskbar (Shell_TrayWnd, and Shell_SecondaryTrayWnd on the other monitors) as class,
+    /// automation id and name: one lean round trip each, no element kept, nothing invoked. The count is of taskbars found.
+    /// </summary>
+    public (List<SystemUi.Item> Items, int Taskbars) TaskbarItems()
+    {
+        var bars = new List<nint>();
+        Native.EnumWindows((h, _) =>
+        {
+            if (Native.ClassName(h) is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") bars.Add(h);
+            return true;
+        }, 0);
+        var items = new List<SystemUi.Item>();
+        foreach (var h in bars)
+            items.AddRange(_exec.Run(h, "taskbar", () =>
+            {
+                try
+                {
+                    var arr = _uia.ElementFromHandle(h).FindAllBuildCache(TreeScope.TreeScope_Descendants, _uia.ControlViewCondition, _leanReq);
+                    var list = new List<SystemUi.Item>(arr?.Length ?? 0);
+                    for (int i = 0; arr is not null && i < arr.Length; i++)
+                    {
+                        var e = arr.GetElement(i);
+                        list.Add(new(e.CachedClassName ?? "", e.CachedAutomationId ?? "", e.CachedName ?? ""));
+                    }
+                    return list;
+                }
+                catch (Exception ex) when (IsUia(ex)) { throw Map(ex, "taskbar"); }
+            }));
+        return (items, bars.Count);
+    }
+
     /// <summary>Rects of the window's root element and its children (one round trip, nothing registered).</summary>
     public IReadOnlyList<Rect> RootRects(nint hwnd)
     {

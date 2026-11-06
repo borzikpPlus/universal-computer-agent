@@ -195,6 +195,18 @@ public sealed partial class Agent : IDisposable
             return sb.ToString();
         }
 
+        if (target == "system" && winSel is null && query is null)
+        {
+            // The taskbar and the tray icons on show, read-only (P3.T11): nothing is opened, no refs are given.
+            var (items, bars) = Uia.TaskbarItems();
+            long readMs = sw.ElapsedMilliseconds;
+            var text = SystemUi.Render(items, bars);
+            int nl = text.IndexOf('\n') + 1;
+            sb.Append(text, 0, nl).Append(Format.Untrusted("ui", text[nl..]));
+            Log(s, "observe", "system", sw, extra: ObserveStats("system", readMs, items.Count));
+            return sb.ToString();
+        }
+
         var (hwnd, elemId) = ResolveScope(s, target, winSel);
         var info = Windows.Describe(hwnd) ?? throw new UcaException(ErrorCodes.StaleRef, "window closed");
         NoteWindow(info);

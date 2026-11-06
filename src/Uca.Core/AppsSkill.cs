@@ -91,6 +91,12 @@ public static class AppsSkill
         - Files are read and written with your own tools, not through Explorer's UI. Any app started from the shell
           (`Start-Process`, `Invoke-Item`, `explorer /select,`) can come up over the user's window.
 
+        ## The taskbar
+
+        `observe({target:"system"})` lists the taskbar's app buttons (running and pinned apps) and the tray icons on show
+        (network, sound, battery, input language, clock, apps' notification icons): read-only, without refs, and it never
+        opens anything. Icons behind the hidden-icons arrow are not in it.
+
         ## Measured app quirks
 
         - **Telegram Desktop (Qt)** hidden to the tray has no readable UI: UCA lists it as `hidden`, read-only. The user's

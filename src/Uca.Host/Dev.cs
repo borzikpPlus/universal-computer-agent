@@ -4,7 +4,7 @@ using Uca.Windows;
 
 namespace Uca.Host;
 
-/// <summary>Read-only developer probes: uca dev list | snap &lt;app|wN&gt; [full] | find &lt;app&gt; &lt;role&gt; [name~] | at &lt;app&gt; x y.</summary>
+/// <summary>Read-only developer probes: uca dev list | system | snap &lt;app|wN&gt; [full] | find &lt;app&gt; &lt;role&gt; [name~] | at &lt;app&gt; x y.</summary>
 static class Dev
 {
     /// <summary>
@@ -37,6 +37,15 @@ static class Dev
                 Thread.Sleep(1000);
             }
             Console.WriteLine($"idle {WindowService.IdleMs() / 1000}s");
+            return 0;
+        }
+        if (cmd == "system")
+        {
+            // What observe {target:"system"} reads (P3.T11): the taskbar, read-only.
+            var sw0 = Stopwatch.StartNew();
+            var (items, bars) = uia.TaskbarItems();
+            Console.Write(SystemUi.Render(items, bars));
+            Console.WriteLine($"-- {items.Count} items, {sw0.ElapsedMilliseconds} ms");
             return 0;
         }
         var all = windows.List();
