@@ -7,7 +7,7 @@
 U="${1:-$(cygpath -u "$LOCALAPPDATA")/UCA/bin/uca.exe}"
 cd "$(dirname "$0")/../.." || exit 1
 first="${IDLE_SEC:-600}"
-for t in notepad-save notepad-menu notepad-menu-effects notepad-foreach notepad-workflow terminal-tail; do
+for t in notepad-save notepad-menu notepad-menu-effects notepad-foreach notepad-workflow notepad-merge terminal-tail; do
   echo "===== $t $(date +%T)"
   IDLE_SEC=$first bash "tests/e2e/$t.sh" "$U" 2>&1 | grep -vE '^\s*$' | tail -25
   first=15
