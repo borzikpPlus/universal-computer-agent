@@ -28,6 +28,16 @@ public class PasteCheckTests
     }
 
     [Fact]
+    public void ADraftAlreadyHoldingTheTextIsCountedNotTrusted()
+    {
+        // A retried paste or a kept draft: the tail is there before Ctrl+V, so only one more occurrence means it landed.
+        var tail = PasteCheck.Tail("see you at 5 pm")!;
+        Assert.Equal(1, PasteCheck.Count(tail, "draft: see you at 5 pm"));
+        Assert.Equal(2, PasteCheck.Count(tail, "draft: see you at 5 pm see you at 5 pm"));
+        Assert.Equal(0, PasteCheck.Count(tail, null));
+    }
+
+    [Fact]
     public void TooFewLettersMeansNoReadBack()
     {
         Assert.Null(PasteCheck.Tail("🙂 !!"));

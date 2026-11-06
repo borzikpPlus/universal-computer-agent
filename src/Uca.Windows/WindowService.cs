@@ -370,7 +370,10 @@ public sealed class WindowService
             MenuMode: gui && (gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) != 0,
             MenuAtPoint: cls.ToString() == "#32768",
             MoveSize: gui && (gti.flags & GUI_INMOVESIZE) != 0,
-            ForeignCapture: gui && gti.hwndCapture != 0 && GetAncestor(gti.hwndCapture, GA_ROOT) != root);
+            // An open menu gives the capture to the window owning it, not to the menu at the point: only outside
+            // menu mode does a capture elsewhere mean a press or drag in progress.
+            ForeignCapture: gui && (gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) == 0
+                && gti.hwndCapture != 0 && GetAncestor(gti.hwndCapture, GA_ROOT) != root);
         return HitTest.Decide(facts, Own, name);
     }
 
@@ -408,7 +411,7 @@ public sealed class WindowService
     public static bool ButtonsSwapped() => GetSystemMetrics(SM_SWAPBUTTON) != 0;
 
     [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
-    static long _notifAt = long.MinValue;
+    static long _notifAt = long.MinValue / 2; // never queried (MinValue itself would overflow the age check)
     static int _notif = (int)UserNotification.AcceptsNotifications;
 
     /// <summary>A full-screen game, video or presentation, or a screen saver (SHQueryUserNotificationState, cached 1 s).</summary>

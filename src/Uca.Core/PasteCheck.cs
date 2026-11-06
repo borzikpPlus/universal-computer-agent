@@ -28,5 +28,14 @@ public static class PasteCheck
         return core.Length < MinChars ? null : core.Length > TailChars ? core[^TailChars..] : core;
     }
 
-    public static bool Landed(string tail, string? readBack) => Core(readBack).Contains(tail, StringComparison.Ordinal);
+    public static bool Landed(string tail, string? readBack) => Count(tail, readBack) > 0;
+
+    /// <summary>How often the tail occurs in the read-back (a paste landed when this grew).</summary>
+    public static int Count(string tail, string? readBack)
+    {
+        var core = Core(readBack);
+        int n = 0;
+        for (int at = core.IndexOf(tail, StringComparison.Ordinal); at >= 0; at = core.IndexOf(tail, at + 1, StringComparison.Ordinal)) n++;
+        return n;
+    }
 }

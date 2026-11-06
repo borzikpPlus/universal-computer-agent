@@ -221,10 +221,10 @@ public sealed partial class Agent
             return A.Str(r, "text") ?? "";
         }
         // Reading is not acting: later steps without a target keep typing where the plan worked last, not here.
-        var (lastWindow, field) = (s.LastWindow, s.Field);
+        var (lastWindow, lastOwner, field) = (s.LastWindow, s.LastOwner, s.Field);
         Target t;
         try { t = Resolve(s, "read", what); }
-        finally { (s.LastWindow, s.Field) = (lastWindow, field); }
+        finally { (s.LastWindow, s.LastOwner, s.Field) = (lastWindow, lastOwner, field); }
         if (t.Element is not { } e) return t.Window?.Title ?? "";
         return prop switch
         {

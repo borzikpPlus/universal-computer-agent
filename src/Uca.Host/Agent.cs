@@ -329,8 +329,14 @@ public sealed partial class Agent : IDisposable
     void SetSessionWindow(Session s, nint hwnd)
     {
         nint owner = 0;
-        if (hwnd != s.LastWindow && Windows.Describe(hwnd)?.OwnerId is { } oid)
-            try { owner = Windows.HandleOf(oid); }
+        if (hwnd != s.LastWindow && Windows.Describe(hwnd) is { OwnerId: { } oid } dialog)
+            try
+            {
+                // Only an owner of the dialog's own process: some apps give their dialogs whatever is in front (the
+                // user's window) as owner.
+                var h = Windows.HandleOf(oid);
+                if (Windows.Describe(h)?.Pid == dialog.Pid) owner = h;
+            }
             catch (UcaException) { } // the owner is gone already
         if (hwnd != s.LastWindow) s.LastOwner = owner;
         s.LastWindow = hwnd;

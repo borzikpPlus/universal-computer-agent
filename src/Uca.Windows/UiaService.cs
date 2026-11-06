@@ -703,9 +703,18 @@ public sealed class UiaService
         catch (Exception ex) when (IsUia(ex)) { return null; }
     }
 
-    /// <summary>IAccessible::accDoDefaultAction through the MSAA bridge: a press without the mouse.</summary>
-    public void DoDefaultAction(Entry e) =>
-        Do(e, () => Pattern<IUIAutomationLegacyIAccessiblePattern>(e, Pat_LegacyIAccessible).DoDefaultAction(), "default action");
+    /// <summary>
+    /// IAccessible::accDoDefaultAction through the MSAA bridge: a press without the mouse. False when it did not return
+    /// in time (a modal dialog it opened blocks the call), like <see cref="Invoke"/>: never retried.
+    /// </summary>
+    public bool DoDefaultAction(Entry e, int timeoutMs = 1500)
+    {
+        var p = Pattern<IUIAutomationLegacyIAccessiblePattern>(e, Pat_LegacyIAccessible);
+        var t = Task.Run(() => p.DoDefaultAction());
+        try { return t.Wait(timeoutMs); }
+        catch (AggregateException ae) when (ae.InnerException is TimeoutException) { return false; }
+        catch (AggregateException ae) when (ae.InnerException is { } ce && IsUia(ce)) { throw Map(ce, $"default action e{e.Node.Id}"); }
+    }
 
     public void Toggle(Entry e) => Do(e, () => Pattern<IUIAutomationTogglePattern>(e, Pat_Toggle).Toggle(), "toggle");
     public void Expand(Entry e) => Do(e, () => Pattern<IUIAutomationExpandCollapsePattern>(e, Pat_ExpandCollapse).Expand(), "expand");

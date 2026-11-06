@@ -294,11 +294,14 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         if (dx != 0) Send([Mouse(MOUSEEVENTF_HWHEEL, data: dx * 120)]);
     }
 
-    public void Drag(int x1, int y1, int x2, int y2)
+    /// <param name="target">Checked at the start point before the button goes down, as for a click (0 = unchecked).</param>
+    public void Drag(int x1, int y1, int x2, int y2, nint target = 0)
     {
         CheckUser();
         Move(x1, y1);
         Thread.Sleep(30);
+        if (target != 0 && WindowService.HitCheck(target, x1, y1, NameWindow) is var (code, reason))
+            throw new UcaException(code, $"drag not started: {reason}", retryable: true);
         Burst?.KeyDown(VkLeftButton);
         Send([Mouse(MOUSEEVENTF_LEFTDOWN)]);
         try

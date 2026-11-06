@@ -497,10 +497,10 @@ public sealed partial class Agent
                 Quietly(() => Uia.Select(e));
                 return ("uia", "");
             case "invoke" when e is not null:
-                return Invoked(t, Quietly(() => Uia.Invoke(e)));
+                return Invoked(t, () => Uia.Invoke(e));
             case "click" when e is not null && patterns && n!.Has(ElementFlags.CanInvoke)
                                 && (method == "pattern" || n.Role is "button" or "menuitem" or "link" or "split"):
-                return Invoked(t, Quietly(() => Uia.Invoke(e)));
+                return Invoked(t, () => Uia.Invoke(e));
             case "click" when e is not null && patterns && n!.Has(ElementFlags.CanToggle) && n.Role is "check" or "radio":
                 Quietly(() => Uia.Toggle(e));
                 return ("toggle", " " + StateOf(t));
@@ -511,8 +511,7 @@ public sealed partial class Agent
             // roles; for others (a file item: Open) it would not be a click.
             case "click" when e is not null && patterns && n!.Role is "button" or "menuitem" or "link" or "split" or "check" or "radio"
                                && !n.Has(ElementFlags.CanInvoke) && !n.Has(ElementFlags.CanToggle) && Uia.DefaultAction(e) is not null:
-                Quietly(() => Uia.DoDefaultAction(e));
-                return ("msaa", "");
+                return Quietly(() => Uia.DoDefaultAction(e)) ? ("msaa", "") : ("msaa(pending)", "");
             case "click" or "focus" when e is not null && patterns && IsField(n!):
                 // A text field needs no real click: Resolve remembered it; type/key with no target go there.
                 return ("field", " (type/key without target go into it in the background)");
@@ -662,7 +661,7 @@ public sealed partial class Agent
                     var from = PointOf(t);
                     var to = DragDestination(a, t);
                     Windows.Activate(t.Hwnd, Input);
-                    Input.Drag(from.X, from.Y, to.X, to.Y);
+                    Input.Drag(from.X, from.Y, to.X, to.Y, t.Hwnd);
                     return ("mouse", "");
                 }, ct);
         }
@@ -713,8 +712,14 @@ public sealed partial class Agent
             bool landed = false;
             string? Value() => t.Element is { } e ? Uia.CurrentValue(e) : Uia.FocusedElement(out _)?.Value;
             if (focused?.Has(ElementFlags.CanValue) == true && PasteCheck.Tail(text) is { } tail)
+            {
                 // The input stays held until the text shows up: the value first, then the text pattern (rich editors).
-                pasted = () => landed = PasteCheck.Landed(tail, Value()) || t.Element is { } te && PasteCheck.Landed(tail, Uia.ReadText(te, 8000));
+                // Counted against what was there before: a draft or a retried paste already holding it proves nothing,
+                // and putting the user's clipboard back too early would paste theirs (a password) into the target.
+                string? Doc() => t.Element is { } te ? Uia.ReadText(te, 8000) : null;
+                int valueBefore = PasteCheck.Count(tail, Value()), docBefore = PasteCheck.Count(tail, Doc());
+                pasted = () => landed = PasteCheck.Count(tail, Value()) > valueBefore || PasteCheck.Count(tail, Doc()) > docBefore;
+            }
             // The user's clipboard could not be saved (another app holds it): type instead of destroying it.
             if (ClipboardPaste.Paste(Input, text, pasted))
             {
@@ -748,13 +753,17 @@ public sealed partial class Agent
     /// An Invoke that did not return in time is never retried (it may have run: a second one would act twice). When the
     /// target is now blocked by a dialog of its own, the click worked and opened it: said so, instead of "pending".
     /// </summary>
-    (string Via, string Extra) Invoked(Target t, bool returned)
+    (string Via, string Extra) Invoked(Target t, Func<bool> invoke)
     {
-        if (returned) return ("invoke", "");
-        if (t.Window is { } w && Windows.List().FirstOrDefault(x => x.OwnerId == w.Id && x.Kind == "dialog") is { } dlg)
+        var before = OwnedDialogs(t);
+        if (Quietly(invoke)) return ("invoke", "");
+        if (OwnedDialogs(t).FirstOrDefault(d => !before.Any(b => b.Id == d.Id)) is { } dlg)
             return ("invoke", $" (clicked; dialog open: {dlg.Id} \"{Format.Fence(Format.Clip(dlg.Title, 40))}\")");
         return ("invoke(pending)", "");
     }
+
+    List<WindowInfo> OwnedDialogs(Target t) =>
+        t.Window is { } w ? [.. Windows.List().Where(x => x.OwnerId == w.Id && x.Kind == "dialog")] : [];
 
     string StateOf(Target t)
     {
