@@ -17,6 +17,7 @@ static class Bench
     public static int Run(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (args.FirstOrDefault() == "gc") return Gc();
         var sb = new StringBuilder();
         var inv = CultureInfo.InvariantCulture;
         sb.Append("# UCA bench ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm")).Append('\n');
@@ -104,6 +105,71 @@ static class Bench
         Directory.CreateDirectory(dir);
         File.WriteAllText(Path.Combine(dir, $"bench-{DateTime.Now:yyyyMMdd-HHmm}.md"), report);
         return 0;
+    }
+
+    /// <summary>
+    /// `uca bench gc` (P1.T10), offline: no window is read or touched. What one capture + OCR of a synthetic 1920x1080
+    /// frame allocates, in all and on the large-object heap (from the runtime's allocation ticks, ~100 KB each),
+    /// averaged over 10 rounds after a warm-up; the goal is at most 1 MB of large-heap allocation per round.
+    /// </summary>
+    static int Gc()
+    {
+        var capture = new CaptureService();
+        using var bmp = new System.Drawing.Bitmap(1920, 1080, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        using (var font = new System.Drawing.Font("Segoe UI", 14))
+        {
+            g.Clear(System.Drawing.Color.White);
+            for (int y = 10; y < 1060; y += 40) g.DrawString($"Строка {y}: line of text, Привет мир", font, System.Drawing.Brushes.Black, 20, y);
+        }
+        var src = new Rect(0, 0, bmp.Width, bmp.Height);
+        capture.Store(bmp, src, 1280, ocr: true); // warm-up: engines, codecs, pools
+        using var ticks = new AllocationTicks();
+        double worst = 0;
+        foreach (var (what, ocr) in new[] { ("capture (JPEG 1280)", false), ("OCR (ru+en)", true) })
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            long total0 = GC.GetTotalAllocatedBytes(precise: true), loh0 = ticks.Large;
+            int gen2 = GC.CollectionCount(2);
+            const int n = 10;
+            var sw = Stopwatch.StartNew();
+            int lines = 0;
+            for (int i = 0; i < n; i++)
+                if (ocr) lines = capture.Recognize(bmp, src).Count;
+                else capture.Store(bmp, src, 1280, ocr: false);
+            double ms = sw.Elapsed.TotalMilliseconds / n;
+            double total = (GC.GetTotalAllocatedBytes(precise: true) - total0) / (double)n / (1 << 20);
+            double loh = (ticks.Large - loh0) / (double)n / (1 << 20);
+            worst = Math.Max(worst, loh);
+            Console.Out.Write(string.Create(CultureInfo.InvariantCulture,
+                $"{what} of 1920x1080{(ocr ? $" ({lines} lines)" : "")}: {ms:0} ms, allocated {total:0.00} MB, large-object heap ~{loh:0.00} MB " +
+                $"per round, gen2 GCs {GC.CollectionCount(2) - gen2} in {n}\n"));
+        }
+        Console.Out.Write("goal: <= 1 MB of large-object heap per capture and per OCR\n");
+        return worst <= 1 ? 0 : 1;
+    }
+
+    /// <summary>The runtime's GCAllocationTick events, summed for large-object allocations.</summary>
+    sealed class AllocationTicks : System.Diagnostics.Tracing.EventListener
+    {
+        long _large;
+        public long Large => Interlocked.Read(ref _large);
+
+        protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+        {
+            if (source.Name == "Microsoft-Windows-DotNETRuntime")
+                EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Verbose, (System.Diagnostics.Tracing.EventKeywords)0x1); // GC
+        }
+
+        protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+        {
+            if (e.EventName?.StartsWith("GCAllocationTick", StringComparison.Ordinal) != true || e.PayloadNames is null) return;
+            int kind = e.PayloadNames.IndexOf("AllocationKind"), amount = e.PayloadNames.IndexOf("AllocationAmount64");
+            if (amount < 0) amount = e.PayloadNames.IndexOf("AllocationAmount");
+            if (kind < 0 || amount < 0 || Convert.ToInt32(e.Payload![kind], CultureInfo.InvariantCulture) != 1) return; // 1 = large
+            Interlocked.Add(ref _large, Convert.ToInt64(e.Payload[amount], CultureInfo.InvariantCulture));
+        }
     }
 
     sealed record Stats(double P50, double P95, double Max);

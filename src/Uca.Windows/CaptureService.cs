@@ -175,7 +175,11 @@ public sealed class CaptureService
     /// contains letters that exist in Cyrillic alone; otherwise it is Latin text the ru engine turned into look-alikes
     /// ("Ореп" for "Open") and the English read is used.
     /// </summary>
-    public List<OcrLine> Recognize(Bitmap bmp, Rect source) => Recognize(ToSoftwareBitmap(bmp), source);
+    public List<OcrLine> Recognize(Bitmap bmp, Rect source)
+    {
+        using var sb = ToSoftwareBitmap(bmp); // megabytes of native memory: freed now, not at some finalizer run
+        return Recognize(sb, source);
+    }
 
     /// <summary>
     /// OCR of one crop of a frame's BGRA pixels (observe's OCR: the frame was blanked where masks are, so only those
@@ -183,77 +187,63 @@ public sealed class CaptureService
     /// </summary>
     public List<OcrText> RecognizeCrop(byte[] px, int stride, Rect crop)
     {
-        var bytes = new byte[crop.W * 4 * crop.H];
-        for (int y = 0; y < crop.H; y++) Buffer.BlockCopy(px, (crop.Y + y) * stride + crop.X * 4, bytes, y * crop.W * 4, crop.W * 4);
-        var sb = SoftwareBitmap.CreateCopyFromBuffer(bytes.AsBuffer(), BitmapPixelFormat.Bgra8, crop.W, crop.H, BitmapAlphaMode.Premultiplied);
-        return Recognize(sb, crop).Select(l => new OcrText(l.Text, l.Bounds)).ToList();
+        int len = crop.W * 4 * crop.H;
+        var bytes = Frame.Take(len); // a frame crop is megabytes: reused, not a new large-heap array each time
+        SoftwareBitmap sb;
+        try
+        {
+            for (int y = 0; y < crop.H; y++) Buffer.BlockCopy(px, (crop.Y + y) * stride + crop.X * 4, bytes, y * crop.W * 4, crop.W * 4);
+            sb = SoftwareBitmap.CreateCopyFromBuffer(bytes.AsBuffer(0, len), BitmapPixelFormat.Bgra8, crop.W, crop.H, BitmapAlphaMode.Premultiplied);
+        }
+        finally { Frame.Give(bytes); }
+        using (sb) return Recognize(sb, crop).Select(l => new OcrText(l.Text, l.Bounds)).ToList();
     }
 
-    /// <summary>A bitmap's pixels as top-down BGRA bytes (a copy: blanking them never touches the bitmap).</summary>
+    /// <summary>
+    /// A bitmap's pixels as top-down BGRA bytes (a copy: blanking them never touches the bitmap), in a reused buffer
+    /// that may be longer than stride × height: hand it back with <see cref="ReturnPixels"/> once done.
+    /// </summary>
     public static (byte[] Px, int Stride) Pixels(Bitmap bmp)
     {
         var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
         {
-            var px = new byte[data.Stride * bmp.Height];
-            System.Runtime.InteropServices.Marshal.Copy(data.Scan0, px, 0, px.Length);
+            int len = data.Stride * bmp.Height;
+            var px = Pix.Take(len);
+            System.Runtime.InteropServices.Marshal.Copy(data.Scan0, px, 0, len);
             return (px, data.Stride);
         }
         finally { bmp.UnlockBits(data); }
     }
 
+    public static void ReturnPixels(byte[] px) => Pix.Give(px);
+
+    /// <summary>Both engines' reads merged by <see cref="OcrMerge"/> (columns split, ru vs en per line).</summary>
     List<OcrLine> Recognize(SoftwareBitmap sb, Rect source)
     {
-        var ru = Lines(Run(_ocrRu, sb));
-        var en = Lines(Run(_ocrEn, sb));
-        var result = new List<OcrLine>();
-        foreach (var (text, box) in ru.Count > 0 ? ru : en)
-        {
-            var chosen = text;
-            if (ru.Count > 0 && !LooksRussian(text))
-            {
-                int best = -1;
-                double bestOverlap = 0.3;
-                for (int i = 0; i < en.Count; i++)
-                {
-                    var inter = box.Intersect(en[i].Box);
-                    double o = inter.IsEmpty ? 0 : (double)inter.W * inter.H / Math.Max(1, Math.Min(box.W * box.H, en[i].Box.W * en[i].Box.H));
-                    if (o > bestOverlap) { bestOverlap = o; best = i; }
-                }
-                if (best >= 0) chosen = en[best].Text;
-            }
-            result.Add(new OcrLine(result.Count + 1, chosen, new Rect(source.X + box.X, source.Y + box.Y, box.W, box.H)));
-        }
+        var merged = OcrMerge.Merge(Lines(Run(_ocrRu, sb)), Lines(Run(_ocrEn, sb)));
+        var result = new List<OcrLine>(merged.Count);
+        foreach (var (text, box) in merged)
+            result.Add(new OcrLine(result.Count + 1, text, new Rect(source.X + box.X, source.Y + box.Y, box.W, box.H)));
         return result;
     }
 
-    const string DistinctiveCyrillic = "бгдёжзийлфцчшщъыьэюяБГДЁЖЗИЙЛПФЦЧШЩЪЫЬЭЮЯ";
-
-    static bool LooksRussian(string s)
+    static List<OcrRead> Lines(OcrResult? r)
     {
-        int letters = 0, distinct = 0;
-        foreach (var c in s)
-        {
-            if (!char.IsLetter(c)) continue;
-            letters++;
-            if (DistinctiveCyrillic.Contains(c)) distinct++;
-        }
-        return letters > 0 && distinct * 100 / letters >= 12;
-    }
-
-    static List<(string Text, Rect Box)> Lines(OcrResult? r)
-    {
-        var list = new List<(string, Rect)>();
+        var list = new List<OcrRead>();
         if (r is null) return list;
         foreach (var line in r.Lines)
         {
+            var words = new List<(string, Rect)>(line.Words.Count);
             double l = double.MaxValue, t = double.MaxValue, rr = 0, b = 0;
             foreach (var w in line.Words)
             {
-                l = Math.Min(l, w.BoundingRect.X); t = Math.Min(t, w.BoundingRect.Y);
-                rr = Math.Max(rr, w.BoundingRect.X + w.BoundingRect.Width); b = Math.Max(b, w.BoundingRect.Y + w.BoundingRect.Height);
+                var wb = w.BoundingRect;
+                words.Add((w.Text, new Rect((int)wb.X, (int)wb.Y, (int)wb.Width, (int)wb.Height)));
+                l = Math.Min(l, wb.X); t = Math.Min(t, wb.Y);
+                rr = Math.Max(rr, wb.X + wb.Width); b = Math.Max(b, wb.Y + wb.Height);
             }
-            list.Add((line.Text, new Rect((int)l, (int)t, (int)(rr - l), (int)(b - t))));
+            list.Add(new OcrRead(line.Text, new Rect((int)l, (int)t, (int)(rr - l), (int)(b - t)), words));
         }
         return list;
     }
@@ -268,12 +258,65 @@ public sealed class CaptureService
     static SoftwareBitmap ToSoftwareBitmap(Bitmap bmp)
     {
         var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        int len = data.Stride * bmp.Height;
+        var bytes = Frame.Take(len); // megabytes per frame: reused instead of a new large-heap array per OCR
         try
         {
-            var bytes = new byte[data.Stride * bmp.Height];
-            System.Runtime.InteropServices.Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
-            return SoftwareBitmap.CreateCopyFromBuffer(bytes.AsBuffer(), BitmapPixelFormat.Bgra8, bmp.Width, bmp.Height, BitmapAlphaMode.Premultiplied);
+            System.Runtime.InteropServices.Marshal.Copy(data.Scan0, bytes, 0, len);
+            return SoftwareBitmap.CreateCopyFromBuffer(bytes.AsBuffer(0, len), BitmapPixelFormat.Bgra8, bmp.Width, bmp.Height, BitmapAlphaMode.Premultiplied);
         }
-        finally { bmp.UnlockBits(data); }
+        finally
+        {
+            bmp.UnlockBits(data);
+            Frame.Give(bytes);
+        }
+    }
+
+    // Frame: what the recognizer copies from; Pix: a frame's pixels while observe's OCR works on them (both at once).
+    static readonly FrameBuffer Frame = new(), Pix = new();
+
+    /// <summary>Lets go of the frame buffers after 30 s without OCR (the 30 s idle tick calls it).</summary>
+    public static void ReleaseIdle()
+    {
+        Frame.ReleaseIdle(Environment.TickCount64);
+        Pix.ReleaseIdle(Environment.TickCount64);
+    }
+
+    /// <summary>
+    /// The one reusable frame buffer (P1.T10): OCR copies each frame's pixels through it instead of a new
+    /// multi-megabyte array per call. A shared ArrayPool drops arrays this big at every gen2 collection, which the next
+    /// allocation of one triggers again. Pinned (its own heap: never moved, never compacted around); the largest frame
+    /// seen is kept, a parallel OCR gets an array of its own; freed after 30 s unused.
+    /// </summary>
+    sealed class FrameBuffer
+    {
+        const long IdleMs = 30_000;
+        readonly Lock _lock = new();
+        byte[]? _buf;
+        long _used;
+
+        public byte[] Take(int len)
+        {
+            lock (_lock)
+            {
+                _used = Environment.TickCount64;
+                if (_buf is { } b && b.Length >= len) { _buf = null; return b; }
+            }
+            return GC.AllocateUninitializedArray<byte>(len, pinned: true);
+        }
+
+        public void Give(byte[] b)
+        {
+            lock (_lock)
+            {
+                if (_buf is null || b.Length > _buf.Length) _buf = b;
+                _used = Environment.TickCount64;
+            }
+        }
+
+        public void ReleaseIdle(long now)
+        {
+            lock (_lock) if (_buf is not null && now - _used > IdleMs) _buf = null;
+        }
     }
 }

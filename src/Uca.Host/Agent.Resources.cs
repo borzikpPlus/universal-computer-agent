@@ -67,7 +67,7 @@ public sealed partial class Agent
         try
         {
             // Every 30 s: idle windows give their UI Automation element handles back (P2.T15).
-            if (++_hookTicks % 30 == 0) Uia.ReleaseIdle();
+            if (++_hookTicks % 30 == 0) { Uia.ReleaseIdle(); CaptureService.ReleaseIdle(); } // and the OCR frame buffer (P1.T10)
             // Every 10 s: battery saver halves the poll budgets and turns automatic OCR off (P2.T16).
             if (_hookTicks % 10 == 1 && WindowService.BatterySaver() is var saver && saver != Uia.Budget.Saver)
             {

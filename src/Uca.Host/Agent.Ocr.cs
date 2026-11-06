@@ -58,11 +58,15 @@ public sealed partial class Agent
             (w, h) = (bmp.Width, bmp.Height);
         }
         OcrView.Outcome res;
-        lock (view.Lock)
-            res = view.Refresh(root, plan, info.Bounds, px, w, h, stride,
-                crop => Capture.RecognizeCrop(px, stride, crop),
-                () => sw.ElapsedMilliseconds >= OcrView.BudgetMs,
-                (key, node) => Uia.RegisterOcr(hwnd, key, node), Environment.TickCount64);
+        try
+        {
+            lock (view.Lock)
+                res = view.Refresh(root, plan, info.Bounds, px, w, h, stride,
+                    crop => Capture.RecognizeCrop(px, stride, crop),
+                    () => sw.ElapsedMilliseconds >= OcrView.BudgetMs,
+                    (key, node) => Uia.RegisterOcr(hwnd, key, node), Environment.TickCount64);
+        }
+        finally { CaptureService.ReturnPixels(px); } // the frame buffer is reused by the next OCR (P1.T10)
         log["ocr"] = res.Added.Count;
         log["ocr_read"] = res.Read;
         log["ocr_ms"] = sw.ElapsedMilliseconds;
@@ -95,7 +99,8 @@ public sealed partial class Agent
             (w, h) = (bmp.Width, bmp.Height);
         }
         OcrView.Verified r;
-        lock (v.View.Lock) r = v.View.Recheck(id, info.Bounds, px, w, h, stride, crop => Capture.RecognizeCrop(px, stride, crop));
+        try { lock (v.View.Lock) r = v.View.Recheck(id, info.Bounds, px, w, h, stride, crop => Capture.RecognizeCrop(px, stride, crop)); }
+        finally { CaptureService.ReturnPixels(px); }
         if (r.Point is not { } p || r.Text is not { } text)
             throw new UcaException(ErrorCodes.StaleRef, r.Check.Line is null
                 ? $"{who} is no longer there; observe {info.Id} again"

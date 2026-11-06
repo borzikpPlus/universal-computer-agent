@@ -6,7 +6,8 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ServerGarbageCollection>false</ServerGarbageCollection>
-    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <!-- Background GC (the default, P1.T10): a gen2 collection runs beside the threads instead of stopping the hook
+         thread for its whole length; capture buffers are pooled so few large-heap collections are triggered at all. -->
     <TieredPGO>true</TieredPGO>
   </PropertyGroup>
   <ItemGroup>
