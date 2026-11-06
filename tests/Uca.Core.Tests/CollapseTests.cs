@@ -122,12 +122,37 @@ public partial class CollapseTests
         Assert.True(folds > 200, $"the generator should exercise folding ({folds} folds)");
     }
 
-    [Fact]
-    public void SkeletonAccountsForEveryLine()
+    /// <summary>
+    /// Random geometry: children stacked inside their parent, now and then side by side, a zero-size wrapper or a list
+    /// covering most of it, so the skeleton picks a main content and trims it from the head.
+    /// </summary>
+    static void Lay(ElementNode n, Rect r, Random rnd)
     {
-        for (int seed = 1; seed <= 300; seed++)
+        n.Bounds = rnd.Next(15) == 0 ? default : r;
+        int k = n.Children.Count;
+        if (k == 0) return;
+        bool across = rnd.Next(4) == 0;
+        int span = across ? r.W : r.H, at = 0;
+        for (int i = 0; i < k; i++)
         {
-            var root = RandomTree(new Random(seed));
+            int size = i == k - 1 ? span - at : Math.Max(1, span * (rnd.Next(3) == 0 ? 3 : 1) / (k + 2));
+            size = Math.Max(1, Math.Min(size, span - at));
+            Lay(n.Children[i], across ? new Rect(r.X + at, r.Y, size, r.H) : new Rect(r.X, r.Y + at, r.W, size), rnd);
+            at = Math.Min(span - 1, at + size);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SkeletonAccountsForEveryLine(bool geometry)
+    {
+        int trims = 0;
+        for (int seed = 1; seed <= (geometry ? 2000 : 300); seed++)
+        {
+            var rnd = new Random(seed);
+            var root = RandomTree(rnd);
+            if (geometry) Lay(root, new Rect(0, 0, 1600, 1000), rnd);
             var full = Format.Tree(root, TemplateOnly());
             var o = new TreeOptions(MaxItems: 1 + seed % 40, TokenBudget: seed % 3 == 0 ? 0 : 60 + seed % 200);
             var (text, emitted, total) = Format.Tree(root, o);
@@ -148,7 +173,14 @@ public partial class CollapseTests
             // The focus is never folded away.
             foreach (var f in root.Descendants().Where(n => n.Has(ElementFlags.Focused) && full.Text.Contains($"e{n.Id} ")))
                 Assert.Contains($"e{f.Id} ", text);
+            // Every legend still explains a record shown below it.
+            for (int i = 0; i < lines.Length; i++)
+                if (lines[i].TrimStart().StartsWith(Legend))
+                    Assert.True(lines.Skip(i + 1).TakeWhile(l => Indent(l) >= Indent(lines[i]))
+                        .Any(l => Indent(l) == Indent(lines[i]) && RefsRx().IsMatch(l)), $"seed {seed}: orphan legend\n{text}");
+            if (text.Contains(" earlier folded (observe e")) trims++;
         }
+        if (geometry) Assert.True(trims > 100, $"the geometry should exercise trimming ({trims} trims)");
     }
 
     // ---- Corpus ----

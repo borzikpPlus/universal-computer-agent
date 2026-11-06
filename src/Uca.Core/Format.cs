@@ -369,7 +369,8 @@ public static class Format
     /// Over budget (more than MaxItems lines or TokenBudget tokens): fold whole containers that do not hold the focus to
     /// their header line until the view fits: the smallest single fold that is enough, else list-like ones first (most
     /// lines directly under them) with the container covering most of the window, the main content, last. The main content
-    /// never folds whole: its first records fold until the view fits, so a chat keeps its newest messages. Each folded line
+    /// never folds whole, nor does a container around it: its first records fold until the view fits, so a chat keeps its
+    /// newest messages. Each folded line
     /// says how many lines it hides and how to read them, so nothing disappears silently. Null when nothing needs
     /// folding, or when folding cannot bring the lines under MaxItems: plain paging applies then, and its offsets keep
     /// meaning the same lines. Over the token budget alone, the most it could fold is used.
@@ -422,9 +423,20 @@ public static class Format
         int mainAt = -1;
         if (candidates.Count > 0 && candidates.MaxBy(c => Area(c.Index)) is var main && Area(main.Index) > 0)
         {
+            // Inside a wrapper (a pane around the conversation and its sidebar, a page around its comments) the main
+            // content is the list that holds more lines directly and still covers a good part of it.
+            for (bool deeper = true; deeper;)
+            {
+                deeper = false;
+                var outer = main;
+                foreach (var c in candidates)
+                    if (c.Index > outer.Index && c.Index < end[outer.Index] && c.Direct > outer.Direct
+                        && Area(c.Index) * 4 >= Area(outer.Index) && (!deeper || Area(c.Index) > Area(main.Index)))
+                        (main, deeper) = (c, true);
+            }
             mainAt = main.Index;
-            // Lists inside the main content are part of it: they are trimmed with it, never folded whole first.
-            candidates.RemoveAll(c => c.Index >= mainAt && c.Index < end[mainAt]);
+            // Folding a container around the main content would hide it whole: those never fold.
+            candidates.RemoveAll(c => c.Index <= mainAt && end[c.Index] > mainAt);
             candidates.Add(main);
         }
 
@@ -479,18 +491,33 @@ public static class Format
         {
             for (int j = at + 1; j < end[at] && Over(count); j = end[j])
             {
-                if (lines[j].Node is null) continue; // a legend stays: the records kept below it still need it
+                if (lines[j].Node is null) continue; // a legend stays while records below it need it
                 if (end[j] - j - 1 >= MinFold && !folded.ContainsKey(j) && Fits(Span(j, end[j])))
                 {
                     TrimHead(j);
-                    if (!Over(count)) return;
+                    if (!Over(count)) break;
                 }
-                if (folded.ContainsKey(at)) tokens -= Note(at);
-                Hide(j, end[j]);
-                folded[at] = folded.GetValueOrDefault(at) + end[j] - j;
-                heads.Add(at);
-                tokens += Note(at);
+                HideRecord(at, j, end[j]);
             }
+            // A legend whose records all folded explains nothing any more.
+            for (int j = at + 1; j < end[at]; j = end[j])
+                if (lines[j].Node is null && !gone[j] && !Explains(j, end[at])) HideRecord(at, j, j + 1);
+        }
+
+        void HideRecord(int at, int from, int to)
+        {
+            if (folded.ContainsKey(at)) tokens -= Note(at);
+            Hide(from, to);
+            folded[at] = folded.GetValueOrDefault(at) + to - from;
+            heads.Add(at);
+            tokens += Note(at);
+        }
+
+        bool Explains(int legend, int to)
+        {
+            for (int k = legend + 1; k < to; k++)
+                if (!gone[k] && lines[k].Legend == lines[legend]) return true;
+            return false;
         }
 
         while (Over(count))
