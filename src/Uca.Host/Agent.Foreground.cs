@@ -413,6 +413,6 @@ public sealed partial class Agent
         // right after it would pass for the user's pick.
         long now = Environment.TickCount64, idle = Math.Min(now - Monitor.LastInputTick, now - Ui.Focus.LastSwitchTick);
         return new PresenceFacts(idle, Ui.Held.FirstHeld(), elevated, onDesktop,
-            onDesktop ? Windows.InputHelperVisible() : null);
+            onDesktop ? Windows.InputHelperVisible() : null, WindowService.Notification());
     }
 }

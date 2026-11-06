@@ -35,6 +35,32 @@ public class PresenceTests
         Assert.Contains("administrator", v.Reason);
     }
 
+    [Theory]
+    [InlineData(UserNotification.Busy)]
+    [InlineData(UserNotification.D3DFullScreen)]
+    [InlineData(UserNotification.Presentation)]
+    public void AFullScreenGameVideoOrSlideshowRefusesBursts(UserNotification n)
+    {
+        var v = Presence.Decide(Quiet with { Notification = n, IdleMs = 3_600_000 });
+        Assert.Equal((Admission.Refuse, ErrorCodes.UserBusy), (v.Admission, v.Code));
+        Assert.Contains("Background", v.Reason);
+    }
+
+    [Theory]
+    [InlineData(UserNotification.AcceptsNotifications)]
+    [InlineData(UserNotification.QuietTime)]
+    [InlineData(UserNotification.App)]
+    [InlineData(UserNotification.Unknown)]
+    public void OrdinaryNotificationStatesAdmit(UserNotification n) =>
+        Assert.Equal(Admission.Admit, Presence.Decide(Quiet with { Notification = n }).Admission);
+
+    [Fact]
+    public void AScreenSaverIsWaitedFor()
+    {
+        var v = Presence.Decide(Quiet with { Notification = UserNotification.NotPresent });
+        Assert.Equal((Admission.Wait, ErrorCodes.UserActive), (v.Admission, v.Code));
+    }
+
     [Fact]
     public void ALockedOrSecureDesktopIsWaitedFor()
     {

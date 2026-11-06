@@ -404,6 +404,22 @@ public sealed class WindowService
 
     public static bool ButtonsSwapped() => GetSystemMetrics(SM_SWAPBUTTON) != 0;
 
+    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+    static long _notifAt = long.MinValue;
+    static int _notif = (int)UserNotification.AcceptsNotifications;
+
+    /// <summary>A full-screen game, video or presentation, or a screen saver (SHQueryUserNotificationState, cached 1 s).</summary>
+    public static UserNotification Notification()
+    {
+        long now = Environment.TickCount64;
+        if (now - Volatile.Read(ref _notifAt) >= 1000)
+        {
+            Volatile.Write(ref _notif, SHQueryUserNotificationState(out int s) == 0 ? s : (int)UserNotification.Unknown);
+            Volatile.Write(ref _notifAt, now);
+        }
+        return (UserNotification)Volatile.Read(ref _notif);
+    }
+
     /// <summary>
     /// A visible, uncloaked window through which the user enters text (on-screen or touch keyboard, voice typing, IME
     /// candidates), named by <see cref="Presence.InputHelperName"/>; null when there is none.

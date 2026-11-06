@@ -26,7 +26,26 @@ public readonly record struct PresenceVerdict(Admission Admission, string? Code,
 /// <param name="ElevatedForeground">An administrator window is in front: the hooks cannot see the input going to it.</param>
 /// <param name="OnInputDesktop">The default desktop takes input (false: locked, UAC prompt, Ctrl+Alt+Del screen).</param>
 /// <param name="InputHelper">A visible on-screen keyboard, touch keyboard, voice typing or IME candidate window, or null.</param>
-public readonly record struct PresenceFacts(long IdleMs, string? Held, bool ElevatedForeground, bool OnInputDesktop, string? InputHelper);
+/// <param name="Notification">SHQueryUserNotificationState: a full-screen game, video or presentation, a screen saver.</param>
+public readonly record struct PresenceFacts(long IdleMs, string? Held, bool ElevatedForeground, bool OnInputDesktop, string? InputHelper,
+    UserNotification Notification = UserNotification.AcceptsNotifications);
+
+/// <summary>QUERY_USER_NOTIFICATION_STATE values.</summary>
+public enum UserNotification
+{
+    Unknown = 0,
+    /// <summary>A screen saver runs, the session is locked or switched away.</summary>
+    NotPresent = 1,
+    /// <summary>A full-screen app is in front (a borderless game, a video, a browser in F11).</summary>
+    Busy = 2,
+    /// <summary>A Direct3D exclusive full-screen app (a game): it minimizes when it loses the focus.</summary>
+    D3DFullScreen = 3,
+    /// <summary>Presentation Settings are on (a slideshow).</summary>
+    Presentation = 4,
+    AcceptsNotifications = 5,
+    QuietTime = 6,
+    App = 7,
+}
 
 /// <summary>
 /// Burst admission without trusting the hooks blindly. The hooks miss input to elevated windows and to the secure
@@ -49,6 +68,12 @@ public static class Presence
     {
         // Locked or on a secure desktop: SendInput cannot reach anything, and the user may be typing a password there.
         if (!f.OnInputDesktop) return Wait("the screen was locked or on a secure desktop (UAC, Ctrl+Alt+Del)");
+        // Injected input would end the screen saver: the user is away, nothing to collide with, but nothing to show them.
+        if (f.Notification == UserNotification.NotPresent) return Wait("the screen saver was on or the session was away");
+        // Taking the focus would pull a game out of full screen or stop a slideshow; background actions still work.
+        if (f.Notification is UserNotification.Busy or UserNotification.D3DFullScreen or UserNotification.Presentation)
+            return new(Admission.Refuse, ErrorCodes.UserBusy,
+                $"the user is in a full-screen {(f.Notification == UserNotification.Presentation ? "presentation" : "app (a game or video)")}: this step needs the real keyboard/mouse and would pull it out. Background (pattern) actions still work; retry later or ask them");
         if (f.InputHelper is { } h)
             return new(Admission.Refuse, ErrorCodes.UserBusy,
                 $"the user is typing through the {h}: UCA's keys would mix with theirs. Wait until it is closed or ask them");
