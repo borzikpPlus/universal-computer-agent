@@ -65,7 +65,16 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         if (inputs.Length == 0) return;
         if (SendInput((uint)inputs.Length, inputs, InputSize) == 0)
             throw new UcaException(ErrorCodes.ActionFailed, $"SendInput failed (err {Marshal.GetLastWin32Error()}); secure desktop or UIPI?");
+        Volatile.Write(ref _lastSend, Environment.TickCount64);
     }
+
+    static long _lastSend;
+
+    /// <summary>
+    /// UCA's own input is newer than the user's last: the foreground right is UCA's, so a plain SetForegroundWindow
+    /// works (otherwise it is refused and flashes the taskbar).
+    /// </summary>
+    public bool OwnsLastInput => Volatile.Read(ref _lastSend) is var t && t != 0 && t > monitor.LastInputTick;
 
     static INPUT Key(ushort vk, bool up, bool extended = false) => new()
     {

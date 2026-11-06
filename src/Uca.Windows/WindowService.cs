@@ -479,15 +479,19 @@ public sealed class WindowService
     {
         if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
         if (IsForeground(h)) return ActivationPath.None;
-        SetForegroundWindow(h);
-        if (WaitForeground(h, 60)) return ActivationPath.Plain;
-        StopFlash(h); // the refusal started a taskbar flash the user would see
+        var (plain, alt) = ActivationPlan.Choose(input.OwnsLastInput, ModifierDown());
+        if (plain)
+        {
+            SetForegroundWindow(h);
+            if (WaitForeground(h, 60)) return ActivationPath.Plain;
+            StopFlash(h); // the refusal started a taskbar flash the user would see
+        }
 
         // Holding Alt lifts the foreground lock (same mechanism Alt+Tab relies on). A lone Alt tap, though, puts the
         // window that gets its release into menu mode (Save As dialog: the next Enter opens the address bar instead
         // of saving). An unassigned key between down and up masks it (AutoHotkey's menu-mask key). Not when the user
-        // already holds Alt: then their own press is the one in effect.
-        if (!InputService.IsDown(0x12))
+        // already holds Alt (their own press is the one in effect), nor while they hold Shift, Ctrl or Win.
+        if (alt)
         {
             input.KeyDownUp(0x12, down: true);
             try
@@ -512,6 +516,9 @@ public sealed class WindowService
         StopFlash(h);
         return WaitForeground(h, 250) ? ActivationPath.Attach : ActivationPath.Fail;
     }
+
+    static bool ModifierDown() =>
+        InputService.IsDown(0x10) || InputService.IsDown(0x11) || InputService.IsDown(0x12) || InputService.IsDown(0x5B) || InputService.IsDown(0x5C);
 
     /// <summary>Unassigned virtual key (0xE8): pressing it means nothing to any app, but it breaks a lone Alt tap.</summary>
     const ushort MenuMaskKey = 0xE8;
