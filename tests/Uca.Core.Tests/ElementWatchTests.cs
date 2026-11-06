@@ -117,6 +117,23 @@ public class ElementWatchTests
     }
 
     [Fact]
+    public void PageSettlesOnItsDomSignals()
+    {
+        long acted = 10_000;
+        // No change reported since the action: the 150 ms floor.
+        Assert.Equal(150, SettleClock.PageRemaining(acted, acted, lastSignal: 0));
+        Assert.Equal(0, SettleClock.PageRemaining(acted, acted + 150, acted - 1));
+        // A page re-rendering signals at most every 150 ms: 140 ms after its last signal it is not quiet yet.
+        Assert.Equal(60, SettleClock.PageRemaining(acted, acted + 160, acted + 20));
+        Assert.Equal(0, SettleClock.PageRemaining(acted, acted + 220, acted + 20));
+        // The next signal (170) keeps it on, until 200 ms after it.
+        Assert.Equal(110, SettleClock.PageRemaining(acted, acted + 260, acted + 170));
+        // Changing all along: 600 ms at most.
+        Assert.Equal(20, SettleClock.PageRemaining(acted, acted + 580, acted + 570));
+        Assert.Equal(0, SettleClock.PageRemaining(acted, acted + 600, acted + 590));
+    }
+
+    [Fact]
     public void AStreamBeforeTheActionAndOtherWindowsDoNotCount()
     {
         Assert.True(SettleClock.Streaming(signalBefore: 9_950, actStart: 10_000)); // events 50 ms before: a stream

@@ -132,9 +132,29 @@ public sealed partial class Agent
         return n == 0 ? "" : $" items (refs of {info.Id}):\n" + Format.Untrusted("ui", lines.ToString());
     }
 
+    /// <summary>
+    /// Lets a page react to the action before its effects are read, like a window on its element events (P1.T7): its
+    /// DOM watch (P3.T10b) reports each change, so the read waits <see cref="SettleClock.PlainMs"/>, then for as long
+    /// as the page keeps changing (an SPA rendering what it fetched) until it is quiet, at most 600 ms
+    /// (<see cref="SettleClock.PageRemaining"/>). A page that does not answer the watch: the fixed 250 ms it always had.
+    /// </summary>
+    async Task SettleTab(int tab, CancellationToken ct)
+    {
+        var doc = await PageWatch(tab, on: true);
+        if (doc is null) { await Task.Delay(250, ct); return; }
+        long acted = Environment.TickCount64;
+        try
+        {
+            int wait;
+            while ((wait = SettleClock.PageRemaining(acted, Environment.TickCount64, Browser.LastDomIn(tab))) > 0)
+                await Task.Delay(Math.Min(wait, 25), ct);
+        }
+        finally { _ = PageWatch(tab, on: false, doc); }
+    }
+
     async Task<string> TabEffects(Session s, int tab, CancellationToken ct)
     {
-        await Task.Delay(250, ct); // SPA re-render
+        if (!s.ExpectNav) await SettleTab(tab, ct);
         TabInfo info;
         try { info = Browser.Tab(tab); }
         catch (UcaException) { return ""; } // tab closed by the action

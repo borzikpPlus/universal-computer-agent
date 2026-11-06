@@ -49,6 +49,16 @@ public sealed class BrowserHub
     /// <summary>Completes on the next DOM change a watched tab reports (P3.T10b): waits on tabs check again then.</summary>
     public Task NextDom { get { lock (_lock) return _dom.Task; } }
 
+    /// <summary>When each watched tab's page last reported a DOM change (TickCount64), by connection and tab id.</summary>
+    readonly ConcurrentDictionary<(int Conn, int Tab), long> _domAt = new();
+
+    /// <summary>The last DOM change tN's page reported while watched; 0 when none (or tN is gone).</summary>
+    public long LastDomIn(int tabRef)
+    {
+        lock (_lock)
+            return _tabsByRef.TryGetValue(tabRef, out var v) && _conns.Contains(v.Conn) ? _domAt.GetValueOrDefault((v.Conn.Serial, v.TabId)) : 0;
+    }
+
     void SignalDom()
     {
         TaskCompletionSource old;
@@ -159,6 +169,7 @@ public sealed class BrowserHub
                     case "dom":
                         if (!c.DomSeen) Log.Write($"first DOM signal from {c.Browser}"); // the watch path works end to end
                         c.DomSeen = true;
+                        if (A.Int(m, "tabId") is int domTab) _domAt[(c.Serial, domTab)] = Environment.TickCount64;
                         SignalDom();
                         break;
                     case "tabs":
@@ -172,6 +183,7 @@ public sealed class BrowserHub
         catch (Exception ex) when (ex is IOException or OperationCanceledException or JsonException) { }
         finally
         {
+            foreach (var k in _domAt.Keys.Where(k => k.Conn == c.Serial).ToList()) _domAt.TryRemove(k, out _);
             lock (_lock)
             {
                 _conns.Remove(c);

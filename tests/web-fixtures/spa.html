@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>UCA SPA fixture</title>
+<button id="load" onclick="load()">Load</button>
+<ul id="list"></ul>
+<script>
+  // Renders in two steps after the click, like an SPA fetching: "Loading…" at 100 ms, the result at 250 ms. An action's
+  // effects must wait for the second step (the page keeps changing), not stop at a fixed delay.
+  function load() {
+    const list = document.getElementById('list');
+    setTimeout(() => { list.innerHTML = '<li>Loading…</li>'; }, 100);
+    setTimeout(() => { list.innerHTML = '<li><a href="#r">Loaded item</a></li>'; }, 250);
+  }
+</script>

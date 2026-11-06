@@ -76,4 +76,13 @@ if [ -n "$TL" ]; then
   "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"close\",\"target\":\"$TL\"}" >/dev/null
 else fails+=("tab open late.html"); fi
 
+# Tab effects settle on the page's DOM signals: a result rendered 250 ms after the click is in the act's answer.
+TS="$(open_tab "$BASE/spa.html")"
+if [ -n "$TS" ]; then
+  "$U" dev mcp observe "{\"target\":\"$TS\"}" >/dev/null # the baseline the effects diff against
+  CL="$("$U" dev mcp act "{\"action\":\"click\",\"target\":\"$TS\",\"query\":{\"role\":\"button\",\"name\":\"Load\"}}")"
+  grep -q 'Loaded item' <<<"$CL" || { echo "$CL" | head -8; fails+=("the click's effects in $TS miss what the page rendered 250 ms later"); }
+  "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"close\",\"target\":\"$TS\"}" >/dev/null
+else fails+=("tab open spa.html"); fi
+
 if [ ${#fails[@]} -eq 0 ]; then echo "E2E BRIDGE OK"; else printf 'E2E BRIDGE FAIL: %s\n' "${fails[@]}"; fi

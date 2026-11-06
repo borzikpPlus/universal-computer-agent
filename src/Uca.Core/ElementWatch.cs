@@ -166,6 +166,25 @@ public static class SettleClock
         return (int)Math.Max(floor, quiet >= QuietMs ? 0 : Math.Min(QuietMs - quiet, CapMs - elapsed));
     }
 
+    /// <summary>
+    /// A page's DOM watch (content.js) reports changes coalesced per 150 ms: a page that keeps changing goes quiet
+    /// that long between its signals, so its quiet must be longer.
+    /// </summary>
+    public const int PageQuietMs = 200;
+
+    /// <summary>
+    /// <see cref="Remaining"/> for a page watched from the action on (P3.T10b): its DOM signals instead of element
+    /// events, quiet <see cref="PageQuietMs"/>. No signal since the action: the floor, as for a window.
+    /// </summary>
+    public static int PageRemaining(long actedAt, long now, long lastSignal)
+    {
+        long elapsed = now - actedAt;
+        long floor = Math.Max(0, PlainMs - elapsed);
+        if (elapsed >= CapMs || lastSignal < actedAt) return (int)floor;
+        long quiet = now - lastSignal;
+        return (int)Math.Max(floor, quiet >= PageQuietMs ? 0 : Math.Min(PageQuietMs - quiet, CapMs - elapsed));
+    }
+
     /// <summary>The window's events were streaming right before the action: they cannot tell its effects.</summary>
     public static bool Streaming(long signalBefore, long actStart) => signalBefore >= actStart - QuietMs;
 }
