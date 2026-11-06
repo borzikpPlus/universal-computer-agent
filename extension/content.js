@@ -455,11 +455,13 @@
           el = inner;
           if (editorBody) break;
         }
-        if (!el || el === document.body || el === document.documentElement) return { role: null, name: null, has: document.hasFocus() };
+        // vis: Chromium drops real input to a page it counts as hidden (a window wholly covered by another).
+        const vis = document.visibilityState;
+        if (!el || el === document.body || el === document.documentElement) return { role: null, name: null, has: document.hasFocus(), vis };
         const role = roleOf(el) ?? el.tagName.toLowerCase();
         // value: what an Enter would send from there, for the confirmation dialog; never a secret's.
         return { id: idOf(el), role, name: nameOf(el, role), pwd: secret(el), has: document.hasFocus(), submit: submitOf(el),
-                 value: secret(el) ? "" : clip(valueOf(el, role), 200) };
+                 value: secret(el) ? "" : clip(valueOf(el, role), 200), vis };
       }
     }
     return { error: "unknown op " + op };

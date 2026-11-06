@@ -7,9 +7,10 @@
 <form id="pay" onsubmit="event.preventDefault(); log.insertAdjacentHTML('beforeend', '<li>paid</li>')">
   <input aria-label="Amount"> <button type="submit">Pay now</button>
 </form>
+<p id="trace"></p>
 <script>
   // A composer that sends on a real Enter only, like a messenger (P3.T10c): a synthetic keydown is ignored.
-  const box = document.getElementById('box'), log = document.getElementById('log');
+  const box = document.getElementById('box'), log = document.getElementById('log'), trace = document.getElementById('trace');
   box.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || e.shiftKey) return;
     e.preventDefault();
@@ -18,4 +19,13 @@
     log.appendChild(li);
     if (e.isTrusted) box.value = '';
   });
+  // For a failed run: every key the page got (trusted or not, on what), focus changes and how often it loaded.
+  const note = (s) => { trace.textContent += ' | ' + s; };
+  const loads = +(sessionStorage.getItem('loads') ?? 0) + 1;
+  sessionStorage.setItem('loads', loads);
+  note('load ' + loads);
+  addEventListener('keydown', (e) => note(`key ${e.key} ${e.isTrusted ? 'trusted' : 'synthetic'} on ${e.target.tagName}`), true);
+  addEventListener('focus', () => note('window focus'));
+  addEventListener('blur', () => note('window blur'));
+  document.addEventListener('visibilitychange', () => note('visibility ' + document.visibilityState));
 </script>

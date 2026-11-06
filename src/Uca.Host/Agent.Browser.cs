@@ -366,7 +366,8 @@ public sealed partial class Agent
                     // tab's own window could not be found or did not come up.
                     if (await BringBrowserWindow(tab) is not { } bw || WindowService.Foreground() != (nint)bw.Handle)
                         throw new UcaException(ErrorCodes.FocusLost, $"could not bring the {tab.Browser} window of {tab.Ref} to the front; nothing was typed", retryable: true);
-                    if (elem is int kid) await Browser.Page(r.ScopeId, "act", new { id = kid, action = "focus" }, ct, BurstPageMs);
+                    if (elem is int kid) await PageInBurst(r.ScopeId, "act", new { id = kid, action = "focus" }, ct);
+                    await ShowPageForInput(tab, r.ScopeId, (nint)bw.Handle, ct);
                     if (risk == Risk.R3)
                     {
                         // Approved on what the page had focused: activating the tab may have moved it (unreadable: changed).
@@ -426,6 +427,7 @@ public sealed partial class Agent
             {
                 var p = await TrustedPoint(r.ScopeId, tab, e, ct);
                 BeforeMouse(p.Hwnd); // the real cursor: the browser must really be in front under it, not behind the user's window
+                await ShowPageForInput(tab, r.ScopeId, p.Hwnd, ct); // and the page shown again, or the browser drops the click
                 switch (action)
                 {
                     case "hover": Input.Move(p.X, p.Y); break;
@@ -456,6 +458,32 @@ public sealed partial class Agent
     /// <summary>Page calls inside a keyboard burst: short, so a page that hangs never holds the user's input for long.</summary>
     const int BurstPageMs = 2000;
 
+    /// <summary>A page call inside a burst: short, and the user's input stays held across its round trip (up to the shield's cap).</summary>
+    async Task<JsonElement> PageInBurst(int tabRef, string op, object args, CancellationToken ct)
+    {
+        var res = await Browser.Page(tabRef, op, args, ct, BurstPageMs);
+        Ui.ShieldHeartbeat();
+        return res;
+    }
+
+    /// <summary>
+    /// Chromium drops real keys and clicks to a page it counts as hidden, and a browser window wholly covered by the
+    /// user's pinned window is one (its occlusion tracking): the keys of a burst behind it never arrive. Before real
+    /// input, such a page's window comes in front for the burst's moment, as for a real click (unpinned, the user's
+    /// mouse held too), until the page says it is shown. An older extension does not say: the input goes as before.
+    /// </summary>
+    async Task ShowPageForInput(TabInfo tab, int tabRef, nint window, CancellationToken ct)
+    {
+        if (A.Str(await PageInBurst(tabRef, "focused", new { }, ct), "vis") != "hidden") return;
+        BeforeMouse(window);
+        for (int i = 0; i < 15; i++)
+        {
+            await Task.Delay(40, ct);
+            if (A.Str(await PageInBurst(tabRef, "focused", new { }, ct), "vis") != "hidden") return;
+        }
+        throw new UcaException(ErrorCodes.FocusLost, $"the page of {tab.Ref} stays hidden behind other windows, where the browser drops real input; nothing was sent", retryable: true);
+    }
+
     /// <summary>
     /// type with "\n" into a page element (P3.T10c): the text goes in through the page as without it, each Enter as a
     /// real key in one keyboard burst behind the user's window (it stays on top), into the element focused again by
@@ -467,12 +495,7 @@ public sealed partial class Agent
         int tabRef = int.Parse(tab.Ref[1..]);
         var parts = text.Replace("\r", "").Split('\n');
         int pressed = 0, typed = 0;
-        async Task<JsonElement> Page(string op, object args)
-        {
-            var res = await Browser.Page(tabRef, op, args, ct, BurstPageMs);
-            Ui.ShieldHeartbeat(); // the user's input stays held across the page's round trips (up to the shield's cap)
-            return res;
-        }
+        Task<JsonElement> Page(string op, object args) => PageInBurst(tabRef, op, args, ct);
         try
         {
             await InTabBurst(tab, async () =>
@@ -480,6 +503,7 @@ public sealed partial class Agent
                 await Browser.TabCall(tabRef, "tabs.activate", null, 5000, ct);
                 if (await BringBrowserWindow(tab) is not { } bw || WindowService.Foreground() != (nint)bw.Handle)
                     throw new UcaException(ErrorCodes.FocusLost, $"could not bring the {tab.Browser} window of {tab.Ref} to the front; nothing was typed", retryable: true);
+                await ShowPageForInput(tab, tabRef, (nint)bw.Handle, ct);
                 for (int i = 0; i < parts.Length; i++)
                 {
                     if (parts[i].Length > 0 || i == 0 && clear)

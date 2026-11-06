@@ -47,6 +47,7 @@ async () => {
   check(pw.pwd === true && pw.value === '' && pw.submit === 'Отправить', 'a password field: no value, the form\'s button');
   document.getElementById('email').focus();
   check(u('focused', {}).submit === 'Отправить', 'focused: the default button of the focused field');
+  check(u('focused', {}).vis === document.visibilityState, 'focused: whether the page is shown (the browser drops input to a hidden one)');
   // P3.T10b watch: changes signal within 150 ms (several coalesce into one), nothing once unwatched, counted per wait.
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const signals = [];
