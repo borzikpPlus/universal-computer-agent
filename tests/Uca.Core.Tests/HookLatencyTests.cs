@@ -109,6 +109,20 @@ public class LatencyMeterTests
     }
 
     [Fact]
+    public void EveryMeterHasItsOwnCounter()
+    {
+        // UCA's own part of a callback and the whole callback (other software's hooks inside CallNextHookEx) apart.
+        var m = new LatencyMeters(10_000_000);
+        m.Note(LatencyMeter.Own, 0, 2_000);       // 200 µs
+        m.Note(LatencyMeter.Callback, 0, 40_000); // 4 ms: the hooks after UCA's took the rest
+        var r = m.Read();
+        Assert.Equal(Enum.GetValues<LatencyMeter>().Length, r.Length);
+        Assert.Equal(200, r[(int)LatencyMeter.Own].MaxUs);
+        Assert.Equal(4_000, r[(int)LatencyMeter.Callback].MaxUs);
+        Assert.Equal(LatencyMeter.Callback, Assert.Single(m.Slow.Drain().Items).Meter); // only the 4 ms one is slow
+    }
+
+    [Fact]
     public void LargeStampsConvertWithoutOverflow()
     {
         var m = new LatencyMeters(10_000_000);
@@ -179,7 +193,7 @@ public class HookLatencyLedgerTests
 {
     const long S = 1_000_000, M = 60 * S;
 
-    static LatencyReading[] Zero() => [LatencyReading.Empty, LatencyReading.Empty, LatencyReading.Empty];
+    static LatencyReading[] Zero() => [.. Enum.GetValues<LatencyMeter>().Select(_ => LatencyReading.Empty)];
 
     [Fact]
     public void KeysAreFrozenAndInOrder()
@@ -190,6 +204,7 @@ public class HookLatencyLedgerTests
             "cb_n", "cb_p50_us", "cb_p99_us", "cb_max_us", "cb_hist", "cb_slow", "cb_slow_gc",
             "pump_n", "pump_p50_us", "pump_p99_us", "pump_max_us", "pump_hist", "pump_slow", "pump_slow_gc",
             "e2e_n", "e2e_p50_us", "e2e_p99_us", "e2e_max_us", "e2e_hist", "e2e_slow", "e2e_slow_gc",
+            "own_n", "own_p50_us", "own_p99_us", "own_max_us", "own_hist", "own_slow", "own_slow_gc",
             "slow_lost", "gc_spans", "gc_offset_us",
         }, HookLatencyLedger.Keys);
         var l = new HookLatencyLedger(Zero(), 0, false);

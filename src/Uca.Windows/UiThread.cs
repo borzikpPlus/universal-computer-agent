@@ -559,24 +559,32 @@ public sealed class UiThread : IDisposable
         Focus.OnClick(root, UserFocusTracker.IsShellSurface(new ReadOnlySpan<char>(cls, Math.Max(0, n))));
     }
 
-    // Entry to exit by QPC, around everything the hook does (CallNextHookEx included: Windows waits for all of it).
+    // Entry to exit by QPC, around everything the hook does (CallNextHookEx included: Windows waits for all of it), and
+    // UCA's own part alone: the hooks installed before UCA's run inside CallNextHookEx.
     nint MouseHook(int code, nint wParam, nint lParam)
     {
         long t0 = Stopwatch.GetTimestamp();
-        var r = MouseHookCore(code, wParam, lParam, t0);
-        Latency.Note(LatencyMeter.Callback, t0, Stopwatch.GetTimestamp());
-        return r;
+        return Chain(MouseHookCore(code, wParam, lParam, t0), t0, code, wParam, lParam);
     }
 
     nint KeyboardHook(int code, nint wParam, nint lParam)
     {
         long t0 = Stopwatch.GetTimestamp();
-        var r = KeyboardHookCore(code, wParam, lParam);
+        return Chain(KeyboardHookCore(code, wParam, lParam), t0, code, wParam, lParam);
+    }
+
+    /// <param name="own">The hook's own answer (held or swallowed), or null: pass the event on.</param>
+    nint Chain(nint? own, long t0, int code, nint wParam, nint lParam)
+    {
+        long t1 = Stopwatch.GetTimestamp();
+        Latency.Note(LatencyMeter.Own, t0, t1);
+        var r = own ?? CallNextHookEx(0, code, wParam, lParam);
         Latency.Note(LatencyMeter.Callback, t0, Stopwatch.GetTimestamp());
         return r;
     }
 
-    unsafe nint MouseHookCore(int code, nint wParam, nint lParam, long entry)
+    /// <returns>1 when held or swallowed; null to pass the event on.</returns>
+    unsafe nint? MouseHookCore(int code, nint wParam, nint lParam, long entry)
     {
         _mouseCalls++;
         if (code >= 0)
@@ -622,10 +630,10 @@ public sealed class UiThread : IDisposable
                 }
             }
         }
-        return CallNextHookEx(0, code, wParam, lParam);
+        return null;
     }
 
-    unsafe nint KeyboardHookCore(int code, nint wParam, nint lParam)
+    unsafe nint? KeyboardHookCore(int code, nint wParam, nint lParam)
     {
         _kbdCalls++;
         if (code >= 0)
@@ -644,7 +652,7 @@ public sealed class UiThread : IDisposable
                     return 1;
                 case ShieldDecision.Abort:
                     _monitor.MarkInput();
-                    return CallNextHookEx(0, code, wParam, lParam);
+                    return null;
                 case ShieldDecision.AbortSwallowed: // a burst's Esc stops UCA only: neither the target nor the user's window sees it
                     _monitor.MarkInput();
                     return 1;
@@ -660,7 +668,7 @@ public sealed class UiThread : IDisposable
                 if (down) _monitor.MarkKey();
             }
         }
-        return CallNextHookEx(0, code, wParam, lParam);
+        return null;
     }
     void OnWinEvent(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {

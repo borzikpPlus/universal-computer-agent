@@ -6,13 +6,16 @@ namespace Uca.Core;
 /// </summary>
 public enum LatencyMeter : byte
 {
-    /// <summary>Hook callback entry to exit: UCA's own work while Windows waits on it.</summary>
+    /// <summary>Hook callback entry to exit, CallNextHookEx included: what Windows waits for. The hooks installed before
+    /// UCA's (other software's) run inside that call, synchronously.</summary>
     Callback,
     /// <summary>A message posted to the hook thread to when its pump handles it. Also catches what the callback cannot
     /// see: a thread held at the native-to-managed transition (a GC pause) delays the callback before it starts.</summary>
     Pump,
     /// <summary>SendInput of a QPC-stamped test event to its arrival in the hook (fixture mode only).</summary>
     EndToEnd,
+    /// <summary>UCA's own part of <see cref="Callback"/>: entry until CallNextHookEx (or the hold/swallow return).</summary>
+    Own,
 }
 
 /// <summary>
@@ -133,7 +136,7 @@ public sealed class SlowSampleRing
 /// <summary>The hook thread's meters: QPC stamps in, µs samples out, slow ones also kept with their span.</summary>
 public sealed class LatencyMeters(long frequency)
 {
-    readonly LatencyCounter[] _counters = [new(), new(), new()];
+    readonly LatencyCounter[] _counters = [new(), new(), new(), new()];
     public SlowSampleRing Slow { get; } = new();
     public long Frequency { get; } = frequency;
 
@@ -152,7 +155,7 @@ public sealed class LatencyMeters(long frequency)
     /// <summary>A QPC stamp in µs without overflow (stamp × 10⁶ would overflow after about 11 days at 10 MHz).</summary>
     public long ToUs(long stamp) => stamp / Frequency * 1_000_000 + stamp % Frequency * 1_000_000 / Frequency;
 
-    public LatencyReading[] Read() => [_counters[0].Read(), _counters[1].Read(), _counters[2].Read()];
+    public LatencyReading[] Read() => [.. _counters.Select(c => c.Read())];
 }
 
 /// <summary>
@@ -198,7 +201,7 @@ public sealed class HookLatencyLedger
     /// <summary>Slow samples waiting to be judged; past it the oldest are judged without waiting.</summary>
     public const int MaxPending = 1024;
 
-    static readonly string[] Prefix = ["cb", "pump", "e2e"];
+    static readonly string[] Prefix = ["cb", "pump", "e2e", "own"];
 
     /// <summary>Every key <see cref="Tick"/> writes, in order: the journal schema, kept stable for the report.</summary>
     public static readonly string[] Keys = BuildKeys();
@@ -214,8 +217,8 @@ public sealed class HookLatencyLedger
 
     readonly bool _fixture;
     LatencyReading[] _prev;
-    readonly LatencyReading[] _window = [LatencyReading.Empty, LatencyReading.Empty, LatencyReading.Empty];
-    readonly long[] _slow = new long[3], _slowGc = new long[3];
+    readonly LatencyReading[] _window = [.. Prefix.Select(_ => LatencyReading.Empty)];
+    readonly long[] _slow = new long[Prefix.Length], _slowGc = new long[Prefix.Length];
     readonly List<SlowSample> _pending = [];
     readonly List<PauseSpan> _pauses = [];
     long _startUs, _lost, _spans;

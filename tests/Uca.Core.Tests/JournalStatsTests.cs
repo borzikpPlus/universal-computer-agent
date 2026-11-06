@@ -139,7 +139,7 @@ public class JournalStatsTests
             L("\"kind\":\"focus_guard\",\"app\":\"x\",\"back\":true"),
             L("\"kind\":\"focus_guard\",\"app\":\"x\",\"back\":false"),
             L("\"kind\":\"launch\",\"app\":\"notepad\",\"ms\":900,\"tookFocus\":true,\"front\":false"),
-            L("\"kind\":\"hook_lat\",\"cb_n\":10,\"cb_p99_us\":800,\"e2e_n\":0,\"e2e_p99_us\":0"),
+            L("\"kind\":\"hook_lat\",\"cb_n\":10,\"cb_p99_us\":800,\"e2e_n\":0,\"e2e_p99_us\":0,\"own_n\":10,\"own_p99_us\":100"),
             L("\"kind\":\"hook_lat\",\"cb_n\":5,\"cb_p99_us\":4000"),
             L("\"kind\":\"hook_lat\",\"cb_n\":0,\"cb_p99_us\":0"), // a window without input
             L("\"kind\":\"res\",\"gc_pause_max_us\":1200"),
@@ -151,6 +151,7 @@ public class JournalStatsTests
         Assert.Contains("перехватов фокуса удержано 2, фокус возвращён 1", r);
         Assert.Contains("запусков 1: забрали фокус 1, впереди 0, p50 900 мс", r);
         Assert.Contains("хук, колбэк p99: медиана окон 800 мкс, худшее 4000 мкс (окон 2)", r);
+        Assert.Contains("хук, своя часть колбэка (без чужих хуков после UCA) p99: медиана окон 100 мкс, худшее 100 мкс (окон 1)", r);
         Assert.DoesNotContain("сквозная", r); // no fixture measured it
         Assert.Contains("пауза GC max 1200 мкс", r);
     }

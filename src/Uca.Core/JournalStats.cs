@@ -149,7 +149,7 @@ public static class JournalStats
         // The hook callback's own time in every window that had input; end to end only where a fixture measured it.
         List<double> HookP99(string m) => Sorted(all.Where(e => e.Kind == "hook_lat" && e.Num(m + "_n") > 0).Select(e => e.Num(m + "_p99_us")));
         var gc = Sorted(all.Where(e => e.Kind == "res").Select(e => e.Num("gc_pause_max_us")));
-        foreach (var (m, what) in new[] { ("cb", "колбэк"), ("e2e", "сквозная") })
+        foreach (var (m, what) in new[] { ("cb", "колбэк"), ("own", "своя часть колбэка (без чужих хуков после UCA)"), ("e2e", "сквозная") })
             if (HookP99(m) is { Count: > 0 } hook)
                 sb.Append($"  хук, {what} p99: медиана окон {N(Pct(hook, 50))} мкс, худшее {N(hook[^1])} мкс (окон {hook.Count})\n");
         if (gc.Count > 0) sb.Append($"  пауза GC max {N(gc[^1])} мкс\n");
