@@ -39,6 +39,8 @@ public sealed class UserFocusTracker(Func<long>? clock = null)
     int _pendingPid;
     // _switchTick: when the last gesture was made; _switchUntil: until when it may adopt a window UCA did not act on.
     long _switchTick = Never, _switchUntil = Never, _inputTick = Never;
+    // The user's last click or command key (Enter, an F-key, a Ctrl/Alt/Win chord): input that may open a window.
+    long _commandTick = Never;
     bool _alt, _ctrl, _altTab, _win, _winCombo;
 
     public long UserWindow => Volatile.Read(ref _user);
@@ -105,7 +107,7 @@ public sealed class UserFocusTracker(Func<long>? clock = null)
         lock (_lock)
         {
             long now = _clock();
-            _inputTick = now;
+            _inputTick = _commandTick = now;
             _clickRoot = root;
             if (shell) Gesture(now);
             // The window came first, the click into it second (a dialog popped up, the user clicked in it).
@@ -137,6 +139,7 @@ public sealed class UserFocusTracker(Func<long>? clock = null)
             if (!down) return;
             if (_win && vk is not (0x5B or 0x5C)) _winCombo = true;
             _inputTick = now;
+            if (IsCommand(vk)) _commandTick = now;
             // A window that came up by itself and the user is now typing into: theirs, unless UCA just acted on it
             // (then the keys may be the user's while UCA's target sits in front by mistake).
             if (_pending != 0 && !ActedRecently(_pendingPid, now)) Adopt(_pending);
@@ -164,6 +167,38 @@ public sealed class UserFocusTracker(Func<long>? clock = null)
             return FocusAdoption.NotAdopted;
         }
     }
+
+    /// <summary>
+    /// A foreground just judged <see cref="FocusAdoption.NotAdopted"/> that UCA caused, for the focus guard to hand the
+    /// user's window back: a process UCA acted on within <see cref="ActedMs"/>, no burst running (a burst gives the focus
+    /// back itself), and no click or command key of the user's within <see cref="TimingMs"/> that could have opened it
+    /// (a hotkey, Enter on a link: theirs, however UCA-like it looks). Plain typing does not count: those are the keys
+    /// that must not land in a window that came up by itself.
+    /// </summary>
+    /// <param name="ownDialog">A dialog owned by a window of its own process while the user works in another process
+    /// (Save As of the target): no click or key in their own window opens it, so their input before it does not count.</param>
+    public bool Stolen(long hwnd, int pid, bool ownDialog = false)
+    {
+        lock (_lock)
+        {
+            long now = _clock();
+            return hwnd != 0 && _user != 0 && hwnd != _user && _burstDepth == 0 && ActedRecently(pid, now)
+                && (ownDialog || now - _commandTick > TimingMs);
+        }
+    }
+
+    /// <summary>
+    /// The desktop switched (lock, UAC, Ctrl+Alt+Del): modifier releases made there never reach the hooks, so held
+    /// Alt/Ctrl/Win flags would make every key afterwards look like a command or a switch.
+    /// </summary>
+    public void ResetModifiers()
+    {
+        lock (_lock) _alt = _ctrl = _altTab = _win = _winCombo = false;
+    }
+
+    /// <summary>A key press that can open or switch a window: Enter, an F-key, any key in a Ctrl, Alt or Win chord.</summary>
+    bool IsCommand(uint vk) => vk is 0x0D or (>= 0x70 and <= 0x87)
+        || ((_alt || _ctrl || _win) && vk is not (0x10 or 0x11 or 0x12 or (>= 0xA0 and <= 0xA5) or 0x5B or 0x5C));
 
     FocusAdoption Adopt(long hwnd, FocusAdoption how = FocusAdoption.Timing)
     {

@@ -242,6 +242,62 @@ public sealed class UiThread : IDisposable
     /// <summary>Ends the shield: the user's held-back input (to replay), whether they pressed Esc, what overflowed.</summary>
     public ShieldResult ShieldEnd() => _shield.End();
 
+    /// <summary>Ends the focus guard's shield <paramref name="gen"/>; null when a burst took it over (it replays then).</summary>
+    public ShieldResult? ShieldEndIf(int gen) => _shield.EndIf(gen);
+
+    /// <summary>The focus guard's shield <paramref name="gen"/> is still open and its own.</summary>
+    public bool ShieldIsCurrent(int gen) => _shield.IsCurrent(gen);
+
+    // ---- Focus guard: a late steal by a window of a process UCA acted on ----------------------------------------
+
+    /// <summary>How long the focus guard holds the user's keys while their window is handed back (give-back caps at 1.5 s).</summary>
+    public const int GuardLeaseMs = 2000;
+
+    /// <summary>
+    /// A window of a process UCA just acted on came to the front by itself after the action (a Save As dialog opening a
+    /// moment late, an app activating itself): (stealer, the user's window, the guard shield's generation). The user's
+    /// keys are held from here on; the handler gives their window back and replays them. Raised on the UI thread.
+    /// </summary>
+    public event Action<nint, nint, int>? FocusStolen;
+
+    void GuardFocus(nint root, int pid)
+    {
+        if (ControlDisabled || FocusStolen is not { } stolen) return;
+        var user = (nint)Focus.UserWindow;
+        if (user == 0 || user == root) return;
+        // A dialog of the user's own window is theirs to see; a hidden, minimized or hung window cannot take the focus back.
+        if (!IsWindowVisible(user) || IsIconic(user) || IsHungAppWindow(user) || OwnedBy(root, user)) return;
+        GetWindowThreadProcessId(user, out uint userPid);
+        bool ownDialog = false;
+        if (GetWindow(root, GW_OWNER) is var owner and not 0)
+        {
+            GetWindowThreadProcessId(owner, out uint ownerPid);
+            ownDialog = ownerPid == (uint)pid && userPid != (uint)pid;
+        }
+        if (!Focus.Stolen(root, pid, ownDialog)) return;
+        if (!_shield.TryBeginGuard(GuardLeaseMs, out int gen)) return; // a burst or background action holds its own
+        stolen(root, user, gen);
+    }
+
+    /// <summary>
+    /// A burst or background action ended: a steal during its wrap-up (after its give-back, before it ended) raised its
+    /// foreground event while the guard had to stay out, and no other will come. Judged again on the UI thread.
+    /// </summary>
+    public void RecheckSteal() => Post(() =>
+    {
+        var fg = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        if (fg == 0 || fg == (nint)Focus.UserWindow) return;
+        GetWindowThreadProcessId(fg, out uint pid);
+        GuardFocus(fg, (int)pid);
+    });
+
+    static bool OwnedBy(nint w, nint owner)
+    {
+        for (int i = 0; i < 8 && (w = GetWindow(w, GW_OWNER)) != 0; i++)
+            if (w == owner) return true;
+        return false;
+    }
+
     static InputOrigin OriginOf(bool injected, nint extraInfo) =>
         !injected ? InputOrigin.Physical : extraInfo == UcaInputMarker ? InputOrigin.UcaMarked : InputOrigin.ForeignInjected;
 
@@ -379,6 +435,8 @@ public sealed class UiThread : IDisposable
             switch (_shield.OnKey(ShieldOrigin(origin, activity), (uint)m, s->vkCode, s->scanCode, s->flags))
             {
                 case ShieldDecision.Hold or ShieldDecision.Swallow:
+                    // Keys the focus guard holds are the user typing: a burst must still wait for them to pause.
+                    if (activity == InputActivity.User && down && _shield.FocusGuardOpen) _monitor.MarkKey();
                     return 1;
                 case ShieldDecision.Abort:
                     _monitor.MarkInput();
@@ -407,6 +465,7 @@ public sealed class UiThread : IDisposable
         {
             // Lock, UAC, Ctrl+Alt+Del: releases made there never reach the hooks.
             Held.Reset();
+            Focus.ResetModifiers();
             return;
         }
         if (ev == EVENT_SYSTEM_FOREGROUND && hwnd != 0) OnForeground(GetAncestor(hwnd, GA_ROOT));
@@ -424,9 +483,13 @@ public sealed class UiThread : IDisposable
         GetWindowThreadProcessId(root, out uint pid);
         bool elevated = IsElevatedPid?.Invoke(pid) == true;
         // Input to an elevated window is invisible to the hooks: back from one, what they saw held means nothing.
-        if (_fgElevated && !elevated) Held.Reset();
+        if (_fgElevated && !elevated)
+        {
+            Held.Reset();
+            Focus.ResetModifiers();
+        }
         _fgElevated = elevated;
-        Focus.OnForeground(root, (int)pid);
+        if (Focus.OnForeground(root, (int)pid) == FocusAdoption.NotAdopted) GuardFocus(root, (int)pid);
     }
 
     // ---- Tray --------------------------------------------------------------------------------------------------
