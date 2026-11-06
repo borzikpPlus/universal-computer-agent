@@ -1390,6 +1390,92 @@
       "P3.T10a"
      ],
      "needsUserDecision": "Debugger permission: yes or no."
+    },
+    {
+     "id": "S23",
+     "title": "Speech-to-text engines on this laptop",
+     "rationale": "P5.T3 needs local, low-latency transcripts of Russian and English. Local VLMs were rejected for this laptop (no NPU, shared iGPU); a speech model is smaller but unmeasured.",
+     "changes": "An offline bench on recorded clips (no live capture): Windows built-in speech recognition (which languages work offline), whisper.cpp tiny/base/small on CPU, and one cloud API (paid: cost estimated first, run only with consent). Measures time to first words, real-time factor, WER for ru/en, CPU and memory.",
+     "acceptance": "GO for a local engine if ru WER <= 15%, first words <= 1.5 s and CPU <= 1 core while transcribing; otherwise the user chooses between the cloud and no hearing.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "A model download (heavy dependency) and any paid API calls need consent."
+    }
+   ]
+  },
+  {
+   "id": "P5",
+   "name": "P5 Future: hearing, live sight, voice, any AI client (requested 2026-11-06)",
+   "goal": "UCA as a local foundation any AI client can build on: it sees changes as they happen, hears, speaks, and works with any MCP client. Everything is opt-in, local by default and visible in the tray.",
+   "tasks": [
+    {
+     "id": "P5.T1",
+     "title": "Any MCP client",
+     "rationale": "uca mcp is a standard stdio MCP server, but only Claude Code was tested, uca install registers only Claude Code, and some texts assume it (Monitor, skills).",
+     "changes": "- Client-neutral server instructions and tool texts; Claude-only hints only where the client is known.\n- uca install --client <name> writes the MCP config of Claude Desktop, Cursor, VS Code, Gemini CLI, Codex and others.\n- Schema and result-size checks against each client's limits.\n- Optional: Streamable HTTP on 127.0.0.1 with a per-install token, for clients without stdio.\n- Confirmations stay in UCA's own dialog, so safety does not depend on the client.",
+     "acceptance": "The Notepad E2E scenario passes from at least 4 clients; a client matrix in the README.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Which clients first; HTTP transport yes/no."
+    },
+    {
+     "id": "P5.T2",
+     "title": "Live sight: screen changes pushed as text",
+     "rationale": "Today the model asks (observe/wait). Reacting at once needs changes pushed to it. A persistent WGC/DDA video stream was rejected (power, GPU, consent).",
+     "changes": "Event-driven: WinEvents, DOM mutations and OCR of changed regions only, as fenced text lines, rate-limited. Builds on S6 (uca watch). Delivered through MCP resources/subscribe and notifications where the client supports them, else watch.",
+     "acceptance": "Change to text at the client <= 300 ms p95 for Chromium/Electron; daemon idle CPU stays within its metric.",
+     "effort": "L",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "S6"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P5.T3",
+     "title": "Hearing: system audio and microphone to text",
+     "rationale": "Meetings, videos and voice chats are invisible to UCA today.",
+     "changes": "- WASAPI loopback (system audio) and microphone capture, opt-in per session, tray indicator, hotkey off.\n- Nothing written to disk or the journal.\n- Speech to text with the engine S23 picks.\n- Tool listen (transcript since the last call) and a wait condition {heard:...}.\n- Transcripts are untrusted data, fenced like screen text.",
+     "acceptance": "Transcript lag <= 2 s p95 with the chosen engine; capture off leaves no handle to the device open.",
+     "effort": "L",
+     "risk": "medium",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "S23"
+     ],
+     "needsUserDecision": "Opt-in rules for recording (see P5.T5)."
+    },
+    {
+     "id": "P5.T4",
+     "title": "Voice: spoken answers and voice commands",
+     "rationale": "Hands-free use: the assistant answers aloud and takes spoken commands.",
+     "changes": "Offline speech synthesis (Windows.Media.SpeechSynthesis) for answers the client asks to speak; push-to-talk hotkey, speech through P5.T3, the command handed to the client. How it reaches the model depends on the client (an MCP server cannot start a model turn itself): settled per client in P5.T1.",
+     "acceptance": "A spoken command reaches Claude Code and one other client; the spoken answer starts <= 1 s after the text.",
+     "effort": "M",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [
+      "P5.T1",
+      "P5.T3"
+     ],
+     "needsUserDecision": ""
+    },
+    {
+     "id": "P5.T5",
+     "title": "Consent and visibility rules for P5",
+     "rationale": "Audio and continuous capture are the most sensitive data UCA could touch.",
+     "changes": "Recording other people (calls) only with their consent: many countries require all parties to agree. The recording indicator is always visible; no hidden mode. Local processing by default; a cloud engine only by explicit choice.",
+     "acceptance": "Rules in the README and enforced in code: capture cannot start without the indicator showing.",
+     "effort": "S",
+     "risk": "low",
+     "safeToImplementNow": false,
+     "dependsOn": [],
+     "needsUserDecision": "Approve the rules."
     }
    ]
   }
@@ -1410,7 +1496,10 @@
   "Bash allow rule 'uca watch *' (S6); Telegram Saved Messages trials (S11); a Discord test channel for S5/S16.",
   "Opt-in spikes: WGC consent plus a D3D11 interop dependency (S4); UIA Remote Operations, a prerelease API (S3); the PP-OCRv5 download plus a local capture corpus (S7); an elevated helper (S8); a chrome.debugger companion (S12).",
   "Writing the uca-apps skill to ~/.claude/skills (P3.T12); a 2-monitor VirtualBox guest for the DPI check (P2.T9b).",
-  "Token calibration: the count_tokens endpoint with your API key (documented as free, rate-limited; confirmed before the first call) or one measured pilot. Any paid batch above $1 waits for your yes."
+  "Token calibration: the count_tokens endpoint with your API key (documented as free, rate-limited; confirmed before the first call) or one measured pilot. Any paid batch above $1 waits for your yes.",
+  "P5: which AI clients first; HTTP transport yes/no.",
+  "P5: speech-to-text engine after S23 (Windows built-in, whisper.cpp with a model download, or a paid cloud API).",
+  "P5: audio recording rules (consent of everyone recorded, an always-visible indicator)."
  ],
  "metrics": [
   "Read-path disturbance: peeks, foreground changes, z-order changes and cursor moves during observe, wait, capture or watch = 0 per 1,000 calls. Counted by UCA probes plus OS-reported events (P0.T3b).",
