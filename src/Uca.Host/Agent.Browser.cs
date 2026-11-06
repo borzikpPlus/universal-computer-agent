@@ -402,6 +402,7 @@ public sealed partial class Agent
             await InTabBurst(tab, async () =>
             {
                 var p = await TrustedPoint(r.ScopeId, tab, e, ct);
+                BeforeMouse(p.Hwnd); // the real cursor: the browser must really be in front under it, not behind the user's window
                 switch (action)
                 {
                     case "hover": Input.Move(p.X, p.Y); break;
@@ -450,6 +451,11 @@ public sealed partial class Agent
         await ForegroundAsync(async () =>
         {
             var userTab = Browser.Tabs().FirstOrDefault(x => x.Active && x.WindowId == tab.WindowId && x.Browser == tab.Browser);
+            // The user's own browser window, showing another tab: the burst would switch the tab they are looking at.
+            if (userTab is not null && userTab.Ref != tab.Ref && BrowserWindow(userTab) is { } uw && (nint)uw.Handle == UserWindow())
+                throw new UcaException(ErrorCodes.UserBusy,
+                    $"{tab.Ref} is a background tab of the {tab.Browser} window the user has in front: real keys/mouse would switch their visible tab. " +
+                    "Use DOM actions on it (click/type on its refs without method:\"input\"), or ask them", retryable: true);
             try { await body(); }
             finally
             {
@@ -458,7 +464,7 @@ public sealed partial class Agent
                     catch (UcaException) { }
             }
             return 0;
-        }, ct, shieldMs: 4000);
+        }, ct, shieldMs: 4000, keyboard: true); // the user's window stays pinned on top; mouse steps unpin (BeforeMouse)
     }
 
     /// <summary>

@@ -46,6 +46,13 @@ public sealed class BrowserHub
             var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
             try { await pipe.WaitForConnectionAsync(ct); }
+            catch (IOException)
+            {
+                // A client that connected and dropped at once (a browser closing): one bad pipe must not end the hub.
+                await pipe.DisposeAsync();
+                await Task.Delay(200, ct);
+                continue;
+            }
             catch { await pipe.DisposeAsync(); throw; }
             _ = Task.Run(() => Serve(pipe, ct), ct);
         }
