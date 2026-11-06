@@ -10,7 +10,8 @@ namespace Uca.Host;
 /// <summary>
 /// Local plan execution: everything that does not need a decision runs here, without model round trips.
 /// Steps: act args | {wait,timeoutMs} | {sleepMs} | {if,then,else,waitMs} | {retry,steps,delayMs} |
-/// {read:{target|window+query},prop?,as} | {set:{name:value}}. Strings may use ${name} from args/read/set.
+/// {foreach:{target|window+query},steps,max} | {read:{target|window+query},prop?,as} | {set:{name:value}}.
+/// Strings may use ${name} from args/read/set (${item} in foreach).
 /// </summary>
 public sealed partial class Agent
 {
@@ -137,6 +138,12 @@ public sealed partial class Agent
                     if (!await Retry(s, group.EnumerateArray().ToList(), Math.Clamp(tries, 1, 10), A.Int(st, "delayMs") ?? 500, rc, no, depth, ct))
                         return false;
                 }
+                else if (A.Get(st, "foreach") is { ValueKind: JsonValueKind.Object } each && A.Get(st, "steps") is { ValueKind: JsonValueKind.Array } body)
+                {
+                    // One step per item instead of one turn each (P3.T9), bounded like read all.
+                    if (!await ForEach(s, each, body.EnumerateArray().ToList(), Math.Clamp(A.Int(st, "max") ?? MaxReadAll, 1, MaxReadAll), rc, no, depth, ct))
+                        return false;
+                }
                 else if (A.Get(st, "read") is { ValueKind: JsonValueKind.Object } what && (A.Str(st, "as") is not null || A.Bool(st, "show")))
                 {
                     var name = A.Str(st, "as");
@@ -244,10 +251,55 @@ public sealed partial class Agent
     /// </summary>
     List<string> ReadAll(Session s, JsonElement what, string prop, int max)
     {
+        var (hwnd, nodes) = FindAll(s, what, max, "read all:true", "; for a page use observe {target:\"t3\",text:true}");
+        var values = new List<string>();
+        foreach (var n in nodes)
+            values.Add(n.Has(ElementFlags.Password) ? "(password field)" : prop switch
+            {
+                "name" => n.Name,
+                "text" => Uia.ReadText(Uia.Resolve(hwnd, n.Id), MaxShowChars),
+                _ => string.IsNullOrEmpty(n.Value) ? n.Name : n.Value,
+            });
+        return values;
+    }
+
+    /// <summary>
+    /// foreach: the steps once per element the query matches (at most max, tree order, all found before the first
+    /// round), with ${item} = that element's ref. Each act in them is a step of its own: judged by the gate every
+    /// round, and a failure stops the loop as it stops any step list.
+    /// </summary>
+    async Task<bool> ForEach(Session s, JsonElement what, List<JsonElement> body, int max, RunCtx rc, string no, int depth, CancellationToken ct)
+    {
+        var (hwnd, nodes) = FindAll(s, what, max, "foreach", "");
+        var id = Windows.IdOf(hwnd);
+        rc.Out.Append(no).Append(" foreach ").Append(nodes.Count).Append(" item(s)\n");
+        bool had = rc.Vars.TryGetValue("item", out var outer); // a foreach inside another one: the outer item comes back
+        try
+        {
+            for (int k = 0; k < nodes.Count; k++)
+            {
+                rc.Vars["item"] = $"{id}.e{nodes[k].Id}";
+                if (!await ExecSteps(s, body, rc, $"{no}.{k + 1}.", depth + 1, null, ct)) return false;
+            }
+        }
+        finally
+        {
+            if (had) rc.Vars["item"] = outer!;
+            else rc.Vars.Remove("item");
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// The elements a query matches in a desktop window (at most max, tree order), with the same window checks as one
+    /// read (elevated, UCA's own, tray-hidden); their refs are valid in this session from here on.
+    /// </summary>
+    (nint Hwnd, List<ElementNode> Nodes) FindAll(Session s, JsonElement what, int max, string verb, string tabHint)
+    {
         var query = (A.Obj(what, "query") is { } q ? Selector.FromJson(q) : null)
-            ?? throw new UcaException(ErrorCodes.BadArgs, "read all:true needs a query (which elements to read)");
+            ?? throw new UcaException(ErrorCodes.BadArgs, $"{verb} needs a query (which elements)");
         if (IsTabRef(A.Str(what, "target"), out _))
-            throw new UcaException(ErrorCodes.BadArgs, "read all:true reads desktop windows; for a page use observe {target:\"t3\",text:true}");
+            throw new UcaException(ErrorCodes.BadArgs, $"{verb} works on desktop windows{tabHint}");
         var winSel = A.Obj(what, "window") is { } w ? WindowSelector.FromJson(w) : null;
         // Reading is not acting: later steps without a target keep typing where the plan worked last.
         var (lastWindow, lastOwner, field) = (s.LastWindow, s.LastOwner, s.Field);
@@ -261,15 +313,7 @@ public sealed partial class Agent
         NotOwnWindow(info);
         TrayWindows.RefuseRead(info);
         s.RefWindows.TryAdd(hwnd, 0);
-        var values = new List<string>();
-        foreach (var n in Uia.Find(hwnd, query, within, limit: max))
-            values.Add(n.Has(ElementFlags.Password) ? "(password field)" : prop switch
-            {
-                "name" => n.Name,
-                "text" => Uia.ReadText(Uia.Resolve(hwnd, n.Id), MaxShowChars),
-                _ => string.IsNullOrEmpty(n.Value) ? n.Name : n.Value,
-            });
-        return values;
+        return (hwnd, Uia.Find(hwnd, query, within, limit: max));
     }
 
     /// <summary>Value / name / text of a desktop or web element, for use as ${var} in later steps.</summary>

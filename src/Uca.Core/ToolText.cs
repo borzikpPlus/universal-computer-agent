@@ -14,7 +14,7 @@ public static class ToolText
         UCA drives this Windows PC: real desktop, real apps, user's own sessions. Files/CLI: your shell first. GUI, cheapest path:
         observe() → window list. observe({target:"w9"}) → interactive elements as refs (e12 = w9.e12).
         Big window? observe({target:"w9",query:{role:"button","name~":"save"}}) searches without dumping the tree.
-        act({action,target}) acts by ref or selector: UIA patterns first, real mouse/keys as fallback. Text is layout-independent.
+        act({action,target}) acts by ref or selector. Text is layout-independent.
         Known sequence of ≥2 steps → run({steps:[...]}) in ONE call, with {wait:cond} steps / expect.
         act/run/wait results already show what changed ("w5 changed:" +added -gone ~changed, new windows with their
         elements, new page heads; wait: what matched): do not observe again unless something you need is missing.
@@ -70,8 +70,8 @@ public static class ToolText
           "expect":{"type":"object","description":"wait for this condition after acting"},"timeoutMs":{"type":"integer"}}}
          """),
         ("run",
-         "Run steps locally in one call (no model round trips). Step = act args | {wait:cond,timeoutMs} | {sleepMs} | " +
-         "{if:cond,then:[..],else:[..],waitMs?} | {retry:n,steps:[..],delayMs?} | {read:{target|window+query},prop?:value|name|text,as?:\"x\",all?,show?} | {set:{x:\"v\"}}. " +
+         "Run steps locally in one call. Step = act args | {wait:cond,timeoutMs} | {sleepMs} | " +
+         "{if:cond,then:[..],else:[..],waitMs?} | {retry:n,steps:[..],delayMs?} | {foreach:{target|window+query},steps:[..]} (${item}=ref) | {read:{target|window+query},prop?:value|name|text,as?:\"x\",all?,show?} | {set:{x:\"v\"}}. " +
          "Strings may use ${x}. Stops at first error unless stopOnError:false. cond: grammar in wait.",
          false,
          """
@@ -94,7 +94,7 @@ public static class ToolText
          {"type":"object","required":["until"],"properties":{"until":{"type":"object"},"timeoutMs":{"type":"integer","description":"default 10000"}}}
          """),
         ("capture",
-         "Screenshot of a window, element, region or screen (your window's monitor), for UI observe cannot read; covered/protected windows may refuse. ocr:true lists text lines o1..; image:false = text only (cheap). Returns ref c7 for act.",
+         "Screenshot of a window, element, region or screen (your window's monitor), for UI observe cannot read; covered/protected windows may refuse. ocr:true lists text lines o1..; image:false = text only (cheap).",
          true,
          """
          {"type":"object","properties":{

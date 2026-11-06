@@ -56,6 +56,15 @@ public class ToolTextTests
          "interactive elements; lists fold (\"+N folded (observe eN)\"; max:N unfolds). query: search."),
         ("P3.T9 (pays: cap, and a turn per item read): a plan's read takes every match and can show what it read",
          "prop?:value|name|text,as:\"x\"}", "prop?:value|name|text,as?:\"x\",all?,show?}"),
+        ("saving: \"in one call\" already says there are no model round trips",
+         "Run steps locally in one call (no model round trips).", "Run steps locally in one call."),
+        ("saving: how act acts is said once, in the closing paragraph (background UIA, keys behind the user's " +
+         "window, real mouse in front)",
+         "acts by ref or selector: UIA patterns first, real mouse/keys as fallback.", "acts by ref or selector."),
+        ("saving: the instructions already say to act on \"c7.o3\" or c7 + at", " (cheap). Returns ref c7 for act.", " (cheap)."),
+        ("P3.T9 (pays: the three savings above, and a turn per item): a plan acts on every match of a query",
+         "{retry:n,steps:[..],delayMs?} | {read:",
+         "{retry:n,steps:[..],delayMs?} | {foreach:{target|window+query},steps:[..]} (${item}=ref) | {read:"),
     ];
 
     static string Baseline() =>
