@@ -27,6 +27,7 @@ static class McpTools
         // This call's own password flag: calls of one client run in parallel (read-only tools) and must not reset each other's.
         Session.BeginCall();
         Agent.BeginCallLedger();
+        agent.BeginCallProbe();
         var gap = s.Gaps.Begin(Environment.TickCount64);
         CallToolResult result;
         agent.CallStarted();

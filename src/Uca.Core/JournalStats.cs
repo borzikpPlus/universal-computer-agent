@@ -124,6 +124,10 @@ public static class JournalStats
             sb.Append($"  потеряно: клавиш {N(burstSteps.Sum(e => e.Num("dropped_keys") ?? 0))}, мыши {N(burstSteps.Sum(e => e.Num("dropped_mouse") ?? 0))}, " +
                       $"переполнений {N(burstSteps.Sum(e => e.Num("overflow") ?? 0))}\n");
         }
+        // P0.T3b: what calls made with the user idle changed on the screen by themselves.
+        var callsAll = all.Where(e => e.Kind == "call").ToList();
+        sb.Append($"  в вызовах без пользователя: смен активного окна {N(callsAll.Sum(e => e.Num("fg_changes") ?? 0))}, " +
+                  $"окон поверх всех {N(callsAll.Sum(e => e.Num("topmost_shown") ?? 0))}, курсор сдвинут {callsAll.Count(e => e.Flag("cursor_moved"))}\n");
         int days = all.Select(e => e.Ts.LocalDateTime.Date).Distinct().Count();
         int peeks = steps.Count(e => e.Flag("peek"));
         sb.Append($"  подглядываний {peeks}, в день {N(days == 0 ? 0 : (double)peeks / days)}\n");

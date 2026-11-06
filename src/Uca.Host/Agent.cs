@@ -560,8 +560,9 @@ public sealed partial class Agent : IDisposable
     {
         ChangeKind? kind = ev switch
         {
-            0x10 => ChangeKind.DialogStart, 0x11 => ChangeKind.DialogEnd, 0x8001 => ChangeKind.Destroyed,
-            0x8002 => ChangeKind.Shown, 0x8003 => ChangeKind.Hidden, 0x800C => ChangeKind.Name, _ => null,
+            0x3 => ChangeKind.Foreground, 0x10 => ChangeKind.DialogStart, 0x11 => ChangeKind.DialogEnd, 0x8001 => ChangeKind.Destroyed,
+            0x8002 => WindowService.IsTopmost(hwnd) ? ChangeKind.ShownTopmost : ChangeKind.Shown, 0x8003 => ChangeKind.Hidden,
+            0x800C => ChangeKind.Name, _ => null,
         };
         if (kind is { } k && hwnd != 0) Changes.Record(k, hwnd, k == ChangeKind.Destroyed ? 0 : WindowService.PidOf(hwnd), Environment.TickCount64);
     }

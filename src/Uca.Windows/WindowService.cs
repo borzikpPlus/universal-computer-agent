@@ -396,6 +396,10 @@ public sealed class WindowService
 
     public static bool IsMinimized(nint h) => IsIconic(h);
 
+    public static bool IsTopmost(nint h) => (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+
+    public static (int X, int Y) CursorPos() => GetCursorPos(out var p) ? (p.X, p.Y) : (0, 0);
+
     /// <summary>The process of a window (0 once it is gone).</summary>
     public static int PidOf(nint h)
     {

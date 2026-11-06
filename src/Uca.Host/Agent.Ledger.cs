@@ -15,6 +15,16 @@ public sealed partial class Agent
         public int FlashBase;
         public WaitStats? Wait;
         public string? Win, App;
+        // P0.T3b: where the call started, to tell what it changed on the screen by itself.
+        public long StartSeq, StartTick;
+        public (int X, int Y) Cursor;
+    }
+
+    /// <summary>Marks the start of this call's screen probe (after <see cref="BeginCallLedger"/>, in the same flow).</summary>
+    public void BeginCallProbe()
+    {
+        if (Ledger.Value is not { } c) return;
+        (c.StartSeq, c.StartTick, c.Cursor) = (Changes.Seq, Environment.TickCount64, WindowService.CursorPos());
     }
 
     static readonly AsyncLocal<CallLedger?> Ledger = new();
@@ -72,5 +82,12 @@ public sealed partial class Agent
         c.Wait = null;
         e["win"] = c.Win;
         e["app"] = c.App;
+        if (c.StartTick == 0) return;
+        // With the user idle, any foreground change, topmost window or cursor move during the call was UCA's doing.
+        var p = CallProbe.Of(Changes.Since(c.StartSeq), c.StartTick, Monitor.LastInputTick, c.Cursor, WindowService.CursorPos());
+        if (!p.Quiet) return;
+        if (p.Foreground > 0) e["fg_changes"] = p.Foreground;
+        if (p.Topmost > 0) e["topmost_shown"] = p.Topmost;
+        if (p.CursorMoved) e["cursor_moved"] = true;
     }
 }

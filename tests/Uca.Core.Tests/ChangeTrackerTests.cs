@@ -34,6 +34,22 @@ public class ChangeTrackerTests
     }
 
     [Fact]
+    public void AQuietCallCountsWhatChangedOnTheScreen()
+    {
+        var t = new ChangeTracker();
+        t.Record(ChangeKind.Foreground, 1, 1, 1000);
+        t.Record(ChangeKind.ShownTopmost, 2, 1, 1001);
+        t.Record(ChangeKind.Shown, 3, 1, 1002);
+        t.Record(ChangeKind.Foreground, 4, 1, 1003);
+        var during = t.Since(0);
+        var quiet = CallProbe.Of(during, startTick: 1000, lastPhysicalInput: 400, (5, 5), (9, 9));
+        Assert.Equal(new CallProbe.Summary(true, 2, 1, true), quiet);
+        // The user touched something within 500 ms before (or during) the call: nothing is attributed.
+        Assert.Equal(new CallProbe.Summary(false, 0, 0, false), CallProbe.Of(during, 1000, 600, (5, 5), (9, 9)));
+        Assert.False(CallProbe.Of([], 1000, 0, (5, 5), (5, 5)).CursorMoved);
+    }
+
+    [Fact]
     public void ADialogInNeitherSnapshotIsTransientOnce()
     {
         var t = new ChangeTracker();

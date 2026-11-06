@@ -1,6 +1,27 @@
 namespace Uca.Core;
 
-public enum ChangeKind : byte { Shown, Hidden, Destroyed, DialogStart, DialogEnd, Name }
+public enum ChangeKind : byte { Shown, Hidden, Destroyed, DialogStart, DialogEnd, Name, Foreground, ShownTopmost }
+
+/// <summary>
+/// What a tool call changed on the screen by itself (P0.T3b): foreground changes, topmost windows shown, the cursor
+/// moved. Counted only for a quiet call (no physical input from <see cref="QuietBeforeMs"/> before it to its end):
+/// with the user at work their own clicks and switches cannot be told from UCA's.
+/// </summary>
+public static class CallProbe
+{
+    public const int QuietBeforeMs = 500;
+
+    public sealed record Summary(bool Quiet, int Foreground, int Topmost, bool CursorMoved);
+
+    public static Summary Of(IReadOnlyList<ChangeTracker.Change> during, long startTick, long lastPhysicalInput,
+        (int X, int Y) cursorStart, (int X, int Y) cursorEnd)
+    {
+        bool quiet = lastPhysicalInput < startTick - QuietBeforeMs;
+        if (!quiet) return new(false, 0, 0, false);
+        return new(true, during.Count(c => c.Kind == ChangeKind.Foreground), during.Count(c => c.Kind == ChangeKind.ShownTopmost),
+            cursorStart != cursorEnd);
+    }
+}
 
 /// <summary>
 /// Window-level changes as they happen (P2.T6), between the snapshots that Δ lines compare: a typed ring of the last
