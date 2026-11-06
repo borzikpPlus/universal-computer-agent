@@ -314,6 +314,10 @@ public sealed partial class Agent : IDisposable
                     body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last, opts.Full ? null : BridgeTabOf(info));
             }
             sb.Append(body.Text).Append(ocrNote);
+            // A terminal's tree is one text area: its visible text as "~term" lines (P3.T6, read-only).
+            if (read.Root is not null && !body.Hidden && !opts.Full && AppClasses.Classify(info.App, info.ClassName) == AppClass.Console
+                && read.Root.Descendants().FirstOrDefault(n => n.Role is "doc" or "edit") is { } area)
+                sb.Append(TerminalTail.Render(Uia.ReadVisibleText(hwnd, area.Id, TerminalTail.MaxChars)));
             // First read of a screen-reader-mode app this daemon run: one note if the tree shows it switched (P1.T12).
             if (read.Root is not null && ScreenReaderMode.Watched(info.App) && _srChecked.TryAdd(info.App, 0))
                 sb.Append(ScreenReaderMode.Note(info.App, read.Root));
