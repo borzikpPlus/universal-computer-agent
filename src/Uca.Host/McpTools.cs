@@ -50,10 +50,13 @@ static class McpTools
     static Dictionary<string, object?> CallEntry(Session s, McpServer server, string tool, JsonElement args, CallToolResult r, long ms)
     {
         var text = r.Content.OfType<TextContentBlock>().FirstOrDefault()?.Text ?? "";
+        var hidden = new List<string>();
+        // Messages quote names and repeat what the args hid: hidden again before clipping (a cut quote is not found).
+        string? Msg(string m, int max) => Format.Clip(JournalRedact.Text(m, hidden, s.Secret), max);
         var e = new Dictionary<string, object?>
         {
             ["kind"] = "call", ["sid"] = s.Id, ["client"] = server.ClientInfo?.Name, ["tool"] = tool,
-            ["args"] = JournalRedact.Args(JsonNode.Parse(args.GetRawText()), s.Secret), ["ms"] = ms, ["ok"] = r.IsError != true,
+            ["args"] = JournalRedact.Args(JsonNode.Parse(args.GetRawText()), s.Secret, hidden), ["ms"] = ms, ["ok"] = r.IsError != true,
             ["out_chars"] = text.Length, ["images"] = r.Content.Count(c => c is ImageContentBlock),
             // Context cost as the model pays it: every text block, and each image by its pixel size.
             ["out_tok"] = r.Content.OfType<TextContentBlock>().Sum(t => TokenMeter.Out(t.Text)),
@@ -64,15 +67,15 @@ static class McpTools
         {
             int colon = lines[0].IndexOf(':');
             e["code"] = colon > 4 ? lines[0][4..colon] : lines[0][4..];
-            e["msg"] = Format.Clip(colon > 0 ? lines[0][(colon + 1)..] : lines[0], 300);
-            if (lines.Length > 1 && lines[1].StartsWith("ctx:")) e["ctx"] = Format.Clip(lines[1][4..], 300);
+            e["msg"] = Msg(colon > 0 ? lines[0][(colon + 1)..] : lines[0], 300);
+            if (lines.Length > 1 && lines[1].StartsWith("ctx:")) e["ctx"] = Msg(lines[1][4..], 300);
         }
         else if (lines[0].Contains(" FAILED at step"))
         {
             // run/workflow: report the failing step(s).
             e["ok"] = false;
             e["code"] = "RUN_FAILED";
-            e["msg"] = Format.Clip(string.Join(" | ", lines.Where(l => l.Contains(" ERR ")).Take(3)), 400);
+            e["msg"] = Msg(string.Join(" | ", lines.Where(l => l.Contains(" ERR ")).Take(3)), 400);
         }
         return e;
     }

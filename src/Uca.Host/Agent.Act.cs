@@ -100,7 +100,8 @@ public sealed partial class Agent
         {
             Log(s, "act", label, sw, ok: false, code: ex.Code, extra: new()
             {
-                ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(), ["msg"] = Format.Clip(ex.Message, 300),
+                ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(),
+                ["msg"] = Format.Clip(JournalRedact.Text(ex.Message, JournalRedact.HiddenIn(a.GetRawText()), s.Secret), 300),
             });
             throw;
         }

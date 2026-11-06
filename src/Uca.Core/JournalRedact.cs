@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Uca.Core;
 
@@ -25,44 +26,77 @@ public static class JournalRedact
         ["sha8"] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(s)))[..8],
     };
 
-    /// <summary>Redacted copy-in-place of a call's arguments, size-capped.</summary>
-    public static JsonNode? Args(JsonNode? n, bool secret)
+    /// <summary>
+    /// Redacted copy-in-place of a call's arguments, size-capped. <paramref name="hidden"/>, when given, collects the
+    /// strings it hid: error messages repeat them (a selector's name in "not found"), and <see cref="Text"/> hides them
+    /// there too.
+    /// </summary>
+    public static JsonNode? Args(JsonNode? n, bool secret, List<string>? hidden = null)
     {
-        var r = Inner(n, secret);
+        var r = Inner(n, secret, hidden);
         var json = r?.ToJsonString(Opts) ?? "";
         return json.Length > MaxArgsJson ? JsonValue.Create(Format.Clip(json, MaxArgsJson)) : r;
     }
 
-    /// <summary>A string the journal may keep: "***" (already masked) stays, anything else becomes its digest.</summary>
-    static JsonNode Hide(string s, bool secret) => secret ? JsonValue.Create(Masked) : s == Masked ? JsonValue.Create(s) : Digest(s);
+    /// <summary>The strings <see cref="Args"/> hides in these raw arguments (for the messages of the same call).</summary>
+    public static List<string> HiddenIn(string argsJson)
+    {
+        var hidden = new List<string>();
+        try { Args(JsonNode.Parse(argsJson), false, hidden); }
+        catch (JsonException) { }
+        return hidden;
+    }
 
-    static JsonNode? Inner(JsonNode? n, bool secret)
+    /// <summary>A string the journal may keep: "***" (already masked) stays, anything else becomes its digest.</summary>
+    static JsonNode Hide(string s, bool secret, List<string>? hidden)
+    {
+        if (s == Masked) return JsonValue.Create(s);
+        hidden?.Add(s);
+        return secret ? JsonValue.Create(Masked) : Digest(s);
+    }
+
+    /// <summary>A digest <see cref="Hide"/> made: left as it is, so scrubbing twice changes nothing.</summary>
+    static bool IsDigest(JsonObject o) => o.Count == 2 && o["len"] is JsonValue l && l.TryGetValue<int>(out _)
+        && o["sha8"] is JsonValue h && h.TryGetValue<string>(out var x) && x.Length == 8;
+
+    /// <summary>Selector members that are UI vocabulary, not on-screen text (a condition's window is walked on).</summary>
+    static readonly string[] SelectorKeep = ["role", "window"];
+
+    static JsonNode? Inner(JsonNode? n, bool secret, List<string>? hidden)
     {
         switch (n)
         {
             case JsonObject o:
+                if (IsDigest(o)) return o;
                 foreach (var key in o.Select(p => p.Key).ToList())
                 {
                     var child = o[key];
-                    if (secret && key is "text" or "value") { o[key] = Masked; continue; }
-                    if (key is "text" or "value" or "query" && child is JsonValue v && v.TryGetValue<string>(out var str))
+                    if (secret && key is "text" or "value")
                     {
-                        o[key] = Hide(str, false);
+                        if (child is JsonValue sv && sv.TryGetValue<string>(out var typed)) hidden?.Add(typed);
+                        o[key] = Masked;
+                        continue;
+                    }
+                    // A window title names the chat or document (window selectors, wait conditions).
+                    if (key is "text" or "value" or "query" or "title" or "title~" && child is JsonValue v && v.TryGetValue<string>(out var str))
+                    {
+                        o[key] = Hide(str, false, hidden);
                         continue;
                     }
                     // A selector's names can be the very text the agent looks for in a chat; its role is UI vocabulary.
-                    if (key is "query" && child is JsonObject q)
+                    // An element condition ({exists:{role,name~}}) is one too.
+                    if (key is "query" or "exists" && child is JsonObject q && !IsDigest(q))
                     {
-                        HideMembers(q, false, keep: "role");
+                        HideMembers(q, false, hidden, keep: SelectorKeep);
                         continue;
                     }
                     // Plan variables and workflow arguments are typed through "${x}": hidden like the text they become.
                     if (key is "vars" or "set" or "args" && child is JsonObject vars)
                     {
-                        HideMembers(vars, secret, keep: null);
+                        HideMembers(vars, secret, hidden, keep: []);
                         continue;
                     }
-                    var red = Inner(child, secret);
+                    var red = Inner(child, secret, hidden);
                     if (!ReferenceEquals(red, child)) o[key] = red; // a node can't be re-attached to its own parent
                 }
                 return o;
@@ -70,7 +104,7 @@ public static class JournalRedact
                 for (int i = 0; i < a.Count; i++)
                 {
                     var child = a[i];
-                    var red = Inner(child, secret);
+                    var red = Inner(child, secret, hidden);
                     if (!ReferenceEquals(red, child)) a[i] = red;
                 }
                 return a;
@@ -80,20 +114,52 @@ public static class JournalRedact
         return n;
     }
 
-    static void HideMembers(JsonObject o, bool secret, string? keep)
+    static void HideMembers(JsonObject o, bool secret, List<string>? hidden, string[] keep)
     {
         foreach (var name in o.Select(p => p.Key).ToList())
         {
-            if (name == keep) continue;
             var child = o[name];
-            if (child is JsonValue v && v.TryGetValue<string>(out var s)) o[name] = Hide(s, secret);
-            else if (secret) o[name] = Masked;
+            if (!keep.Contains(name) && child is JsonValue v && v.TryGetValue<string>(out var s)) o[name] = Hide(s, secret, hidden);
+            else if (secret && !keep.Contains(name)) o[name] = Masked;
             else
             {
-                var red = Inner(child, secret);
+                var red = Inner(child, secret, hidden);
                 if (!ReferenceEquals(red, child)) o[name] = red;
             }
         }
+    }
+
+    // A label's quoted name ends where the label goes on (" → ", " (rebound)") or ends: a name holding quotes stays whole.
+    static readonly Regex LabelName = new("\"(?<v>.*?)\"(?=$| \u2192 | \\()", RegexOptions.Compiled);
+    // A message's quoted names: "name" (refs and labels) and «name» (policy wording).
+    static readonly Regex QuotedName = new("\"(?<v>[^\"\\n]*)\"|\u00AB(?<v>[^\u00BB\\n]*)\u00BB", RegexOptions.Compiled);
+    static readonly Regex TagRx = new("^#[0-9a-f]{8}$", RegexOptions.Compiled);
+
+    static string Tag(string s) => "#" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(s)))[..8];
+
+    static string TagQuoted(System.Text.RegularExpressions.Match m)
+    {
+        var v = m.Groups["v"].Value;
+        return v.Length == 0 || v == Masked || TagRx.IsMatch(v) ? m.Value : m.Value[0] + Tag(v) + m.Value[^1];
+    }
+
+    /// <summary>
+    /// A target label the journal may keep (w5.e3 button "Отправить" → w5.e3 button "#1a2b3c4d"): the names and window
+    /// titles labels quote are on-screen text (a chat line, a document's title); refs and roles stay for diagnostics.
+    /// </summary>
+    public static string? Label(string? s) => string.IsNullOrEmpty(s) ? s : LabelName.Replace(s, TagQuoted);
+
+    /// <summary>
+    /// An error message the journal may keep: the strings <see cref="Args"/> hid from the same call ("***" in a password
+    /// field), then every quoted name, become "#sha8". Hide before clipping: a cut quote is not found.
+    /// </summary>
+    public static string? Text(string? s, IReadOnlyCollection<string>? hidden = null, bool secret = false)
+    {
+        if (string.IsNullOrEmpty(s)) return s;
+        if (hidden is not null)
+            foreach (var h in hidden.Where(h => h.Length >= 3).Distinct().OrderByDescending(h => h.Length))
+                s = s.Replace(h, secret ? Masked : Tag(h));
+        return QuotedName.Replace(s, TagQuoted);
     }
 
     /// <summary>
@@ -109,12 +175,34 @@ public static class JournalRedact
         try { e = JsonNode.Parse(line) as JsonObject; }
         catch (JsonException) { e = null; }
         if (e is null) return new JsonObject { ["kind"] = "unreadable", ["len"] = line.Length }.ToJsonString(Opts);
-        if (e["args"] is not { } args) return line;
-        var before = args.ToJsonString(Opts);
-        var after = args is JsonValue v && v.TryGetValue<string>(out var capped) ? Digest(capped) : Args(args, false);
-        if (after?.ToJsonString(Opts) == before) return line;
-        if (!ReferenceEquals(after, args)) e["args"] = after;
-        return e.ToJsonString(Opts);
+        bool changed = false;
+        var hidden = new List<string>();
+        if (e["args"] is { } args)
+        {
+            var before = args.ToJsonString(Opts);
+            var after = args is JsonValue v && v.TryGetValue<string>(out var capped) ? Digest(capped) : Args(args, false, hidden);
+            if (after?.ToJsonString(Opts) != before)
+            {
+                if (!ReferenceEquals(after, args)) e["args"] = after;
+                changed = true;
+            }
+        }
+        // Labels and messages of calls and steps, as Label/Text write them now (other kinds hold none of the user's text,
+        // or, like policy records, are the user's own audit).
+        if (e["kind"] is JsonValue k && k.TryGetValue<string>(out var kind) && kind is "call" or "step")
+        {
+            changed |= Rewrite(e, "target", Label);
+            changed |= Rewrite(e, "msg", s => Text(s, hidden));
+            changed |= Rewrite(e, "ctx", s => Text(s, hidden));
+        }
+        return changed ? e.ToJsonString(Opts) : line;
+    }
+
+    static bool Rewrite(JsonObject e, string key, Func<string, string?> f)
+    {
+        if (e[key] is not JsonValue v || !v.TryGetValue<string>(out var s) || f(s) is not { } r || r == s) return false;
+        e[key] = r;
+        return true;
     }
 
     public sealed record ScrubResult(int Files, int ChangedFiles, int ChangedLines, IReadOnlyList<string> Skipped);

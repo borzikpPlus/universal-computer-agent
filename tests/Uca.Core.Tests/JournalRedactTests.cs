@@ -135,6 +135,71 @@ public class JournalRedactTests
     }
 
     [Fact]
+    public void ScrubTwiceKeepsDigestsOfPlainQueries()
+    {
+        var old = """{"kind":"call","tool":"observe","args":{"query":"Анна Петрова"},"ok":true}""";
+        var once = JournalRedact.ScrubLine(old);
+        Assert.DoesNotContain("Анна", once);
+        Assert.Contains($"\"sha8\":\"{Sha8("Анна Петрова")}\"", once);
+        Assert.Same(once, JournalRedact.ScrubLine(once)); // the digest is not digested again
+    }
+
+    [Fact]
+    public void ConditionSelectorsAndWindowTitlesAreHidden()
+    {
+        var r = Redact("""
+            {"until":{"all":[{"exists":{"window":{"process":"telegram","title~":"Анна"},"role":"listitem","name~":"привет"}},
+                             {"fg":{"title":"Чат с Анной"}},{"exists":{"window":"w9","name":"Готово"}}]},
+             "window":{"title~":"Договор.docx"}}
+            """);
+        foreach (var leak in new[] { "Анна", "привет", "Анной", "Готово", "Договор" }) Assert.DoesNotContain(leak, r);
+        foreach (var kept in new[] { "\"role\":\"listitem\"", "\"process\":\"telegram\"", "\"window\":\"w9\"" }) Assert.Contains(kept, r);
+    }
+
+    [Fact]
+    public void LabelsKeepRefsAndRolesButNotNames()
+    {
+        Assert.Equal($"w5.e3 button \"#{Sha8("Отправить")}\"", JournalRedact.Label("w5.e3 button \"Отправить\""));
+        // A name holding quotes is hidden whole: it ends where the label goes on.
+        var quoted = "w5@(10,20) → w5.e7 listitem \"Он сказал \"да\"\" (rebound)";
+        Assert.Equal($"w5@(10,20) → w5.e7 listitem \"#{Sha8("Он сказал \"да\"")}\" (rebound)", JournalRedact.Label(quoted));
+        Assert.Equal($"\"#{Sha8("notepad")}\" → \"#{Sha8("Блокнот")}\"", JournalRedact.Label("\"notepad\" → \"Блокнот\""));
+        foreach (var plain in new[] { "w5.e3 ocr", "c7.o2@(10,20)", "desktop", "" }) Assert.Equal(plain, JournalRedact.Label(plain));
+        var once = JournalRedact.Label(quoted);
+        Assert.Equal(once, JournalRedact.Label(once));
+    }
+
+    [Fact]
+    public void MessagesLoseWhatTheArgsHidAndTheNamesTheyQuote()
+    {
+        var hidden = JournalRedact.HiddenIn("""{"action":"click","query":{"role":"button","name~":"Ответить Анне"}}""");
+        var msg = JournalRedact.Text("{role:button,name~:Ответить Анне} not found in w5; closest names it has", hidden);
+        Assert.Equal($"{{role:button,name~:#{Sha8("Ответить Анне")}}} not found in w5; closest names it has", msg);
+        var ctx = JournalRedact.Text("w5.e3 button \"Ответ Анне\"; w5.e9 listitem \"Анна: привет\"")!;
+        Assert.DoesNotContain("Анн", ctx);
+        Assert.StartsWith("w5.e3 button \"#", ctx);
+        Assert.Equal(ctx, JournalRedact.Text(ctx, hidden));
+        Assert.Equal("typed *** into w2.e4", JournalRedact.Text("typed hunter2 into w2.e4", ["hunter2"], secret: true));
+        Assert.Equal("action is required", JournalRedact.Text("action is required", hidden));
+    }
+
+    [Fact]
+    public void ScrubHidesOldLabelsAndMessages()
+    {
+        var step = """{"kind":"step","tool":"act","target":"w3.e7 listitem \"Анна: приезжай\"","ok":false,"msg":"w3.e7 listitem \"Анна: приезжай\" is offscreen"}""";
+        var call = """{"kind":"call","tool":"act","args":{"action":"click","query":{"name":"Иван Иванов"}},"ok":false,"msg":" {name:Иван Иванов} not found in w2","ctx":"w2.e4 button \"Иван И.\""}""";
+        foreach (var old in new[] { step, call })
+        {
+            var once = JournalRedact.ScrubLine(old);
+            Assert.DoesNotContain("приезжай", once);
+            Assert.DoesNotContain("Иван", once);
+            Assert.Same(once, JournalRedact.ScrubLine(once));
+        }
+        var policy = """{"kind":"policy","ok":true,"msg":"send в telegram (окно содержит «Соседка»)"}""";
+        Assert.Same(policy, JournalRedact.ScrubLine(policy)); // the user's own rule, kept as written
+    }
+
+    [Fact]
     public void JournalStillWritesRedactedArgs()
     {
         var dir = Path.Combine(Path.GetTempPath(), "uca-journal-" + Guid.NewGuid().ToString("N"));

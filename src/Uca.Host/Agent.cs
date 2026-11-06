@@ -552,7 +552,7 @@ public sealed partial class Agent : IDisposable
         e["kind"] = "step";
         e["sid"] = s.Id;
         e["tool"] = tool;
-        e["target"] = target;
+        e["target"] = JournalRedact.Label(target); // refs and roles; the names and titles it quotes as hashes
         e["ms"] = sw.ElapsedMilliseconds;
         e["ok"] = ok;
         if (code is not null) e["code"] = code;
