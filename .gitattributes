@@ -1,0 +1,2 @@
+# Shell scripts run under bash: LF in every checkout, whatever core.autocrlf says (CRLF breaks them: $'').
+*.sh text eol=lf
