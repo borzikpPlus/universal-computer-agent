@@ -44,7 +44,10 @@ public enum ElementFlags
     Focusable = 1 << 17,
 }
 
-/// <summary>One UI element (UIA or DOM) in a snapshot tree. Ids are stable for the element's lifetime.</summary>
+/// <summary>Where an element came from. OCR elements are pixels read as text: lower trust, no patterns behind them.</summary>
+public enum ElementSource { Uia, Dom, Ocr }
+
+/// <summary>One UI element (UIA, DOM or OCR) in a snapshot tree. Ids are stable for the element's lifetime.</summary>
 public sealed class ElementNode
 {
     public int Id;
@@ -55,6 +58,9 @@ public sealed class ElementNode
     public string? ClassName;
     public Rect Bounds;
     public ElementFlags Flags;
+    public ElementSource Src;
+    /// <summary>Confidence in Name/Bounds, 0..1: 1 for accessibility sources, the recognizer's estimate for OCR.</summary>
+    public float Conf = 1f;
     public ElementNode? Parent;
     public List<ElementNode> Children = [];
 

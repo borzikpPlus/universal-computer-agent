@@ -69,6 +69,8 @@ public sealed record Target(nint Hwnd, WindowInfo? Window, UiaEntry? Element, (i
     public ElementNode? AtPoint { get; init; }
     /// <summary>OCR text at Point (c7.oN targets): also judged by the risk check.</summary>
     public string? PointText { get; init; }
+    /// <summary>The OCR ref (eN) Point was read for: after a confirmation it is read once more right before acting.</summary>
+    public int? OcrId { get; init; }
     /// <summary>launch: what will start, resolved once so the gate judges what the burst runs.</summary>
     public LaunchPlan? Launch { get; init; }
     /// <summary>Display-configuration version Point was computed under: checked again right before the click.</summary>
@@ -118,6 +120,7 @@ public sealed partial class Agent : IDisposable
         Uia.Budget.Settings = PollSettings.Load(Path.Combine(dataDir, "poll.json"));
         Windows.Activated += NoteActivation;
         Ui.IsElevatedPid = pid => Windows.ProcessInfo(pid).Elevated;
+        Ui.WindowDestroyed += h => _ocr.TryRemove(h, out _); // and the OCR text read from it leaves memory
         Browser.Changed += State.Bump;
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
@@ -150,6 +153,7 @@ public sealed partial class Agent : IDisposable
         var query = A.Obj(a, "query") is { } q ? Selector.FromJson(q) : null;
         bool bounds = A.Bool(a, "bounds");
         int max = Math.Clamp(A.Int(a, "max") ?? 150, 1, 2000);
+        var ocrLog = new Dictionary<string, object?>(); // counts only: OCR text is never journaled
 
         if (target is null or "desktop" && winSel is null && query is null)
         {
@@ -275,10 +279,20 @@ public sealed partial class Agent : IDisposable
                 Log(s, "observe", info.Id, sw, extra: ObserveStats(strategy, snapMs, nodes));
                 return changes;
             }
-            sb.Append(body.Text);
+            // UIA-blind regions (canvas, RDP, owner-drawn) read by OCR, after the window was remembered: action diffs
+            // compare accessibility reads only. Best effort: the accessibility read stands on its own if OCR fails.
+            string? ocrNote = null;
+            if (read.Root is not null && !body.Hidden)
+            {
+                try { ocrNote = ObserveOcr(hwnd, info, read.Root, ocrLog); }
+                catch (Exception ex) { Host.Log.Error(ex, "observe ocr"); }
+                if (ocrLog.GetValueOrDefault("ocr") is int added && added > 0)
+                    body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last, opts.Full ? null : BridgeTabOf(info));
+            }
+            sb.Append(body.Text).Append(ocrNote);
         }
         sb.Append(Delta(s));
-        Log(s, "observe", info.Id, sw, extra: ObserveStats(strategy, snapMs, nodes));
+        Log(s, "observe", info.Id, sw, extra: ObserveStats(strategy, snapMs, nodes, ocrLog));
         return sb.ToString();
     }
 
@@ -295,8 +309,13 @@ public sealed partial class Agent : IDisposable
         var dialog = Windows.List().FirstOrDefault(x => x.OwnerId == w.Id && x.Kind == "dialog"); // z-order: newest first
         return dialog is null ? s.LastWindow : (nint)dialog.Handle;
     }
-    static Dictionary<string, object?> ObserveStats(string strategy, long snapshotMs, int? nodes) =>
-        new() { ["strategy"] = strategy, ["snapshot_ms"] = snapshotMs, ["nodes"] = nodes };
+    /// <param name="ocr">OCR counts to journal with it (never OCR text).</param>
+    static Dictionary<string, object?> ObserveStats(string strategy, long snapshotMs, int? nodes, Dictionary<string, object?>? ocr = null)
+    {
+        var d = new Dictionary<string, object?> { ["strategy"] = strategy, ["snapshot_ms"] = snapshotMs, ["nodes"] = nodes };
+        foreach (var (k, v) in ocr ?? []) d[k] = v;
+        return d;
+    }
 
     (nint Hwnd, int? Elem) ResolveScope(Session s, string? target, WindowSelector? winSel)
     {

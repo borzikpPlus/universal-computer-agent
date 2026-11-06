@@ -32,6 +32,11 @@ public sealed record ActionContext
     public bool TargetIsPassword { get; init; }
     /// <summary>The target is a screen point (capture/window coordinates), not a named element.</summary>
     public bool ByPoint { get; init; }
+    /// <summary>
+    /// Text read by OCR at the target. Pixels can be misread or planted, so it may only raise the risk, and it never
+    /// appears in a verdict's reason (reasons reach the journal).
+    /// </summary>
+    public string? OcrText { get; init; }
     /// <summary>Host of the page for browser targets (web.telegram.org…).</summary>
     public string? Host { get; init; }
 }
@@ -133,6 +138,15 @@ public static partial class RiskClassifier
 
     public static Verdict Classify(ActionContext c)
     {
+        if (!string.IsNullOrWhiteSpace(c.OcrText))
+        {
+            // Judged without the OCR text and with it: the higher verdict wins, so a misread or planted label can make
+            // an action ask, never make one that asks pass ("unnamed spot in a messenger" stays unnamed to the gate).
+            var plain = Classify(c with { OcrText = null });
+            var seen = Classify(c with { OcrText = null, Name = string.Join(' ', new[] { c.Name, c.OcrText }.Where(x => !string.IsNullOrWhiteSpace(x))) });
+            if (seen.Risk <= plain.Risk) return plain;
+            return seen with { Reason = $"the text read by OCR there looks like {(seen.Kind.Length > 0 ? seen.Kind : seen.Risk.ToString())}" };
+        }
         string app = c.App ?? "";
         bool messenger = IsMessenger(c);
         bool mail = HostIn(c.Host, MailHosts) || IsMailTitle(c.WindowTitle);

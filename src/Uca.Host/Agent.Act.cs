@@ -75,6 +75,8 @@ public sealed partial class Agent
                     $"{action} on a bare window would press its centre unjudged; use an element ref (observe {t.Window?.Id}) or at:[x,y]");
             // A drag that ends on the element it started from is a press+release on it: judge it as a click.
             risk = await Gate(s, action == "drag" && DragEndsOnSource(a, t) ? "click" : action, a, t, ct);
+            // The user may have taken minutes to answer: pixels the dialog described are read again before acting.
+            if (risk == Risk.R3 && t.OcrId is int oid) t = OcrStillApproved(t, oid);
             if (_approved is { } ok)
             {
                 Recheck(ok, t); // the background (pattern) paths act right away
@@ -215,7 +217,16 @@ public sealed partial class Agent
         if (elem is int eid)
         {
             var e = Uia.Resolve(hwnd, eid);
-            var lbl = $"{info.Id}.e{eid} {e.Node.Role} \"{Format.Clip(e.Node.Name, 40)}\"" + (e.Rebound ? " (rebound)" : "");
+            // An OCR line is pixels: re-read before acting, then a click at its fresh spot. Its label carries no text
+            // (labels reach the journal); the gate still judges that text.
+            if (e.Node.Src == ElementSource.Ocr && action != "read")
+            {
+                var (p, seen) = VerifyOcr(hwnd, info, eid);
+                return PointTarget(action, a, hwnd, info, p, $"{info.Id}.e{eid} ocr@({p.X - info.Bounds.X},{p.Y - info.Bounds.Y})")
+                    with { PointText = seen, OcrId = eid, Display = Windows.Displays.Current().Version, Anchor = (hwnd, info.Bounds) };
+            }
+            var lbl = e.Node.Src == ElementSource.Ocr ? $"{info.Id}.e{eid} ocr"
+                : $"{info.Id}.e{eid} {e.Node.Role} \"{Format.Clip(e.Node.Name, 40)}\"" + (e.Rebound ? " (rebound)" : "");
             e.Rebound = false;
             return new Target(hwnd, info, e, null, lbl);
         }
@@ -286,9 +297,9 @@ public sealed partial class Agent
         var focused = t.Element is null && action is "type" or "key" && t.Hwnd != 0 && WindowService.Foreground() == t.Hwnd
             ? Uia.FocusedElement(out _) : null;
         // A screen point has no name of its own: ask UI Automation what is under it, so a "Send" button clicked by
-        // coordinates is still recognised as sending. An OCR line adds the text seen there.
+        // coordinates is still recognised as sending. An OCR line adds the text seen there, which may only raise the risk.
         var atPoint = t.Element is null && t.Point is not null ? t.AtPoint : null;
-        var pointName = string.Join(' ', new[] { atPoint?.Name, t.PointText }.Where(x => !string.IsNullOrWhiteSpace(x)));
+        var pointName = atPoint?.Name ?? "";
         var ctx = new ActionContext
         {
             Action = action,
@@ -302,6 +313,7 @@ public sealed partial class Agent
             Op = A.Str(a, "op"),
             TargetIsPassword = (t.Element?.Node ?? atPoint ?? focused)?.Has(ElementFlags.Password) ?? false,
             ByPoint = t.Element is null && t.Point is not null,
+            OcrText = t.PointText,
         };
         if (ctx.TargetIsPassword && action is "type" or "set_value") s.Secret = true;
         var risk = await Confirm(ctx, t.Label, focused?.Value, ct, TabOfWindow(t.Window)?.Url);
@@ -422,6 +434,7 @@ public sealed partial class Agent
         if (ctx.Host is not null) details.Append("Сайт: ").Append(ctx.Host).Append('\n');
         if (ConfirmContext.Address(url) is { } addr) details.Append("Адрес: ").Append(Format.Clip(addr, 120)).Append('\n');
         details.Append("Цель: ").Append(label).Append('\n');
+        if (ctx.OcrText is { Length: > 0 } seen) details.Append("Текст там (распознан OCR): «").Append(Format.Clip(seen, 120)).Append("»\n");
         details.Append("Почему спрашиваю: ").Append(reason).Append('\n');
         if (ctx.Text is { Length: > 0 } txt)
         {
@@ -797,12 +810,19 @@ public sealed partial class Agent
             VirtualDesktops.RefuseAct(Windows.Describe(h));
             TrayWindows.RefuseAct(Windows.Describe(h));
             var e = Uia.Resolve(h, r.ItemId);
-            return e.Node.Bounds.Center;
+            return e.Node.Src == ElementSource.Ocr ? OcrDrop(h, r.ItemId) : e.Node.Bounds.Center;
         }
         if (to.Length > 1 && to[0] == 'e' && int.TryParse(to.AsSpan(1), out var id))
-            return Uia.Resolve(t.Hwnd, id).Node.Bounds.Center;
+        {
+            var de = Uia.Resolve(t.Hwnd, id);
+            return de.Node.Src == ElementSource.Ocr ? OcrDrop(t.Hwnd, id) : de.Node.Bounds.Center;
+        }
         throw new UcaException(ErrorCodes.BadArgs, $"bad drag destination '{to}'");
     }
+
+    /// <summary>A drop on an OCR line lands where a fresh read still shows its text.</summary>
+    (int X, int Y) OcrDrop(nint hwnd, int id) =>
+        VerifyOcr(hwnd, Windows.Describe(hwnd) ?? throw new UcaException(ErrorCodes.StaleRef, "window closed"), id).Point;
 
     // ---- wait / conditions -------------------------------------------------------------------------------------
 

@@ -40,6 +40,8 @@ public static class NodeJson
             w.WriteEndArray();
         }
         if (n.Flags != ElementFlags.None) w.WriteString("flags", n.Flags.ToString());
+        if (n.Src != ElementSource.Uia) w.WriteString("src", n.Src.ToString().ToLowerInvariant());
+        if (n.Conf != 1f) w.WriteNumber("conf", n.Conf);
         if (n.Children.Count > 0)
         {
             w.WriteStartArray("children");
@@ -71,6 +73,12 @@ public static class NodeJson
         return Enum.Parse<ElementFlags>(s!);
     }
 
+    static ElementSource ParseSource(string? s) => s switch
+    {
+        "uia" => ElementSource.Uia, "dom" => ElementSource.Dom, "ocr" => ElementSource.Ocr,
+        _ => throw new JsonException($"unknown src '{s}'"),
+    };
+
     static ElementNode ReadNode(JsonElement e, ElementNode? parent)
     {
         var n = new ElementNode { Parent = parent };
@@ -91,6 +99,11 @@ public static class NodeJson
                     n.Bounds = new Rect(v[0].GetInt32(), v[1].GetInt32(), v[2].GetInt32(), v[3].GetInt32());
                     break;
                 case "flags": n.Flags = ParseFlags(v.GetString()); break;
+                case "src": n.Src = ParseSource(v.GetString()); break;
+                case "conf":
+                    n.Conf = v.GetSingle();
+                    if (n.Conf is not (>= 0f and <= 1f)) throw new JsonException($"conf {n.Conf} outside 0..1");
+                    break;
                 case "children":
                     foreach (var c in v.EnumerateArray()) n.Children.Add(ReadNode(c, n));
                     break;
