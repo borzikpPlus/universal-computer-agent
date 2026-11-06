@@ -799,14 +799,22 @@ public sealed partial class Agent
     void FocusForTyping(Target t)
     {
         if (t.Hwnd != 0 && t.Window?.Kind != "menu") Windows.Activate(t.Hwnd, Input);
-        if (t.Element is { } e && !e.Node.Has(ElementFlags.Focused))
+        if (t.Element is { } e)
         {
-            try { Uia.Focus(e); }
-            catch (UcaException)
+            // Checked live, not by the snapshot's flag: a window restores its own saved focus as it activates, possibly
+            // after UCA set it (live: a Save As dialog whose activation the focus guard took back early restored the focus
+            // to its address bar, and Enter went there instead of saving). Set, let the window settle, check again.
+            for (int i = 0; i < 3 && !Uia.IsFocused(e); i++)
             {
-                var p = PointOf(t);
-                BeforeMouse(t.Hwnd);
-                Input.Click(p.X, p.Y, target: t.Hwnd);
+                try { Uia.Focus(e); }
+                catch (UcaException)
+                {
+                    var p = PointOf(t);
+                    BeforeMouse(t.Hwnd);
+                    Input.Click(p.X, p.Y, target: t.Hwnd);
+                    return;
+                }
+                Thread.Sleep(40);
             }
         }
         else if (t.Point is not null)

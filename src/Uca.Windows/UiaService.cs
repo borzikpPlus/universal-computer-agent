@@ -683,6 +683,14 @@ public sealed class UiaService
         return entries.LastOrDefault(e => prefer(e.Node)) ?? entries.LastOrDefault(e => e.Node.Name.Length > 0) ?? entries[^1];
     });
 
+    /// <summary>The element has the keyboard focus right now (live, not the snapshot's flag).</summary>
+    public bool IsFocused(Entry e)
+    {
+        if (e.El is null || e.Node.Src == ElementSource.Ocr) return false;
+        try { return _uia.CompareElements(e.El, _uia.GetFocusedElement()) != 0; }
+        catch (Exception uiaEx) when (IsUia(uiaEx)) { return false; }
+    }
+
     public ElementNode? FocusedElement(out nint hwnd)
     {
         hwnd = 0;
