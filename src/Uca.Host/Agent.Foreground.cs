@@ -93,7 +93,9 @@ public sealed partial class Agent
     {
         // Inside a burst (navigate's address bar) the shield, the pin and the give-back are the burst's: a second shield
         // would drop its held keys and end it early, a give-back would hand the user's window the burst's keys.
-        if (_inBurst > 0) return body();
+        if (_inBody > 0) return body();
+        // A burst a plan's last step left open is not this action's: it wraps up first (P2.T19).
+        if (Plan.Current is not null) ClosePlan(null);
         EnterFocus();
         try { return QuietlyCore(body); }
         finally
@@ -157,11 +159,17 @@ public sealed partial class Agent
         public nint PrevFg;
         public long TrackedBefore, ShieldStart;
         public bool Restore;
+        /// <summary>Plan steps that ran in it (the one that opened it included).</summary>
+        public int Steps = 1;
     }
 
     PlanBursts<BurstScope>? _planBursts;
     /// <summary>P2.T19: the burst a plan keeps open across its steps in one app (see <see cref="PlanBursts{T}"/>).</summary>
-    PlanBursts<BurstScope> Plan => _planBursts ??= new(CloseBurst);
+    PlanBursts<BurstScope> Plan => _planBursts ??= new(CloseKept);
+    /// <summary>Set by the plan for one act step: its burst may stay open, the next step being one that may join it.</summary>
+    bool _keepForNext;
+    /// <summary>A burst's body runs (its own or a joined step's): background actions in it are the burst's.</summary>
+    int _inBody;
     /// <summary>The window and app the running act step works on (set by ActCore; 0 for browser tab actions): what a plan burst joins by.</summary>
     nint _stepWindow;
     int _stepPid;
@@ -169,7 +177,7 @@ public sealed partial class Agent
     /// <summary>What the plan burst's decisions need now. The heartbeat (only with a burst open) also extends its shield.</summary>
     PlanBursts<BurstScope>.Facts PlanFacts() => new(Environment.TickCount64, Plan.Current is null ? 0 : Ui.ShieldHeartbeat(),
         UserChose: Plan.Current is { } b && Ui.Focus.UserWindow != b.TrackedBefore,
-        Stop: Ui.ControlDisabled || _userStopped || _recheck is not null, Pinned: _pinned != 0);
+        Stop: Ui.ControlDisabled || _userStopped || _recheck is not null, Pinned: _pinned != 0, MouseHeld: _burstMode == ShieldMode.Full);
 
     /// <param name="peek">A read-only look at a covered window (journaled as a peek, not an action).</param>
     /// <param name="merge">Input on the step's window that may share a burst with the plan's next steps there (P2.T19).</param>
@@ -183,13 +191,39 @@ public sealed partial class Agent
         bool kept = false;
         try
         {
-            var result = await body();
+            T result;
+            _inBody++;
+            try { result = await body(); }
+            finally { _inBody--; }
             // The agent showed this window on purpose (window activate, focus, tab activate): the one to keep from now on.
             if (keepFocus && WindowService.Foreground() is var shown and not 0) Ui.Focus.Reset(shown);
-            kept = Plan.Keep(b, _stepPid, merge, b.ShieldStart);
+            kept = _keepForNext && Plan.Keep(b, _stepPid, merge, b.ShieldStart);
             return result;
         }
         finally { if (!kept) CloseBurst(b); }
+    }
+
+    /// <summary>
+    /// The wrap-up of a burst plan steps shared: journaled on its own ("plan_burst"), since the steps' records were
+    /// written while it was still open.
+    /// </summary>
+    void CloseKept(BurstScope b)
+    {
+        var c = Ledger.Value;
+        var stepRecord = c?.Dist;
+        var own = new DisturbanceRecord();
+        if (c is not null) c.Dist = own;
+        try { CloseBurst(b); }
+        finally
+        {
+            if (c is not null)
+            {
+                c.Dist = stepRecord;
+                var e = new Dictionary<string, object?> { ["kind"] = "plan_burst", ["steps"] = b.Steps };
+                own.WriteTo(e);
+                Journal.Write(e);
+            }
+        }
     }
 
     /// <summary>A plan step inside the burst an earlier step left open: no idle wait, no new shield, no give-back now.</summary>
@@ -198,13 +232,21 @@ public sealed partial class Agent
         if (join == PlanBursts<BurstScope>.Join.WithMouse) BeforeMouse(_stepWindow);
         Dist().Raise(_pinned != 0 ? BurstTier.Keys : BurstTier.Front); // bursts stays 0: this step opened none
         if (Ledger.Value is { } c) c.Merged++;
+        Plan.Current!.Steps++;
         Input.BeginAction();
-        try { return await body(); }
+        bool keep = _keepForNext;
+        try
+        {
+            _inBody++;
+            try { return await body(); }
+            finally { _inBody--; }
+        }
         catch
         {
-            Plan.Close(); // a failed step ends the burst: the next one starts from a fresh look
+            keep = false; // a failed step ends the burst: the next one starts from a fresh look
             throw;
         }
+        finally { if (!keep) ClosePlan(null); } // stays open only for a next step that joins it
     }
 
     async Task<BurstScope> OpenBurst(CancellationToken ct, bool keepFocus, int shieldMs, int waitIdleMs, bool keyboard, bool peek)

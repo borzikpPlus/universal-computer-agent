@@ -68,7 +68,7 @@ public sealed partial class Agent
                 Ui.SetCurrent(action, app);
                 var (bvia, bextra, brisk) = await ActBrowser(s, action, a, target is null ? null : tabRef, ct);
                 risk = brisk;
-                if (A.Obj(a, "expect") is { } bexp) { await WaitFor(s, bexp, ExpectMs(a), ct, firstMiss: Plan.Close); bextra += " expect=ok"; }
+                if (A.Obj(a, "expect") is { } bexp) { await WaitFor(s, bexp, ExpectMs(a), ct, firstMiss: ClosePlanQuiet); bextra += " expect=ok"; }
                 Log(s, "act", label, sw, extra: new() { ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(), ["via"] = bvia });
                 failed = null;
                 return $"ok {action} {label} via={bvia} {sw.ElapsedMilliseconds}ms{bextra}";
@@ -107,7 +107,7 @@ public sealed partial class Agent
             if (_userStopped) extra += " (the user pressed Esc during this step: stop and ask them)";
             if (A.Obj(a, "expect") is { } exp)
             {
-                await WaitFor(s, exp, ExpectMs(a), ct, firstMiss: Plan.Close); // under the lease either way
+                await WaitFor(s, exp, ExpectMs(a), ct, firstMiss: ClosePlanQuiet); // under the lease either way
                 extra += " expect=ok";
             }
             Log(s, "act", label, sw, extra: new() { ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(), ["via"] = via });
@@ -121,6 +121,7 @@ public sealed partial class Agent
         }
         catch (UcaException ex)
         {
+            ClosePlan(null); // before the fresh view below: nothing more runs while a plan burst holds the user's input
             failed = ex.Code;
             Log(s, "act", label, sw, ok: false, code: ex.Code, extra: new()
             {
@@ -1100,6 +1101,8 @@ public sealed partial class Agent
             // The wait freezes, its deadline with it, and resumes when they are back; a long lock ends it.
             if (!WindowService.OnInputDesktop())
             {
+                firstMiss?.Invoke(); // locked: this wait may last minutes
+                firstMiss = null;
                 long lockedAt = Environment.TickCount64;
                 while (!WindowService.OnInputDesktop())
                 {

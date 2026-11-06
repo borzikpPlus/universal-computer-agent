@@ -81,7 +81,7 @@ public sealed partial class Agent
         catch (OperationCanceledException) { rc.Out.Append("CANCELLED\n"); stopped = true; }
         finally
         {
-            try { Plan.Close(); } // the plan's last burst wraps up before its effects are read
+            try { ClosePlan(rc.Out); } // the plan's last burst wraps up before its effects are read
             finally
             {
                 Plan.Planning = false;
@@ -131,12 +131,12 @@ public sealed partial class Agent
                     throw new UcaException(ErrorCodes.Disabled, "the user disabled computer control (tray / Ctrl+Alt+Esc); ask them to re-enable");
                 if (depth == 0) rc.TopRan = true;
                 var st = Substitute(steps[i], rc.Vars);
-                // An open burst ends before a sleep, and once it is 2 s old or should stop (P2.T19).
-                Plan.BeforeStep(sleeps: A.Get(st, "sleepMs") is not null, PlanFacts());
+                // An open burst ends before any step that may not join it, and once it is 2 s old or should stop (P2.T19).
+                Plan.BeforeStep(closes: !PlanSteps.MayJoin(st), PlanFacts());
                 if (A.Obj(st, "wait") is { } cond)
                 {
                     var w0 = Stopwatch.StartNew();
-                    await WaitFor(s, cond, Math.Clamp(A.Int(st, "timeoutMs") ?? 5000, 0, MaxWaitMs), ct, firstMiss: Plan.Close);
+                    await WaitFor(s, cond, Math.Clamp(A.Int(st, "timeoutMs") ?? 5000, 0, MaxWaitMs), ct, firstMiss: ClosePlanQuiet);
                     rc.Out.Append(no).Append(" ok wait ").Append(w0.ElapsedMilliseconds).Append("ms\n");
                 }
                 else if (A.Int(st, "sleepMs") is int ms)
@@ -194,14 +194,23 @@ public sealed partial class Agent
                     foreach (var p in set.EnumerateObject()) { rc.Vars[p.Name] = p.Value.ToString(); rc.Assigned.Add(p.Name); }
                     rc.Out.Append(no).Append(" ok set\n");
                 }
-                else rc.Out.Append(no).Append(' ')
-                    .Append(await ActCore(s, st, leaseHeld: true, ct, (t, risk) => Note(rc, at, raw, t.Window, (t.Picked ?? t.Element)?.Node, risk), noView: rc.InRetry))
-                    .Append('\n');
+                else
+                {
+                    // Its burst may stay open only for a next step that joins it, and when it waits for nothing itself (P2.T19).
+                    _keepForNext = PlanSteps.KeepsFor(st, i + 1 < steps.Count ? steps[i + 1] : null);
+                    try
+                    {
+                        rc.Out.Append(no).Append(' ')
+                            .Append(await ActCore(s, st, leaseHeld: true, ct, (t, risk) => Note(rc, at, raw, t.Window, (t.Picked ?? t.Element)?.Node, risk), noView: rc.InRetry))
+                            .Append('\n');
+                    }
+                    finally { _keepForNext = false; }
+                }
                 rc.Ok++;
             }
             catch (UcaException ex)
             {
-                Plan.Close(); // a failed step ends the burst (P2.T19)
+                ClosePlan(rc.Out); // a failed step ends the burst (P2.T19)
                 rc.Out.Append(no).Append(" ERR ").Append(ex.Code).Append(": ").Append(ex.Message).Append('\n');
                 if (ex.Context is not null) rc.Out.Append("  ctx: ").Append(ex.Context).Append('\n');
                 if (ex.View is not null) rc.Out.Append(ex.View);
@@ -214,7 +223,7 @@ public sealed partial class Agent
                 // A bug or bad input deep inside: keep the report of what already ran (a sent message must not be
                 // re-sent because the result said only "INTERNAL"), then stop.
                 Host.Log.Error(ex, $"run step {no}");
-                Plan.Close();
+                ClosePlan(rc.Out);
                 rc.Out.Append(no).Append(" ERR ").Append(ErrorCodes.Internal).Append(": ").Append(ex.GetType().Name).Append(": ").Append(ex.Message).Append('\n');
                 rc.FailedAt ??= no;
                 rc.Halt = true;
@@ -224,6 +233,22 @@ public sealed partial class Agent
         }
         return true;
     }
+
+    /// <summary>
+    /// Wraps a plan's open burst up (P2.T19). A failure there (a replay refused on a locked desktop) is reported in the
+    /// plan's output, never thrown over it: the steps that already ran (a sent message) must still be shown.
+    /// </summary>
+    void ClosePlan(StringBuilder? report)
+    {
+        try { Plan.Close(); }
+        catch (Exception ex)
+        {
+            if (ex is not UcaException) Host.Log.Error(ex, "plan burst wrap-up");
+            report?.Append("burst wrap-up: ").Append(ex is UcaException u ? $"{u.Code}: {u.Message}" : ex.GetType().Name).Append('\n');
+        }
+    }
+
+    void ClosePlanQuiet() => ClosePlan(null);
 
     async Task<bool> Retry(Session s, List<JsonElement> group, int tries, int delayMs, RunCtx rc, string no, string at, int depth, CancellationToken ct)
     {
@@ -266,7 +291,7 @@ public sealed partial class Agent
     async Task<bool> Holds(Session s, JsonElement cond, int waitMs, CancellationToken ct)
     {
         if (waitMs <= 0) return Eval(s, cond);
-        try { await WaitFor(s, cond, waitMs, ct, firstMiss: Plan.Close); return true; }
+        try { await WaitFor(s, cond, waitMs, ct, firstMiss: ClosePlanQuiet); return true; }
         catch (UcaException e) when (e.Code == ErrorCodes.Timeout) { return false; }
     }
 

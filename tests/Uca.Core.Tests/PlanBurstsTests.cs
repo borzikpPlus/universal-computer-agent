@@ -1,57 +1,59 @@
+using System.Text.Json;
 using Uca.Core;
 
 namespace Uca.Core.Tests;
 
 /// <summary>
-/// P2.T19 with a fake executor: it drives <see cref="PlanBursts{T}"/> the way the host's ForegroundAsync does (join, or
-/// open; run the body; keep or close) and counts the bursts opened and wrapped up, i.e. the focus flips of a plan.
+/// P2.T19 with a fake executor: it drives <see cref="PlanBursts{T}"/> the way the host does (BeforeStep for every plan
+/// step; for one that needs a burst: join, or open; run the body; keep for the next step or close) and counts the
+/// bursts opened and wrapped up, i.e. the focus flips of a plan.
 /// </summary>
 public class PlanBurstsTests
 {
-    sealed class Burst(int id) { public int Id = id; public bool Pinned; }
+    sealed class Burst(int id) { public int Id = id; public bool Pinned, MouseHeld; }
 
     sealed class FakeHost
     {
         public readonly List<int> Closed = [];
         public int Opened, Joined, Escalated;
         public long Now = 1000, ShieldLeft = 4000;
-        public bool UserChose, Stop;
+        public bool UserChose, Stop, PinFails;
         public readonly PlanBursts<Burst> Plan;
         public FakeHost(bool planning = true)
         {
             Plan = new(b => Closed.Add(b.Id)) { Planning = planning };
         }
 
-        PlanBursts<Burst>.Facts Facts() => new(Now, Plan.Current is null ? 0 : ShieldLeft, UserChose, Stop, Plan.Current?.Pinned ?? false);
+        PlanBursts<Burst>.Facts Facts() => new(Now, Plan.Current is null ? 0 : ShieldLeft, UserChose, Stop,
+            Plan.Current?.Pinned ?? false, Plan.Current?.MouseHeld ?? true);
 
-        /// <summary>One step that needs a burst; ms is how long its body takes.</summary>
-        public void Step(int pid, bool keyboard = true, bool mergeable = true, bool fail = false, int ms = 100)
+        /// <summary>One input step that needs a burst; keepNext: the plan's next step may join (PlanSteps.KeepsFor).</summary>
+        public void Step(int pid, bool keyboard = true, bool mergeable = true, bool fail = false, int ms = 100, bool keepNext = true)
         {
-            Plan.BeforeStep(sleeps: false, Facts());
+            Plan.BeforeStep(closes: false, Facts());
             var join = Plan.TryJoin(pid, mergeable, keyboard, Facts());
             if (join != PlanBursts<Burst>.Join.No)
             {
                 Joined++;
-                if (join == PlanBursts<Burst>.Join.WithMouse) { Escalated++; Plan.Current!.Pinned = false; }
+                if (join == PlanBursts<Burst>.Join.WithMouse)
+                {
+                    Escalated++;
+                    (Plan.Current!.Pinned, Plan.Current.MouseHeld) = (false, true);
+                }
                 Now += ms;
-                if (fail) Plan.Close();
+                if (fail || !keepNext) Plan.Close();
                 return;
             }
-            var b = new Burst(++Opened) { Pinned = keyboard };
+            var b = new Burst(++Opened) { Pinned = keyboard && !PinFails, MouseHeld = !keyboard };
             long openedAt = Now;
             Now += ms;
-            if (fail || !Plan.Keep(b, pid, mergeable, openedAt)) Closed.Add(b.Id);
+            if (fail || !keepNext || !Plan.Keep(b, pid, mergeable, openedAt)) Closed.Add(b.Id);
         }
 
-        public void Sleep(int ms)
+        /// <summary>Any step that may not join: a read, wait, sleep, branch, launch, window op, tab action.</summary>
+        public void Other(int ms = 50)
         {
-            Plan.BeforeStep(sleeps: true, Facts());
-            Now += ms;
-        }
-
-        public void Read(int ms = 50)
-        {
-            Plan.BeforeStep(sleeps: false, Facts());
+            Plan.BeforeStep(closes: true, Facts());
             Now += ms;
         }
 
@@ -64,12 +66,41 @@ public class PlanBurstsTests
         var h = new FakeHost();
         h.Step(7);
         h.Step(7);
-        h.Read();
         h.Step(7);
         Assert.Empty(h.Closed); // nothing given back between the steps
         h.End();
         Assert.Equal((1, 2), (h.Opened, h.Joined));
         Assert.Equal([1], h.Closed);
+    }
+
+    [Fact]
+    public void TheLastStepThatJoinsClosesItRightAfterItself()
+    {
+        var h = new FakeHost();
+        h.Step(7);
+        h.Step(7, keepNext: false); // the plan's next step is not one that may join
+        Assert.Equal([1], h.Closed);
+        Assert.Null(h.Plan.Current);
+    }
+
+    [Fact]
+    public void NotKeptWhenTheNextStepMayNotJoin()
+    {
+        var h = new FakeHost();
+        h.Step(7, keepNext: false);
+        Assert.Equal([1], h.Closed);
+        Assert.Null(h.Plan.Current);
+    }
+
+    [Fact]
+    public void AnyOtherStepClosesItFirst()
+    {
+        var h = new FakeHost();
+        h.Step(7);
+        h.Other(); // the user's input is never held while UCA reads, waits, sleeps or navigates
+        Assert.Equal([1], h.Closed);
+        h.Step(7);
+        Assert.Equal(2, h.Opened);
     }
 
     [Fact]
@@ -118,29 +149,6 @@ public class PlanBurstsTests
     }
 
     [Fact]
-    public void ReadsDoNotStretchTheHoldPastTheCap()
-    {
-        var h = new FakeHost();
-        h.Step(7);
-        h.Read(1200);
-        h.Read(1200); // the burst is 1300 ms old before this read: still open
-        Assert.Empty(h.Closed);
-        h.Read(); // 2500 ms old: closed before this read
-        Assert.Equal([1], h.Closed);
-    }
-
-    [Fact]
-    public void ASleepClosesIt()
-    {
-        var h = new FakeHost();
-        h.Step(7);
-        h.Sleep(300);
-        Assert.Equal([1], h.Closed);
-        h.Step(7);
-        Assert.Equal(2, h.Opened);
-    }
-
-    [Fact]
     public void AFailedStepEndsTheBurst()
     {
         var h = new FakeHost();
@@ -179,8 +187,8 @@ public class PlanBurstsTests
         var h = new FakeHost();
         h.Step(7);
         h.UserChose = true;
-        h.Read();
-        Assert.Equal([1], h.Closed);
+        h.Step(7);
+        Assert.Equal((2, 0), (h.Opened, h.Joined));
 
         var g = new FakeHost();
         g.Step(7);
@@ -196,8 +204,27 @@ public class PlanBurstsTests
         h.Step(7, keyboard: true);
         h.Step(7, keyboard: false);
         Assert.Equal((1, 1, 1), (h.Opened, h.Joined, h.Escalated));
-        h.Step(7, keyboard: false); // no longer pinned: a plain join
+        h.Step(7, keyboard: false); // the mouse is held now: a plain join
         Assert.Equal((2, 1), (h.Joined, h.Escalated));
+    }
+
+    /// <summary>A keyboard burst with nothing pinned (the user's window topmost, or none) still leaves their cursor live.</summary>
+    [Fact]
+    public void AMouseStepInAnUnpinnedKeyboardBurstEscalatesToo()
+    {
+        var h = new FakeHost { PinFails = true };
+        h.Step(7, keyboard: true);
+        h.Step(7, keyboard: false);
+        Assert.Equal(1, h.Escalated);
+    }
+
+    [Fact]
+    public void KeyboardStepsInAMouseBurstJustJoin()
+    {
+        var h = new FakeHost();
+        h.Step(7, keyboard: false);
+        h.Step(7, keyboard: true);
+        Assert.Equal((1, 0), (h.Joined, h.Escalated));
     }
 
     [Fact]
@@ -231,5 +258,48 @@ public class PlanBurstsTests
         p.Keep(new Burst(2), 7, true, 10);
         Assert.Equal([1], closed);
         Assert.Equal(2, p.Current!.Id);
+    }
+
+    // ---- which plan steps may join ----
+
+    static JsonElement J(string json) => JsonDocument.Parse(json).RootElement;
+
+    [Theory]
+    [InlineData("""{"action":"click","target":"w5.e3"}""")]
+    [InlineData("""{"action":"right_click","target":"w5.e3"}""")]
+    [InlineData("""{"action":"type","text":"hi"}""")]
+    [InlineData("""{"action":"key","keys":"Down Enter","target":"w5"}""")]
+    [InlineData("""{"action":"click","window":{"process":"notepad"},"query":{"role":"menuitem","name":"Файл"}}""")]
+    [InlineData("""{"action":"click","target":"c7","at":[10,20]}""")]
+    [InlineData("""{"action":"click","target":"w5.e3","expect":{"exists":{"role":"menu"}}}""")] // it may join; it only keeps nothing open after
+    public void InputActsOnAWindowMayJoin(string step) => Assert.True(PlanSteps.MayJoin(J(step)));
+
+    [Theory]
+    [InlineData("""{"action":"click","target":"t3.e5"}""")]  // a tab: its DOM path can take seconds
+    [InlineData("""{"action":"type","target":" t3","text":"x"}""")]
+    [InlineData("""{"action":"launch","app":"notepad"}""")]
+    [InlineData("""{"action":"window","target":"w5","op":"minimize"}""")]
+    [InlineData("""{"action":"focus","target":"w5.e3"}""")]
+    [InlineData("""{"action":"navigate","target":"w5","url":"x"}""")]
+    [InlineData("""{"action":"eval","target":"t3","text":"1"}""")]
+    [InlineData("""{"action":"${what}","target":"w5.e3"}""")]
+    [InlineData("""{"action":"click","target":"${ref}"}""")]
+    [InlineData("""{"read":{"target":"w5.e3"},"as":"v"}""")]
+    [InlineData("""{"wait":{"exists":{"role":"menu"}},"timeoutMs":500}""")]
+    [InlineData("""{"sleepMs":200}""")]
+    [InlineData("""{"if":{"exists":{"role":"menu"}},"then":[]}""")]
+    [InlineData("""{"retry":2,"steps":[{"action":"click","target":"w5.e3"}]}""")]
+    [InlineData("""{"set":{"a":"b"}}""")]
+    public void EverythingElseMayNot(string step) => Assert.False(PlanSteps.MayJoin(J(step)));
+
+    [Fact]
+    public void KeepsOnlyForAJoiningNextStepAndWithoutAnExpect()
+    {
+        var click = J("""{"action":"click","target":"w5.e3"}""");
+        var read = J("""{"read":{"target":"w5.e3"},"as":"v"}""");
+        Assert.True(PlanSteps.KeepsFor(click, click));
+        Assert.False(PlanSteps.KeepsFor(click, read));
+        Assert.False(PlanSteps.KeepsFor(click, null)); // the last step of its list
+        Assert.False(PlanSteps.KeepsFor(J("""{"action":"click","target":"w5.e3","expect":{"exists":{"role":"menu"}}}"""), click));
     }
 }
