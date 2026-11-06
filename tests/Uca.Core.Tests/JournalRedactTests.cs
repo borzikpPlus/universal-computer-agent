@@ -51,7 +51,58 @@ public class JournalRedactTests
 
         var big = new JsonArray();
         for (int i = 0; i < 100; i++) big.Add(new JsonObject { ["action"] = "click", ["target"] = $"w1.e{i}", ["url"] = url });
-        Assert.IsAssignableFrom<JsonValue>(JournalRedact.Args(new JsonObject { ["steps"] = big }, false));
+        var capped = JournalRedact.Args(new JsonObject { ["steps"] = big }, false)!;
+        Assert.Equal(["clipped"], capped.AsObject().Select(p => p.Key));
+        // Already redacted before the cut: a scrub leaves it as it is (it used to digest it again each time).
+        var line = new JsonObject { ["kind"] = "call", ["args"] = capped.DeepClone() }.ToJsonString();
+        Assert.Same(line, JournalRedact.ScrubLine(line));
+    }
+
+    [Fact]
+    public void ConditionDumpsAndSelectorStringsLoseTheirNames()
+    {
+        // A wait timeout quotes the condition's raw JSON: escaped Cyrillic, quotes made into ' by Clip, cut at 160.
+        var args = """{"until":{"exists":{"window":"w9","name~":"Привет"}},"timeoutMs":100}""";
+        var hidden = JournalRedact.HiddenIn(args);
+        var escaped = System.Text.Json.JsonSerializer.SerializeToElement(System.Text.Json.JsonDocument.Parse(args).RootElement).GetProperty("until").GetRawText();
+        Assert.Contains("\\u041F", escaped); // as the daemon re-serializes a call's args
+        foreach (var cut in new[] { 200, 60, 50 })
+        {
+            var m = JournalRedact.Text("condition not met in 100ms: " + Format.Clip(escaped, cut), hidden)!;
+            Assert.DoesNotContain("\\u041F", m);
+            Assert.DoesNotContain("Прив", m);
+        }
+        var msg = JournalRedact.Text("condition not met in 100ms: " + Format.Clip(escaped, 200), hidden)!;
+        Assert.Contains("'window':'w9'", msg); // refs stay
+        // Selector dumps hide their names by position: names that came from ${x} were never in the args.
+        var run = JournalRedact.Text("3 ERR TARGET_NOT_FOUND: {role:button,name:Анна Петрова} not found in w5; {process:telegram,title~:Ян}")!;
+        Assert.DoesNotContain("Анна", run);
+        Assert.DoesNotContain("Ян", run);
+        Assert.Contains("{role:button,name:#", run);
+        Assert.Contains("{process:telegram,title~:#", run);
+        Assert.Equal(run, JournalRedact.Text(run));
+        // Booleans, numbers and prose stay; a hidden word does not cut a longer one apart.
+        Assert.Equal("use observe {target:'t3',text:true}, max:20", JournalRedact.Text("use observe {target:'t3',text:true}, max:20"));
+        Assert.Equal("w5.e3 menuitem 'File'", JournalRedact.Text("w5.e3 menuitem 'File'", ["menu"]));
+    }
+
+    [Fact]
+    public void BrokenArgsNeverBreakTheCallOrTheScrub()
+    {
+        Assert.Empty(JournalRedact.HiddenIn("""{"query":{"name":"A","name":"B"}}""")); // duplicate keys: no throw
+        var dup = """{"kind":"call","args":{"query":{"name":"Анна","name":"Б"}}}""";
+        Assert.DoesNotContain("Анна", JournalRedact.ScrubLine(dup));
+    }
+
+    [Fact]
+    public void PolicyAllowancesHashTitleAndReasonButKeepTheRule()
+    {
+        var line = """{"kind":"policy_allow","action":"click","app":"telegram","title":"Анна — Telegram","what":"send","reason":"button \"Отправить\" sends","rule":"send в telegram (окно содержит «Анна»)"}""";
+        var once = JournalRedact.ScrubLine(line);
+        Assert.DoesNotContain("Анна — Telegram", once);
+        Assert.DoesNotContain("Отправить", once);
+        Assert.Contains("«Анна»", once); // the user's own rule, as written
+        Assert.Same(once, JournalRedact.ScrubLine(once));
     }
 
     [Fact]

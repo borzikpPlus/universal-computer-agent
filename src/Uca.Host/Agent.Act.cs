@@ -417,8 +417,9 @@ public sealed partial class Agent
         if (Policy.Active.Match(ctx, verdict.Kind) is not { } rule) return false;
         Journal.Write(new()
         {
-            ["kind"] = "policy_allow", ["action"] = ctx.Action, ["app"] = ctx.Host ?? ctx.App, ["title"] = Format.Clip(ctx.WindowTitle, 60),
-            ["what"] = verdict.Kind, ["reason"] = verdict.Reason, ["rule"] = rule.ToString(),
+            // The window's title and the reason's quoted names are on-screen text: hashed (the rule is the user's own).
+            ["kind"] = "policy_allow", ["action"] = ctx.Action, ["app"] = ctx.Host ?? ctx.App, ["title"] = JournalRedact.Name(ctx.WindowTitle),
+            ["what"] = verdict.Kind, ["reason"] = JournalRedact.Text(verdict.Reason), ["rule"] = rule.ToString(),
         });
         return true;
     }

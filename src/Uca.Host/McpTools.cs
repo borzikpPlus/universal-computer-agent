@@ -75,7 +75,8 @@ static class McpTools
             // run/workflow: report the failing step(s).
             e["ok"] = false;
             e["code"] = "RUN_FAILED";
-            e["msg"] = Msg(string.Join(" | ", lines.Where(l => l.Contains(" ERR ")).Take(3)), 400);
+            // Each line on its own: a stray quote in one must not pair with the next line's.
+            e["msg"] = Msg(string.Join(" | ", lines.Where(l => l.Contains(" ERR ")).Take(3).Select(l => JournalRedact.Text(l, hidden, s.Secret))), 400);
         }
         return e;
     }

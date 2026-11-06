@@ -33,17 +33,31 @@ public static class JournalRedact
     /// </summary>
     public static JsonNode? Args(JsonNode? n, bool secret, List<string>? hidden = null)
     {
-        var r = Inner(n, secret, hidden);
-        var json = r?.ToJsonString(Opts) ?? "";
-        return json.Length > MaxArgsJson ? JsonValue.Create(Format.Clip(json, MaxArgsJson)) : r;
+        JsonNode? r;
+        string json;
+        try
+        {
+            r = Inner(n, secret, hidden);
+            json = r?.ToJsonString(Opts) ?? "";
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            return new JsonObject { ["unreadable"] = true }; // duplicate keys: nothing of it can be told apart
+        }
+        // Capped: already redacted, then clipped; marked as such so a scrub leaves it as it is.
+        return json.Length > MaxArgsJson ? new JsonObject { [Clipped] = Format.Clip(json, MaxArgsJson) } : r;
     }
+
+    const string Clipped = "clipped";
+
+    static bool IsClipped(JsonNode? n) => n is JsonObject o && o.Count == 1 && o[Clipped] is JsonValue;
 
     /// <summary>The strings <see cref="Args"/> hides in these raw arguments (for the messages of the same call).</summary>
     public static List<string> HiddenIn(string argsJson)
     {
         var hidden = new List<string>();
         try { Args(JsonNode.Parse(argsJson), false, hidden); }
-        catch (JsonException) { }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException) { }
         return hidden;
     }
 
@@ -149,18 +163,45 @@ public static class JournalRedact
     /// </summary>
     public static string? Label(string? s) => string.IsNullOrEmpty(s) ? s : LabelName.Replace(s, TagQuoted);
 
+    // A selector or condition dumped into a message: {role:button,name~:Ответить Анне} (Selector.ToString) or
+    // {'exists':{'name~':'П…'}} (a condition's raw JSON through Format.Clip, which makes " into '). The values of
+    // its text-bearing keys, quoted or not, a clipped quote included; true/false/numbers are not text.
+    static readonly Regex DumpedValue = new(
+        "(?<pre>(?:^|[{,\\s])(?<q>['\"]?)(?:name[~^/]?|title~?|text|value|query)\\k<q>:)" +
+        "(?!(?:true|false|-?\\d+)(?:[,}\\s]|$))(?<v>'[^']*'?|\"[^\"]*\"?|[^,}\\s'\"][^,}]*)", RegexOptions.Compiled);
+
+    static string TagDumped(System.Text.RegularExpressions.Match m)
+    {
+        var v = m.Groups["v"].Value;
+        bool quoted = v[0] is '\'' or '"', closed = quoted && v.Length > 1 && v[^1] == v[0];
+        var inner = quoted ? v[1..(closed ? ^1 : ^0)] : v.TrimEnd();
+        if (inner.Length == 0 || inner == Masked || TagRx.IsMatch(inner)) return m.Value;
+        var tag = Tag(inner);
+        return m.Groups["pre"].Value + (quoted ? v[0] + tag + (closed ? v[0].ToString() : "") : tag + v[inner.Length..]);
+    }
+
     /// <summary>
     /// An error message the journal may keep: the strings <see cref="Args"/> hid from the same call ("***" in a password
-    /// field), then every quoted name, become "#sha8". Hide before clipping: a cut quote is not found.
+    /// field), as written and as JSON-escaped (a condition's raw JSON), then the values of dumped selectors and
+    /// conditions, then every quoted name, become "#sha8". Hide before clipping: a cut quote is not found.
     /// </summary>
     public static string? Text(string? s, IReadOnlyCollection<string>? hidden = null, bool secret = false)
     {
         if (string.IsNullOrEmpty(s)) return s;
         if (hidden is not null)
-            foreach (var h in hidden.Where(h => h.Length >= 3).Distinct().OrderByDescending(h => h.Length))
-                s = s.Replace(h, secret ? Masked : Tag(h));
+            foreach (var h in hidden.Where(h => h.Trim().Length >= 2).Distinct().OrderByDescending(h => h.Length))
+            {
+                var tag = secret ? Masked : Tag(h);
+                // Whole words only: a hidden "menu" must not cut "menuitem" apart.
+                foreach (var form in new[] { h, JsonEncodedText.Encode(h).ToString(), h.Replace('"', '\'') }.Distinct())
+                    s = Regex.Replace(s, $"(?<![\\p{{L}}\\p{{N}}]){Regex.Escape(form)}(?![\\p{{L}}\\p{{N}}])", tag.Replace("$", "$$"));
+            }
+        s = DumpedValue.Replace(s, TagDumped);
         return QuotedName.Replace(s, TagQuoted);
     }
+
+    /// <summary>A name kept as its "#sha8" (a window title in a policy record); an existing tag stays.</summary>
+    public static string? Name(string? s) => string.IsNullOrEmpty(s) || TagRx.IsMatch(s) ? s : Tag(s);
 
     /// <summary>
     /// One journal line rewritten to today's rules, or the same string when nothing in it changes (so unchanged files
@@ -174,10 +215,17 @@ public static class JournalRedact
         JsonObject? e;
         try { e = JsonNode.Parse(line) as JsonObject; }
         catch (JsonException) { e = null; }
-        if (e is null) return new JsonObject { ["kind"] = "unreadable", ["len"] = line.Length }.ToJsonString(Opts);
+        var stub = new JsonObject { ["kind"] = "unreadable", ["len"] = line.Length }.ToJsonString(Opts);
+        if (e is null) return stub;
+        try { return ScrubEntry(e, line); }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return stub; } // duplicate keys
+    }
+
+    static string ScrubEntry(JsonObject e, string line)
+    {
         bool changed = false;
         var hidden = new List<string>();
-        if (e["args"] is { } args)
+        if (e["args"] is { } args && !IsClipped(args))
         {
             var before = args.ToJsonString(Opts);
             var after = args is JsonValue v && v.TryGetValue<string>(out var capped) ? Digest(capped) : Args(args, false, hidden);
@@ -187,13 +235,19 @@ public static class JournalRedact
                 changed = true;
             }
         }
-        // Labels and messages of calls and steps, as Label/Text write them now (other kinds hold none of the user's text,
-        // or, like policy records, are the user's own audit).
-        if (e["kind"] is JsonValue k && k.TryGetValue<string>(out var kind) && kind is "call" or "step")
+        // Labels and messages of calls and steps, as Label/Text write them now; a policy allowance's window title and
+        // reason (its rule is the user's own wording and stays). Other kinds hold none of the user's text.
+        var kind = e["kind"] is JsonValue k && k.TryGetValue<string>(out var kk) ? kk : null;
+        if (kind is "call" or "step")
         {
             changed |= Rewrite(e, "target", Label);
             changed |= Rewrite(e, "msg", s => Text(s, hidden));
             changed |= Rewrite(e, "ctx", s => Text(s, hidden));
+        }
+        else if (kind == "policy_allow")
+        {
+            changed |= Rewrite(e, "title", Name);
+            changed |= Rewrite(e, "reason", s => Text(s));
         }
         return changed ? e.ToJsonString(Opts) : line;
     }

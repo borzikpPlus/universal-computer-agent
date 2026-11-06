@@ -7,7 +7,8 @@
 # session store. Unsaved text is dropped only in a tab known to be the test's (its file name in the title, or its
 # marker text in the editor); any other "save?" prompt is cancelled (the window then stays, and the script says so).
 
-notepad_windows() { "$U" dev list | grep -cE ' notepad \['; }
+# A minimized window lists as `"title" notepad min` and a hidden one as `… hidden`, not with its rect.
+notepad_windows() { "$U" dev list | grep -cE '" notepad( |$)'; }
 
 require_no_notepad() {
   if [ "$(notepad_windows)" != "0" ]; then
@@ -18,9 +19,9 @@ require_no_notepad() {
 
 # front_is_test MARKER [TITLE]: Notepad's front tab shows the test's file name or holds its marker text.
 front_is_test() {
-  [ -n "${2:-}" ] && "$U" dev list | grep -E ' notepad \[' | grep -qF "$2" && return 0
+  [ -n "${2:-}" ] && "$U" dev list | grep -E '" notepad( |$)' | grep -qF "$2" && return 0
   "$U" dev mcp run '{"steps":[
- {"read":{"window":{"process":"notepad"},"query":{"role":"document"}},"prop":"text","all":true,"show":true},
+ {"read":{"window":{"process":"notepad"},"query":{"role":"doc"}},"prop":"text","all":true,"show":true},
  {"read":{"window":{"process":"notepad"},"query":{"role":"edit"}},"prop":"text","all":true,"show":true}
 ],"stopOnError":false}' 2>/dev/null | grep -qF "$1"
 }
