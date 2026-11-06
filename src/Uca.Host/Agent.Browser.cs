@@ -383,8 +383,9 @@ public sealed partial class Agent
                 if (op == "activate")
                     await ForegroundAsync(async () =>
                     {
-                        await Browser.TabCall(r.ScopeId, "tabs.activate", null, 20000, ct);
-                        await BringBrowserWindow(tab);
+                        await Browser.TabCall(r.ScopeId, "tabs.activate", TabOnly, 20000, ct);
+                        // A window UCA cannot identify: the browser is asked to show it (it may flash its button instead).
+                        if (await BringBrowserWindow(tab) is null) await Browser.TabCall(r.ScopeId, "tabs.activate", null, 20000, ct);
                         return 0;
                     }, ct, keepFocus: true);
                 else await Browser.TabCall(r.ScopeId, "tabs." + op, null, 20000, ct);
@@ -406,7 +407,7 @@ public sealed partial class Agent
                 if (chords.Any(c => c.Key == "enter")) JudgeSubmit(ctx, submitNow, elem is int ke ? $"{tab.Ref}.e{ke}" : tab.Ref, approvedKind);
                 await InTabBurst(tab, async () =>
                 {
-                    await Browser.TabCall(r.ScopeId, "tabs.activate", null, 5000, ct);
+                    await Browser.TabCall(r.ScopeId, "tabs.activate", TabOnly, 5000, ct);
                     // Keys go to whatever is in front: never to the user's window (even of the same browser) when the
                     // tab's own window could not be found or did not come up.
                     if (await BringBrowserWindow(tab) is not { } bw || WindowService.Foreground() != (nint)bw.Handle)
@@ -564,7 +565,7 @@ public sealed partial class Agent
         {
             await InTabBurst(tab, async () =>
             {
-                await Browser.TabCall(tabRef, "tabs.activate", null, 5000, ct);
+                await Browser.TabCall(tabRef, "tabs.activate", TabOnly, 5000, ct);
                 if (await BringBrowserWindow(tab) is not { } bw || WindowService.Foreground() != (nint)bw.Handle)
                     throw new UcaException(ErrorCodes.FocusLost, $"could not bring the {tab.Browser} window of {tab.Ref} to the front; nothing was typed", retryable: true);
                 await ShowPageForInput(tab, tabRef, (nint)bw.Handle, ct);
@@ -663,7 +664,7 @@ public sealed partial class Agent
             finally
             {
                 if (userTab is not null && userTab.Ref != tab.Ref)
-                    try { await Browser.TabCall(int.Parse(userTab.Ref[1..]), "tabs.activate", null, 5000, ct); }
+                    try { await Browser.TabCall(int.Parse(userTab.Ref[1..]), "tabs.activate", TabOnly, 5000, ct); }
                     catch (UcaException) { }
             }
             return 0;
@@ -715,10 +716,16 @@ public sealed partial class Agent
                ?? (wins.Count == 1 ? wins[0] : null);
     }
 
+    /// <summary>
+    /// tabs.activate args: select the tab only. UCA brings its window up itself (<see cref="BringBrowserWindow"/>): the
+    /// browser's own request, made while another app is in front, is refused by Windows and flashes its taskbar button.
+    /// </summary>
+    static readonly object TabOnly = new { focus = false };
+
     /// <summary>Brings the tab's OS window to the front; returns it, or null if it could not be identified.</summary>
     async Task<WindowInfo?> BringBrowserWindow(TabInfo tab)
     {
-        await Task.Delay(80); // the extension's own focus request lands first
+        await Task.Delay(80); // the selected tab's title reaches its window first: the window is found by it
         var fresh = Browser.Tab(int.Parse(tab.Ref[1..]));
         if (BrowserWindow(fresh) is not { } w) return null;
         Windows.Activate((nint)w.Handle, Input);
@@ -731,7 +738,7 @@ public sealed partial class Agent
     /// </summary>
     async Task<(int X, int Y, nint Hwnd)> TrustedPoint(int tabRef, TabInfo tab, int id, CancellationToken ct)
     {
-        await Browser.TabCall(tabRef, "tabs.activate", null, 5000, ct);
+        await Browser.TabCall(tabRef, "tabs.activate", TabOnly, 5000, ct);
         await BringBrowserWindow(tab);
         var rect = await Browser.Page(tabRef, "act", new { id, action = "rect" }, ct);
         double x = Num(rect, "x"), y = Num(rect, "y"), w = Num(rect, "w"), h = Num(rect, "h"), vw = Num(rect, "vw"), vh = Num(rect, "vh");

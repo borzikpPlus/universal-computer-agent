@@ -4,7 +4,7 @@ const api = globalThis.browser ?? globalThis.chrome;
 const HOST = "com.uca.bridge";
 // The bridge protocol (BridgeDoctor.Protocol in UCA): bump both whenever this extension changes. The daemon asks an
 // older one to reload itself, so a Load-unpacked install picks up the files a UCA update put in its folder.
-const BRIDGE = 12;
+const BRIDGE = 13;
 const isFirefox = typeof globalThis.browser !== "undefined" && api.runtime.getURL("").startsWith("moz-extension:");
 let port = null;
 let tabsTimer = null;
@@ -278,8 +278,10 @@ async function handle(method, p) {
       return (await api.tabs.query({})).map(tabInfo);
     case "tabs.activate": {
       const t = await api.tabs.update(p.tabId, { active: true });
-      // The agent window is restored by UCA itself, which minimizes it again after the burst.
-      if (t.windowId !== agentWin) await api.windows.update(t.windowId, { focused: true });
+      // focus:false: UCA brings the window up itself. A request from the browser while another app is in front is
+      // refused by Windows and flashes the browser's taskbar button. The agent window is restored by UCA itself, which
+      // minimizes it again after the burst.
+      if (t.windowId !== agentWin && p.focus !== false) await api.windows.update(t.windowId, { focused: true });
       return tabInfo(t);
     }
     case "tabs.open": {

@@ -6,6 +6,7 @@
 # strategy "chrome" and its read is faster than the whole one; a later page (offset) does not say "no accessible
 # elements"; an action on Edge's own UI (Refresh, through UI Automation) does not list the page as its effect.
 # P3.T10c: "\n" in text typed into a page element arrives as a real (trusted) Enter, each one (chat fixture).
+# No burst of the test flashes the taskbar button of a window UCA worked with (journal flash_ours).
 # The window shows for the test's few seconds: it waits until the user is idle first. Edge, its profile and the
 # fixture server are removed at the end, also on failure.
 # Usage: tests/e2e/bridge-window.sh [path-to-uca.exe]
@@ -33,6 +34,7 @@ cleanup() {
 }
 
 "$U" dev waitidle "${IDLE_SEC:-45}" "${MAX_WAIT_MIN:-120}" || exit 1
+J0="$(wc -l < "$JOURNAL" 2>/dev/null || echo 0)" # journal lines from before this test
 PROFILE="$(mktemp -d "$(cygpath -u "$LOCALAPPDATA")/Temp/uca-window-XXXX")"
 LOG="$PROFILE.server.log"
 trap cleanup EXIT
@@ -158,5 +160,11 @@ else
   for i in 1 2 3 4 5; do grep -q "sent (trusted): round $i" <<<"$AGT" || fails+=("the agent tab did not get round $i"); done
   "$U" dev mcp observe "{\"target\":\"$TAB\",\"text\":true}" | grep -q 'round' && fails+=("keys of the agent's rounds reached the other window's page")
 fi
+
+# The roadmap's "UCA-caused taskbar flashes = 0". tabs.activate in a burst does not ask the browser for the window's
+# focus: Edge's own request, refused while another app is in front, would flash its button.
+FLASH="$(tail -n +$((J0 + 1)) "$JOURNAL" | grep -cE '"flash_ours":[1-9]')"
+echo "flashes: $FLASH burst steps flashed a window UCA worked with"
+[ "$FLASH" -eq 0 ] || fails+=("$FLASH burst steps flashed the taskbar button of a window UCA worked with (flash_ours)")
 
 if [ ${#fails[@]} -eq 0 ]; then echo "E2E WINDOW OK"; else printf 'E2E WINDOW FAIL: %s\n' "${fails[@]}"; fi
