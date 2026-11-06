@@ -39,6 +39,9 @@ if [ "${#COUNTS[@]}" != 2 ] || [ "${COUNTS[1]}" != "$((COUNTS[0] + 1))" ]; then
   exit 1
 fi
 
+# From here the front tab is the test's (the count went up by one): an interrupted run drops its text too.
+CLEANUP_MARKER="$TEXT"
+CLEANUP_TITLE="$BASE"
 "$U" dev mcp run "$(cat <<EOF
 {"steps":[
  {"action":"type","window":{"process":"notepad"},"text":"$TEXT\nВторая строка."},

@@ -15,6 +15,10 @@ require_no_notepad() {
     echo "E2E SKIPPED: Notepad is open; the test leaves the user's windows alone"
     exit 2
   fi
+  # From here every Notepad window is the test's: closed however the script ends (a failed step, Ctrl+C, a TERM from
+  # whoever stops the run). CLEANUP_MARKER / CLEANUP_TITLE: the test's tab, if it types into one.
+  trap 'close_test_notepad "${CLEANUP_MARKER:-}" "${CLEANUP_TITLE:-}"' EXIT
+  trap 'exit 130' INT TERM
 }
 
 # front_is_test MARKER [TITLE]: Notepad's front tab shows the test's file name or holds its marker text.
