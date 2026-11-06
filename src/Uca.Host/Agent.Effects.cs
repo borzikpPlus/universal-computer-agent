@@ -21,6 +21,21 @@ public sealed partial class Agent
         s.RefWindows.TryAdd(hwnd, 0);
     }
 
+    /// <summary>
+    /// Lets the UI react to the action before its effects are read (P1.T7): a Chromium/Firefox window whose element
+    /// events are on settles on them (first signal, then 100 ms of quiet, at most 600 ms; nothing within 150 ms means
+    /// nothing is coming); any other the fixed 150 ms.
+    /// </summary>
+    void Settle(Session s, nint hwnd)
+    {
+        int pid = Windows.Describe(hwnd)?.Pid ?? 0;
+        bool signals = pid != 0 && Ui.Elements.Hooked(pid);
+        long acted = s.ActedAt != 0 && Environment.TickCount64 - s.ActedAt < SettleClock.CapMs ? s.ActedAt : Environment.TickCount64;
+        int wait;
+        while ((wait = SettleClock.Remaining(signals, acted, Environment.TickCount64, signals ? Ui.Elements.LastSignal(pid) : 0)) > 0)
+            Thread.Sleep(Math.Min(wait, 25));
+    }
+
     /// <summary>Best effort: the action itself already succeeded, so a failure here reads "effects unavailable".</summary>
     Task<string> Effects(Session s, CancellationToken ct) => Evidence.Safe(async () =>
         s.LastActTab != 0 ? await TabEffects(s, s.LastActTab, ct) : await Task.Run(() => WindowEffects(s, s.LastActWindow), ct),
@@ -31,7 +46,7 @@ public sealed partial class Agent
 
     string WindowEffects(Session s, nint hwnd)
     {
-        Thread.Sleep(150); // let the UI react to the action
+        Settle(s, hwnd);
         var sb = new StringBuilder();
         if (s.Seen is { } seen)
         {

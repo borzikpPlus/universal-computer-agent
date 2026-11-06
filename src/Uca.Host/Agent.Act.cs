@@ -72,6 +72,7 @@ public sealed partial class Agent
             label = t.Label;
             app = t.Window?.App;
             NoteWindow(t.Window);
+            Ui.WatchElements(t.Window); // Chromium/Firefox: its element events settle the effects (P1.T19/T7)
             s.LastActWindow = t.Hwnd;
             s.LastActTab = 0;
             if (t.Element?.Node.Has(ElementFlags.Password) == true) s.Secret = true;
@@ -88,6 +89,7 @@ public sealed partial class Agent
                 _recheck = () => { Recheck(ok, t); return Task.CompletedTask; }; // a burst first waits for the user to go idle
             }
             var (via, extra) = await Perform(s, action, a, t, risk, ct);
+            s.ActedAt = Environment.TickCount64; // what the effects' settle clock counts from
             acted?.Invoke(t, risk);
             if (_userStopped) extra += " (the user pressed Esc during this step: stop and ask them)";
             if (A.Obj(a, "expect") is { } exp)

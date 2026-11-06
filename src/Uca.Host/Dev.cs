@@ -7,6 +7,18 @@ namespace Uca.Host;
 /// <summary>Read-only developer probes: uca dev list | snap &lt;app|wN&gt; [full] | find &lt;app&gt; &lt;role&gt; [name~] | at &lt;app&gt; x y.</summary>
 static class Dev
 {
+    /// <summary>
+    /// `uca dev elements &lt;app&gt; [sec]` (P1.T19, read-only, nothing shown): the element WinEvents the daemon would
+    /// watch for that app's process, counted for a few seconds, and how many the client-object filter keeps.
+    /// </summary>
+    static int Elements(List<WindowInfo> all, string app, int seconds)
+    {
+        var w = all.FirstOrDefault(x => x.App == app && AppClasses.HasElementSignals(AppClasses.Classify(x.App, x.ClassName)));
+        if (w is null) { Console.WriteLine($"no Chromium/Electron/Firefox window of {app}"); return 1; }
+        Console.Write($"{w.App} pid {w.Pid} ({AppClasses.Classify(w.App, w.ClassName)}), " + ElementEventsProbe.Run(w.Pid, seconds));
+        return 0;
+    }
+
     public static int Run(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -28,6 +40,7 @@ static class Dev
             return 0;
         }
         var all = windows.List();
+        if (cmd == "elements") return Elements(all, args.ElementAtOrDefault(1) ?? "code", int.TryParse(args.ElementAtOrDefault(2), out var sec) ? sec : 10);
         if (cmd == "list")
         {
             Console.WriteLine("# ids below are local to this probe; the daemon numbers windows separately (use: dev mcp observe {})");

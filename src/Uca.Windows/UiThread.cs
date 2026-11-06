@@ -169,13 +169,92 @@ public sealed class UiThread : IDisposable
                      (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED), (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
                  })
             _winHooks.Add(SetWinEventHook(min, max, 0, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
+        _elementProc = OnElementEvent;
+        var timer = SetTimer(0, 0, 1000, 0); // element watch housekeeping: idle TTL, the end of a storm pause
         _eventsReady.Set();
         while (GetMessageW(out var msg, 0, 0, 0) > 0)
         {
+            // Thread messages (no window): the element hooks are installed and removed here, on the thread that owns them.
+            if (msg.hwnd == 0 && msg.message is WM_UCA_WATCH or WM_UCA_UNWATCH or WM_TIMER)
+            {
+                try { ElementMessage(msg.message, (int)msg.wParam); }
+                catch (Exception) { /* a hook that would not install: that process just settles on the fixed wait */ }
+                continue;
+            }
             TranslateMessage(ref msg);
             DispatchMessageW(ref msg);
         }
+        KillTimer(0, timer);
         foreach (var h in _winHooks) UnhookWinEvent(h);
+        foreach (var pid in _elementHooks.Keys.ToList()) UnhookElements(pid);
+    }
+
+    // ---- Element WinEvents (P1.T19), all on the events thread ----------------------------------------------------
+
+    /// <summary>Which Chromium/Firefox processes raise element events to UCA, and when their elements last changed.</summary>
+    public ElementWatch Elements { get; } = new();
+
+    WinEventProc? _elementProc;
+    readonly Dictionary<int, nint[]> _elementHooks = [];
+    readonly Dictionary<nint, int> _hookPid = [];
+    static readonly uint[] ElementEvents =
+        [EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_VALUECHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_LIVEREGIONCHANGED];
+
+    /// <summary>
+    /// UCA acts on a window of this process: if its framework raises element events (Chromium, Electron, Firefox), they
+    /// are watched for a while, so the action's effects settle on them (P1.T7). Any thread.
+    /// </summary>
+    public void WatchElements(WindowInfo? w)
+    {
+        if (w is null || _eventsThreadId == 0 || !AppClasses.HasElementSignals(AppClasses.Classify(w.App, w.ClassName))) return;
+        PostThreadMessageW(_eventsThreadId, WM_UCA_WATCH, w.Pid, 0);
+    }
+
+    void ElementMessage(uint message, int pid)
+    {
+        if (message == WM_UCA_WATCH)
+        {
+            var (verdict, evict) = Elements.Use(pid);
+            if (evict != 0) UnhookElements(evict);
+            if (verdict == WatchVerdict.Hook) HookElements(pid);
+        }
+        else if (message == WM_UCA_UNWATCH) UnhookElements(pid);
+        else
+        {
+            var (unhook, hook) = Elements.Tick();
+            foreach (var p in unhook) UnhookElements(p);
+            foreach (var p in hook) HookElements(p);
+        }
+    }
+
+    void HookElements(int pid)
+    {
+        if (_elementHooks.ContainsKey(pid)) return;
+        // One hook per event: a range would also bring LOCATIONCHANGE (every caret and cursor move) and the selection storm.
+        var hooks = ElementEvents.Select(ev => SetWinEventHook(ev, ev, 0, _elementProc!, (uint)pid, 0, WINEVENT_OUTOFCONTEXT)).ToArray();
+        _elementHooks[pid] = hooks;
+        foreach (var h in hooks) if (h != 0) _hookPid[h] = pid;
+    }
+
+    void UnhookElements(int pid)
+    {
+        if (!_elementHooks.Remove(pid, out var hooks)) return;
+        foreach (var h in hooks)
+            if (h != 0)
+            {
+                UnhookWinEvent(h);
+                _hookPid.Remove(h);
+            }
+    }
+
+    /// <summary>Per element event: record it and nothing more (out of context, on the events thread).</summary>
+    void OnElementEvent(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint thread, uint time)
+    {
+        _winEventCalls[WinEventKinds.Element]++;
+        // Chromium and Firefox raise their accessibility objects' events on the client object (idChild = the element).
+        if (idObject != OBJID_CLIENT || !_hookPid.TryGetValue(hook, out var pid)) return;
+        // A flood: its hooks come off for a while (removed by a message: not from inside their own callback).
+        if (Elements.OnEvent(pid) == WatchVerdict.Unhook) PostThreadMessageW(_eventsThreadId, WM_UCA_UNWATCH, pid, 0);
     }
 
     /// <summary>

@@ -19,7 +19,11 @@ public static class WinEventKinds
     [
         "foreground", "popup_start", "popup_end", "dialog_start", "dialog_end", "min_start", "min_end",
         "create", "destroy", "show", "hide", "name", "cloaked", "uncloaked", "other",
+        "element", // element events of watched Chromium/Firefox processes (P1.T19), counted by their own callback
     ];
+
+    /// <summary>The slot of element events (their ids overlap the window events', so they never go through Slot).</summary>
+    public const int Element = 15;
 
     public static int Count => Names.Length;
 

@@ -66,6 +66,15 @@ internal static class Native
     [DllImport("user32.dll")] public static extern bool TranslateMessage(ref MSG msg);
     [DllImport("user32.dll")] public static extern nint DispatchMessageW(ref MSG msg);
     [DllImport("user32.dll")] public static extern bool PostThreadMessageW(uint thread, uint msg, nint w, nint l);
+    [DllImport("user32.dll")] public static extern bool PeekMessageW(out MSG msg, nint hwnd, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] public static extern nuint SetTimer(nint hwnd, nuint id, uint ms, nint proc);
+    [DllImport("user32.dll")] public static extern bool KillTimer(nint hwnd, nuint id);
+    public const uint WM_TIMER = 0x0113;
+    /// <summary>The events thread's own messages (P1.T19): watch / unwatch a process's element events (wParam = pid).</summary>
+    public const uint WM_UCA_WATCH = 0x8000 + 0x58, WM_UCA_UNWATCH = 0x8000 + 0x59;
+    public const int OBJID_CLIENT = -4;
+    public const uint EVENT_OBJECT_REORDER = 0x8004, EVENT_OBJECT_STATECHANGE = 0x800A, EVENT_OBJECT_VALUECHANGE = 0x800E,
+        EVENT_OBJECT_LIVEREGIONCHANGED = 0x8019;
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] public static extern uint MapVirtualKeyW(uint code, uint mapType);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
