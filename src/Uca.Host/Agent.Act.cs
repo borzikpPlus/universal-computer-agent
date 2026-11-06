@@ -545,6 +545,11 @@ public sealed partial class Agent
             case "scroll" when e is not null && patterns && n!.Has(ElementFlags.CanScroll):
                 Uia.ScrollBy(e, A.Int(a, "dy") ?? 0, A.Int(a, "dx") ?? 0);
                 return ("uia", "");
+            // An element inside a scrollable container (a message in a chat): the container scrolls, in the background,
+            // instead of a real wheel that needs the window under the cursor.
+            case "scroll" when e is not null && patterns && ScrollableAncestor(t, e) is { } box:
+                Uia.ScrollBy(box, A.Int(a, "dy") ?? 0, A.Int(a, "dx") ?? 0);
+                return ("uia", "");
         }
 
         // ---- foreground burst: real cursor/keyboard for a moment, then the user's window and cursor are restored ----
@@ -651,7 +656,7 @@ public sealed partial class Agent
                 return await Foreground(() =>
                 {
                     var p = t.Point is not null || e is not null ? PointOf(t) : t.Window!.Bounds.Center;
-                    Input.Wheel(p.X, p.Y, dy == 0 && dx == 0 ? 3 : dy, dx);
+                    Input.Wheel(p.X, p.Y, dy == 0 && dx == 0 ? 3 : dy, dx, t.Hwnd);
                     return ("wheel", "");
                 }, ct);
             }
@@ -760,6 +765,16 @@ public sealed partial class Agent
         if (OwnedDialogs(t).FirstOrDefault(d => !before.Any(b => b.Id == d.Id)) is { } dlg)
             return ("invoke", $" (clicked; dialog open: {dlg.Id} \"{Format.Fence(Format.Clip(dlg.Title, 40))}\")");
         return ("invoke(pending)", "");
+    }
+
+    /// <summary>The nearest ancestor of the element (as the snapshot read it) that scrolls, live; null without one.</summary>
+    UiaEntry? ScrollableAncestor(Target t, UiaEntry e)
+    {
+        for (var p = e.Node.Parent; p is not null; p = p.Parent)
+            if (p.Has(ElementFlags.CanScroll) && p.Id > 0)
+                try { return Uia.Resolve(t.Hwnd, p.Id); }
+                catch (UcaException) { return null; }
+        return null;
     }
 
     List<WindowInfo> OwnedDialogs(Target t) =>

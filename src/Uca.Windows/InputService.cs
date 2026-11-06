@@ -286,10 +286,14 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         Send([.. seq]);
     }
 
-    public void Wheel(int x, int y, int dy, int dx)
+    /// <param name="target">The window meant to scroll: the wheel goes to whatever is under the cursor, so it is checked
+    /// there first, as for a click (0 = unchecked).</param>
+    public void Wheel(int x, int y, int dy, int dx, nint target = 0)
     {
         CheckUser();
         Move(x, y);
+        if (target != 0 && WindowService.HitCheck(target, x, y, NameWindow) is var (code, reason))
+            throw new UcaException(code, $"wheel not sent: {reason}", retryable: true);
         if (dy != 0) Send([Mouse(MOUSEEVENTF_WHEEL, data: -dy * 120)]);
         if (dx != 0) Send([Mouse(MOUSEEVENTF_HWHEEL, data: dx * 120)]);
     }
