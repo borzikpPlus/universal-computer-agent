@@ -107,6 +107,7 @@ public sealed partial class Agent
             Ui.SetBusy(false);
             if (!leaseHeld)
             {
+                MinimizeRestored();
                 NoteUserWindow(end: true);
                 _lease.Release();
             }
@@ -542,13 +543,9 @@ public sealed partial class Agent
             }
             case "scroll" when e is not null && (A.Int(a, "dy") ?? 0) == 0 && (A.Int(a, "dx") ?? 0) == 0:
                 return Uia.TryScrollIntoView(e) ? ("uia", "") : throw new UcaException(ErrorCodes.NotInteractable, "cannot scroll element into view");
-            case "scroll" when e is not null && patterns && n!.Has(ElementFlags.CanScroll):
-                Uia.ScrollBy(e, A.Int(a, "dy") ?? 0, A.Int(a, "dx") ?? 0);
-                return ("uia", "");
-            // An element inside a scrollable container (a message in a chat): the container scrolls, in the background,
-            // instead of a real wheel that needs the window under the cursor.
-            case "scroll" when e is not null && patterns && ScrollableAncestor(t, e) is { } box:
-                Uia.ScrollBy(box, A.Int(a, "dy") ?? 0, A.Int(a, "dx") ?? 0);
+            // The element, or the nearest container around it that can move that way (a message in a chat: its list),
+            // scrolls in the background; otherwise (no such container, at its end, refused) the real wheel below.
+            case "scroll" when e is not null && patterns && ScrollInBackground(t, e, A.Int(a, "dy") ?? 0, A.Int(a, "dx") ?? 0):
                 return ("uia", "");
         }
 
@@ -655,6 +652,9 @@ public sealed partial class Agent
                 int dy = A.Int(a, "dy") ?? 0, dx = A.Int(a, "dx") ?? 0;
                 return await Foreground(() =>
                 {
+                    // The wheel goes to the window under the cursor, or to the focused one when Windows routes it so
+                    // ("scroll inactive windows" off): the target must be the one in front, as for a click.
+                    if (t.Hwnd != 0 && t.Window?.Kind != "menu") Windows.Activate(t.Hwnd, Input);
                     var p = t.Point is not null || e is not null ? PointOf(t) : t.Window!.Bounds.Center;
                     Input.Wheel(p.X, p.Y, dy == 0 && dx == 0 ? 3 : dy, dx, t.Hwnd);
                     return ("wheel", "");
@@ -767,14 +767,22 @@ public sealed partial class Agent
         return ("invoke(pending)", "");
     }
 
-    /// <summary>The nearest ancestor of the element (as the snapshot read it) that scrolls, live; null without one.</summary>
-    UiaEntry? ScrollableAncestor(Target t, UiaEntry e)
+    /// <summary>
+    /// Scrolls the element itself if it can move that way, else the nearest ancestor (as the snapshot read it) that can;
+    /// false when none could, for the wheel to try.
+    /// </summary>
+    bool ScrollInBackground(Target t, UiaEntry e, int dy, int dx)
     {
+        if (e.Node.Has(ElementFlags.CanScroll) && Uia.TryScrollBy(e, dy, dx)) return true;
         for (var p = e.Node.Parent; p is not null; p = p.Parent)
-            if (p.Has(ElementFlags.CanScroll) && p.Id > 0)
-                try { return Uia.Resolve(t.Hwnd, p.Id); }
-                catch (UcaException) { return null; }
-        return null;
+        {
+            if (!p.Has(ElementFlags.CanScroll) || p.Id <= 0) continue;
+            UiaEntry box;
+            try { box = Uia.Resolve(t.Hwnd, p.Id); }
+            catch (UcaException) { continue; }
+            if (Uia.TryScrollBy(box, dy, dx)) return true;
+        }
+        return false;
     }
 
     List<WindowInfo> OwnedDialogs(Target t) =>

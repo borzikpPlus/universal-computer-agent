@@ -384,7 +384,10 @@ public sealed class UiaService
         long now = Environment.TickCount64;
         lock (_lock)
             idle = [.. _windows.Where(kv => now - _lastUse.GetValueOrDefault(kv.Key) >= ReleaseIdleMs).Select(kv => kv.Value)];
-        return idle.Sum(r => r.Release());
+        int released = idle.Sum(r => r.Release());
+        // Dropping the managed references frees nothing in the provider until the RCWs are collected.
+        if (released > 2000) GC.Collect(2, GCCollectionMode.Forced, blocking: false);
+        return released;
     }
 
     WindowElements Registry(nint hwnd)
@@ -543,7 +546,7 @@ public sealed class UiaService
     /// <summary>The live element of eN, refusing an OCR line (no subtree, patterns or text behind it).</summary>
     static IUIAutomationElement Live(Entry e) => e.Node.Src == ElementSource.Ocr
         ? throw new UcaException(ErrorCodes.BadArgs, $"e{e.Node.Id} is text read by OCR: it has no subtree or text pattern; act on it, or observe its window")
-        : e.El;
+        : e.El ?? throw new UcaException(ErrorCodes.StaleRef, $"e{e.Node.Id} was let go while its window was idle and not found again; observe again");
 
     /// <summary>Returns a live element for eN, rebinding transparently if the element was re-created.</summary>
     public Entry Resolve(nint hwnd, int id) => _exec.Run(hwnd, "resolve", () =>
@@ -552,11 +555,11 @@ public sealed class UiaService
         var e = reg.Get(id);
         if (e is null) throw new UcaException(ErrorCodes.StaleRef, $"e{id} is unknown in this window; call observe");
         if (e.Node.Src == ElementSource.Ocr) return e;
-        // Released while the window was idle: found again by its RuntimeId, else by what it looked like.
-        if (e.El is null) return Reacquire(hwnd, reg, id, e);
+        // Released while the window was idle: found again by a bounded snapshot (its RuntimeId keeps its id).
+        if (e.El is not { } el) return Reacquire(hwnd, reg, id, e);
         try
         {
-            var fresh = e.El.BuildUpdatedCache(_elementReq);
+            var fresh = el.BuildUpdatedCache(_elementReq);
             reg.Refresh(e, fresh, n => Fill(fresh, n));
             return e;
         }
@@ -567,25 +570,18 @@ public sealed class UiaService
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"e{id}"); }
     });
 
+    /// <summary>
+    /// A ref whose handle was released: one bounded snapshot, as an observe reads the window (no unbounded search of a
+    /// 20k-node Chromium tree), registers what is still there under the same ids. The caller's entry gets the fresh
+    /// handle too, so a target resolved earlier in the same act keeps working. Not seen: STALE_REF.
+    /// </summary>
     Entry Reacquire(nint hwnd, WindowElements reg, int id, Entry e)
     {
-        var ids = e.RuntimeKey.StartsWith('x') ? null : e.RuntimeKey.Split('.').Select(int.Parse).ToArray();
-        if (ids is { Length: > 0 })
-        {
-            IUIAutomationElement? fresh;
-            try
-            {
-                fresh = _uia.ElementFromHandle(hwnd).FindFirstBuildCache(TreeScope.TreeScope_Descendants,
-                    _uia.CreatePropertyCondition(P_RuntimeId, ids), _elementReq);
-            }
-            catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"e{id}"); }
-            if (fresh is not null)
-            {
-                reg.Refresh(e, fresh, n => Fill(fresh, n));
-                return e;
-            }
-        }
-        return Rebind(hwnd, reg, id, e);
+        Snapshot(hwnd);
+        if (reg.Get(id) is not { El: { } el } fresh)
+            throw new UcaException(ErrorCodes.StaleRef, $"e{id} {e.Node.Role} \"{Format.Clip(e.Node.Name, 40)}\" is not in the window's view any more; observe again");
+        if (!ReferenceEquals(fresh, e)) reg.Refresh(e, el, n => Fill(el, n));
+        return fresh;
     }
 
     Entry Rebind(nint hwnd, WindowElements reg, int id, Entry old)
@@ -733,7 +729,7 @@ public sealed class UiaService
     public string? CurrentValue(Entry e)
     {
         if (e.Node.Src == ElementSource.Ocr) return null; // its text is its Name
-        try { return e.El.GetCurrentPropertyValue(P_Value) as string; }
+        try { return Live(e).GetCurrentPropertyValue(P_Value) as string; }
         catch (Exception uiaEx) when (IsUia(uiaEx)) { return null; }
     }
 
@@ -745,7 +741,7 @@ public sealed class UiaService
         if (e.Node.Src == ElementSource.Ocr) return null;
         try
         {
-            return e.El.GetCurrentPattern(Pat_LegacyIAccessible) is IUIAutomationLegacyIAccessiblePattern p
+            return Live(e).GetCurrentPattern(Pat_LegacyIAccessible) is IUIAutomationLegacyIAccessiblePattern p
                 && p.CurrentDefaultAction is { Length: > 0 } verb ? verb : null;
         }
         catch (Exception ex) when (IsUia(ex)) { return null; }
@@ -768,13 +764,13 @@ public sealed class UiaService
     public void Expand(Entry e) => Do(e, () => Pattern<IUIAutomationExpandCollapsePattern>(e, Pat_ExpandCollapse).Expand(), "expand");
     public void Collapse(Entry e) => Do(e, () => Pattern<IUIAutomationExpandCollapsePattern>(e, Pat_ExpandCollapse).Collapse(), "collapse");
     public void Select(Entry e) => Do(e, () => Pattern<IUIAutomationSelectionItemPattern>(e, Pat_SelectionItem).Select(), "select");
-    public void Focus(Entry e) => Do(e, () => e.El.SetFocus(), "focus");
+    public void Focus(Entry e) => Do(e, () => Live(e).SetFocus(), "focus");
 
     public bool TryScrollIntoView(Entry e)
     {
         try
         {
-            if (e.El.GetCurrentPattern(Pat_ScrollItem) is IUIAutomationScrollItemPattern p) { p.ScrollIntoView(); return true; }
+            if (Live(e).GetCurrentPattern(Pat_ScrollItem) is IUIAutomationScrollItemPattern p) { p.ScrollIntoView(); return true; }
         }
         catch (Exception uiaEx) when (IsUia(uiaEx)) { }
         return false;
@@ -789,11 +785,31 @@ public sealed class UiaService
             Do(e, () => p.Scroll(i < Math.Abs(dx) ? h : ScrollAmount.ScrollAmount_NoAmount, i < Math.Abs(dy) ? v : ScrollAmount.ScrollAmount_NoAmount), "scroll");
     }
 
+    /// <summary>
+    /// Scrolls only when the element can move that way (the axis scrolls and is not at its end); false when it cannot or
+    /// the provider refuses (UIA_E_INVALIDOPERATION surfaces as InvalidOperationException), so the caller tries further up
+    /// or the wheel.
+    /// </summary>
+    public bool TryScrollBy(Entry e, int dy, int dx)
+    {
+        try
+        {
+            if (Live(e).GetCurrentPattern(Pat_Scroll) is not IUIAutomationScrollPattern p) return false;
+            if (dy != 0 && (p.CurrentVerticallyScrollable == 0 || p.CurrentVerticalScrollPercent < 0
+                || (dy > 0 ? p.CurrentVerticalScrollPercent >= 100 : p.CurrentVerticalScrollPercent <= 0))) return false;
+            if (dx != 0 && (p.CurrentHorizontallyScrollable == 0 || p.CurrentHorizontalScrollPercent < 0
+                || (dx > 0 ? p.CurrentHorizontalScrollPercent >= 100 : p.CurrentHorizontalScrollPercent <= 0))) return false;
+            ScrollBy(e, dy, dx);
+            return true;
+        }
+        catch (Exception ex) when (ex is UcaException or InvalidOperationException || IsUia(ex)) { return false; }
+    }
+
     public (int X, int Y)? ClickablePoint(Entry e)
     {
         try
         {
-            if (e.El.GetClickablePoint(out var pt) != 0) return (pt.x, pt.y);
+            if (Live(e).GetClickablePoint(out var pt) != 0) return (pt.x, pt.y);
         }
         catch (Exception uiaEx) when (IsUia(uiaEx)) { }
         return null;
@@ -817,10 +833,10 @@ public sealed class UiaService
     /// </summary>
     public string? ReadVisibleText(nint hwnd, int id, int max)
     {
-        if (Registry(hwnd).Get(id) is not { El: not null } e || e.Node.Has(ElementFlags.Password) || e.Node.Src == ElementSource.Ocr) return null;
+        if (Registry(hwnd).Get(id) is not { El: { } el } e || e.Node.Has(ElementFlags.Password) || e.Node.Src == ElementSource.Ocr) return null;
         try
         {
-            if (e.El.GetCurrentPattern(Pat_Text) is not IUIAutomationTextPattern tp) return null;
+            if (el.GetCurrentPattern(Pat_Text) is not IUIAutomationTextPattern tp) return null;
             var ranges = tp.GetVisibleRanges();
             var sb = new System.Text.StringBuilder();
             for (int i = 0; i < ranges.Length && sb.Length < max; i++)
@@ -838,7 +854,7 @@ public sealed class UiaService
     T Pattern<T>(Entry e, int id) where T : class
     {
         object? p;
-        try { p = e.El.GetCurrentPattern(id); }
+        try { p = Live(e).GetCurrentPattern(id); }
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"e{e.Node.Id}"); }
         return p as T ?? throw new UcaException(ErrorCodes.NotInteractable, $"e{e.Node.Id} {e.Node.Role} does not support {typeof(T).Name[13..^7]}");
     }

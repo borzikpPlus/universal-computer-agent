@@ -60,6 +60,7 @@ public sealed partial class Agent
         catch (OperationCanceledException) { rc.Out.Append("CANCELLED\n"); stopped = true; }
         finally
         {
+            MinimizeRestored();
             NoteUserWindow(end: true);
             _lease.Release();
         }

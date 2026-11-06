@@ -536,6 +536,25 @@ public sealed class WindowService
         SetWindowPos(h, below, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
+    /// <summary>The window is in front, or owns the window in front (its dialog).</summary>
+    public static bool IsFrontOrOwnsFront(nint h)
+    {
+        var fg = GetForegroundWindow();
+        return fg != 0 && (GetAncestor(fg, GA_ROOT) == h || GetAncestor(fg, GA_ROOTOWNER) == h);
+    }
+
+    /// <summary>A visible top-level window is owned by <paramref name="h"/> (a dialog or popup it opened).</summary>
+    public static bool HasVisibleOwned(nint h)
+    {
+        bool found = false;
+        EnumWindows((w, _) =>
+        {
+            if (IsWindowVisible(w) && GetWindow(w, GW_OWNER) == h) { found = true; return false; }
+            return true;
+        }, 0);
+        return found;
+    }
+
     /// <summary>Back to the taskbar without taking the focus: a window UCA restored only to act on it.</summary>
     public static void Reminimize(nint h)
     {
