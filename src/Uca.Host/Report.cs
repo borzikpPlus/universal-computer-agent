@@ -58,7 +58,8 @@ static class Report
     public static int RunReport(string[] args)
     {
         bool own = ConsoleWindow.Ensure();
-        int days = int.TryParse(args.FirstOrDefault(), out var d) ? Math.Clamp(d, 1, 60) : 1;
+        int days = args.Select(a => int.TryParse(a, out var n) ? n : (int?)null).FirstOrDefault(n => n is not null) is int d ? Math.Clamp(d, 1, 60) : 1;
+        bool turns = args.Contains("--turns"), interference = args.Contains("--interference");
         var from = DateTime.Today.AddDays(1 - days);
         var all = Read(from).ToList();
         var calls = all.Where(e => e.Kind == "call").ToList();
@@ -106,6 +107,12 @@ static class Report
                 if (ArgsOf(e) is { Length: > 2 } callArgs) sb.Append("      args: ").Append(Format.Clip(callArgs, 220)).Append('\n');
                 if (e.S("ctx") is { Length: > 0 } ctx) sb.Append("      ctx:  ").Append(Format.Clip(ctx, 220)).Append('\n');
             }
+        }
+        if (turns || interference)
+        {
+            var entries = all.Select(e => new JournalEntry(e.Ts, e.J)).ToList();
+            if (turns) sb.Append(JournalStats.Turns(entries));
+            if (interference) sb.Append(JournalStats.Interference(entries));
         }
         sb.Append($"\nЖурнал: {Dir}\n");
         return Finish(sb, own);
