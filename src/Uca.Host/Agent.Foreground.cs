@@ -55,7 +55,8 @@ public sealed partial class Agent
     /// <param name="stop">Checked before each step: true ends it at once (the user picked another window meanwhile).</param>
     void GiveBack(nint user, int minMs, Func<bool>? stop = null)
     {
-        if (Windows.Describe(user) is null) return;
+        // A minimized window is never brought back up for this: activation would restore it on the user's screen.
+        if (Windows.Describe(user) is not { } uw || uw.Has(WindowFlags.Minimized)) return;
         long start = Environment.TickCount64;
         try { GiveBackLoop(user, minMs, stop); }
         finally { Dist().NoteGiveBack(Environment.TickCount64 - start, WindowService.Foreground() == user); }

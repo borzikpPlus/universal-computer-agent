@@ -486,14 +486,22 @@ public sealed partial class Agent
             {
                 var r = A.Ints(a, "rect");
                 var op = A.Str(a, "op")!;
-                bool wasFront = WindowService.Foreground() == t.Hwnd;
-                Windows.WindowOp(t.Hwnd, op, r?.ElementAtOrDefault(0), r?.ElementAtOrDefault(1),
+                void Op() => Windows.WindowOp(t.Hwnd, op, r?.ElementAtOrDefault(0), r?.ElementAtOrDefault(1),
                     r is { Length: 4 } ? r[2] : null, r is { Length: 4 } ? r[3] : null);
                 // Windows leaves a window minimized while in front as the active one: the user's next keys would go into
-                // it. Their own window gets the focus instead (never this one).
-                if (op is "minimize" or "close" && wasFront && UserWindow() is var user and not 0 && user != t.Hwnd)
-                    try { Windows.Activate(user, Input); }
-                    catch (UcaException) { /* their window refused: nothing else to do from the background */ }
+                // it. Done like a background action instead: their keys held, their window given the focus back (only if
+                // they did not pick another meanwhile), all under the shield (an Alt-path activation never meets their
+                // keys). When the window was theirs (shown by the agent), the next one in the stack takes the focus.
+                if (op == "minimize" && WindowService.Foreground() == t.Hwnd)
+                {
+                    Quietly(() => { Op(); return 0; });
+                    if (WindowService.Foreground() == t.Hwnd && WindowService.NextUsable(t.Hwnd) is var next and not 0)
+                    {
+                        Quietly(() => { try { Windows.Activate(next, Input); } catch (UcaException) { } return 0; });
+                        if (WindowService.Foreground() == next) Ui.Focus.Reset(next);
+                    }
+                }
+                else Op();
                 return ("win32", "");
             }
             case "toggle" when e is not null && n!.Has(ElementFlags.CanToggle) && patterns:

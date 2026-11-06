@@ -76,13 +76,18 @@ public sealed partial class Agent
         int x0 = Math.Min(b.X, popup.Bounds.X), y0 = Math.Min(b.Y, popup.Bounds.Y);
         var view = new Rect(x0, y0, Math.Max(b.Right, popup.Bounds.Right) - x0, Math.Max(b.Bottom, popup.Bounds.Bottom) - y0);
         var root = Uia.SnapshotAuto(owner, view);
-        RememberWindow(s, owner, root, info);
+        // The owner's baseline is the acted window's diff to come (and any window's later one): never overwritten
+        // here; only a window without one gets it. With one, only what it did not hold is an item of the popup (the
+        // owner's own controls under the popup's rect are not).
+        s.WinLines.TryGetValue(owner, out var known);
+        if (known is null) RememberWindow(s, owner, root, info);
         var lines = new StringBuilder();
         int n = 0;
         foreach (var e in root.Descendants())
         {
             if (n >= NewMenuLines) break;
             if (e.Bounds.IsEmpty || !popup.Bounds.Contains(e.Bounds) || e.Name.Length == 0 || !Format.IsInteractive(e)) continue;
+            if (known is not null && known.ContainsKey(e.Id)) continue;
             lines.Append(Format.ElementLine(e)).Append('\n');
             n++;
         }

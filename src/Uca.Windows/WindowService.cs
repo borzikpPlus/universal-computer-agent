@@ -397,6 +397,23 @@ public sealed class WindowService
     public static bool IsMinimized(nint h) => IsIconic(h);
 
     /// <summary>
+    /// The window Windows would activate after <paramref name="h"/>: the next visible, not minimized, not cloaked app
+    /// window below it (not a tool window, not UCA's own); 0 when none.
+    /// </summary>
+    public static nint NextUsable(nint h)
+    {
+        for (nint w = GetWindow(h, 2 /* GW_HWNDNEXT */); w != 0; w = GetWindow(w, 2))
+        {
+            if (!IsWindowVisible(w) || IsIconic(w) || IsOwn(w) || GetWindow(w, GW_OWNER) != 0) continue;
+            if ((GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) continue;
+            if (DwmGetWindowAttribute(w, DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0) continue;
+            if (GetWindowTextLengthW(w) == 0) continue;
+            return w;
+        }
+        return 0;
+    }
+
+    /// <summary>
     /// Whether the user's default desktop takes input now. False while locked or on a secure desktop (UAC,
     /// Ctrl+Alt+Del): OpenInputDesktop is denied from there, and SendInput would reach nothing.
     /// </summary>

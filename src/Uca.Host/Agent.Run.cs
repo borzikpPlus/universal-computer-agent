@@ -26,6 +26,9 @@ public sealed partial class Agent
         public bool StopOnError = true;
         /// <summary>The user said no or took over (or UCA itself failed): nothing more runs, retry and stopOnError:false included.</summary>
         public bool Halt;
+        /// <summary>The top-level step running (1-based) and whether it got past its start checks.</summary>
+        public int TopStep;
+        public bool TopRan;
     }
 
     static bool IsStop(string code) => code is ErrorCodes.PausedByUser or ErrorCodes.UserActive or ErrorCodes.Disabled
@@ -54,9 +57,11 @@ public sealed partial class Agent
         try
         {
             stopped = !await ExecSteps(s, steps, rc, "", 0, progress, limit.Token);
-            // Which steps never ran, so the agent replans from there instead of guessing (P1.T8).
-            if (stopped && rc.FailedAt is { } at && int.TryParse(at.Split('.')[0], out var top) && top < steps.Count)
-                rc.Out.Append(top + 1 == steps.Count ? $"not executed: step {steps.Count}\n" : $"not executed: steps {top + 1}-{steps.Count}\n");
+            // Which steps never ran, so the agent replans from there instead of guessing (P1.T8): from the step where the
+            // plan stopped (not the first failure: stopOnError:false runs on), itself included when it never started.
+            int from = rc.TopRan ? rc.TopStep + 1 : rc.TopStep;
+            if (stopped && rc.TopStep > 0 && from <= steps.Count)
+                rc.Out.Append(from == steps.Count ? $"not executed: step {from}\n" : $"not executed: steps {from}-{steps.Count}\n");
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -91,6 +96,7 @@ public sealed partial class Agent
         {
             ct.ThrowIfCancellationRequested();
             var no = prefix + (i + 1);
+            if (depth == 0) (rc.TopStep, rc.TopRan) = (i + 1, false);
             if (++rc.Executed > MaxExecutedSteps)
             {
                 rc.Out.Append(no).Append(" ERR ").Append(ErrorCodes.BadArgs).Append($": more than {MaxExecutedSteps} steps executed; stopped\n");
@@ -104,6 +110,7 @@ public sealed partial class Agent
                     throw new UcaException(ErrorCodes.PausedByUser, "the user pressed Esc during an earlier step; the rest of the plan was not run");
                 if (Ui.ControlDisabled)
                     throw new UcaException(ErrorCodes.Disabled, "the user disabled computer control (tray / Ctrl+Alt+Esc); ask them to re-enable");
+                if (depth == 0) rc.TopRan = true;
                 var st = Substitute(steps[i], rc.Vars);
                 if (A.Obj(st, "wait") is { } cond)
                 {
