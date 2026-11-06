@@ -65,6 +65,29 @@ public class AppsSkillTests
     }
 
     [Fact]
+    public void LfLineEnds() => Assert.DoesNotContain("\r", Md);
+
+    /// <summary>Reading must never run a document's macros or close what the user has open.</summary>
+    [Fact]
+    public void OfficeReadsAreSafe()
+    {
+        var office = Md[Md.IndexOf("## Office", StringComparison.Ordinal)..Md.IndexOf("## VirtualBox", StringComparison.Ordinal)];
+        Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(office, @"AutomationSecurity = 3").Count); // Excel, Word, PowerPoint
+        Assert.Contains("already has open", office);
+        Assert.Contains("never close it", office);
+        Assert.DoesNotContain("$w.Documents.Open", office); // the user's own instance never opens files
+    }
+
+    [Fact]
+    public void DestructiveVmCommandsOnlyWhenAsked()
+    {
+        var vm = Md[Md.IndexOf("## VirtualBox", StringComparison.Ordinal)..Md.IndexOf("## Explorer", StringComparison.Ordinal)];
+        var asked = vm[vm.IndexOf("Only when the user asked", StringComparison.Ordinal)..];
+        foreach (var cmd in new[] { "snapshot <vm> restore", "snapshot delete", "unregistervm --delete", "poweroff" })
+            Assert.Contains(cmd, asked);
+    }
+
+    [Fact]
     public void WritesOnlyAMissingOrStillGeneratedFile()
     {
         Assert.True(AppsSkill.ShouldWrite(null));

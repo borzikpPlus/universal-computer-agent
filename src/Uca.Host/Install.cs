@@ -129,7 +129,10 @@ static class Install
             if (!AppsSkill.ShouldWrite(File.Exists(file) ? File.ReadAllText(file) : null))
                 return $"skill {AppsSkill.Name}: {file} has your own edits, kept";
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-            File.WriteAllText(file, AppsSkill.Render(typeof(Install).Assembly.GetName().Version?.ToString(3) ?? "0.1.0"));
+            // Write-then-rename: a torn file would have no marker and count as the user's from then on.
+            var tmp = file + ".tmp";
+            File.WriteAllText(tmp, AppsSkill.Render(typeof(Install).Assembly.GetName().Version?.ToString(3) ?? "0.1.0"));
+            File.Move(tmp, file, overwrite: true);
             return $"skill {AppsSkill.Name} written to {file}";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
