@@ -253,8 +253,10 @@ public sealed class UiThread : IDisposable
         _winEventCalls[WinEventKinds.Element]++;
         // Chromium and Firefox raise their accessibility objects' events on the client object (idChild = the element).
         if (idObject != OBJID_CLIENT || !_hookPid.TryGetValue(hook, out var pid)) return;
+        // Per top-level window: a process runs many (VS Code, a browser), and each settles on its own.
+        nint root = hwnd == 0 ? 0 : GetAncestor(hwnd, GA_ROOT);
         // A flood: its hooks come off for a while (removed by a message: not from inside their own callback).
-        if (Elements.OnEvent(pid) == WatchVerdict.Unhook) PostThreadMessageW(_eventsThreadId, WM_UCA_UNWATCH, pid, 0);
+        if (Elements.OnEvent(pid, root) == WatchVerdict.Unhook) PostThreadMessageW(_eventsThreadId, WM_UCA_UNWATCH, pid, 0);
     }
 
     /// <summary>

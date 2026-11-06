@@ -44,6 +44,24 @@ public class OcrMergeTests
         Assert.Same(tight, OcrMerge.SplitColumns([tight]).Single()); // no gap: the engine's own line
     }
 
+    static OcrRead Tall(int h, params (string Text, int X, int W)[] words)
+    {
+        var ws = words.Select(w => (w.Text, new Rect(w.X, 100, w.W, h))).ToList();
+        int l = words.Min(w => w.X), r = words.Max(w => w.X + w.W);
+        return new(string.Join(' ', words.Select(w => w.Text)), new Rect(l, 100, r - l, h), ws);
+    }
+
+    [Theory]
+    [InlineData(16, 20)] // ru splits the row (45 px > 2.5 x 16), en does not (< 2.5 x 20)
+    [InlineData(20, 16)] // the reverse
+    public void EnginesThatSplitDifferentlyNeitherDuplicateNorLose(int ruH, int enH)
+    {
+        var ru = new[] { Tall(ruH, ("Ореп", 10, 40), ("Ѕаvе", 95, 40)) }; // Latin read by the ru engine as look-alikes
+        var en = new[] { Tall(enH, ("Open", 10, 40), ("Save", 95, 40)) };
+        var merged = OcrMerge.Merge(ru, en).Select(m => m.Text).ToList();
+        Assert.Equal(ruH == 16 ? ["Open", "Save"] : ["Open Save"], merged);
+    }
+
     [Fact]
     public void ColumnsMergeOnTheirOwn()
     {

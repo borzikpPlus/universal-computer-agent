@@ -56,29 +56,34 @@ public static class OcrMerge
         return new(string.Join(' ', words.Select(w => w.Text)), new Rect(l, t, r - l, b - t), words);
     }
 
-    /// <summary>The merged lines (text and box in image pixels), in the order of the read they come from.</summary>
+    /// <summary>
+    /// The merged lines (text and box in image pixels), in the order of the read they come from. Only the base read
+    /// (ru when there is one) is split into columns; a Latin part takes the English words that lie within it, so an
+    /// engine that split a row differently (its own line height) never duplicates or loses a word.
+    /// </summary>
     public static List<(string Text, Rect Box)> Merge(IReadOnlyList<OcrRead> ruLines, IReadOnlyList<OcrRead> enLines)
     {
-        var ru = SplitColumns(ruLines);
-        var en = SplitColumns(enLines);
-        var result = new List<(string, Rect)>();
-        foreach (var line in ru.Count > 0 ? ru : en)
+        var basis = SplitColumns(ruLines.Count > 0 ? ruLines : enLines);
+        if (ruLines.Count == 0) return [.. basis.Select(l => (l.Text, l.Box))];
+        var enWords = enLines.SelectMany(l => l.Words.Count > 0 ? l.Words : [(l.Text, l.Box)]).ToList();
+        var result = new List<(string, Rect)>(basis.Count);
+        foreach (var part in basis)
         {
-            var chosen = line.Text;
-            if (ru.Count > 0 && !LooksRussian(line.Text))
+            var chosen = part.Text;
+            if (!LooksRussian(part.Text))
             {
-                int best = -1;
-                double bestOverlap = 0.3;
-                for (int i = 0; i < en.Count; i++)
-                {
-                    var inter = line.Box.Intersect(en[i].Box);
-                    double o = inter.IsEmpty ? 0 : (double)inter.W * inter.H / Math.Max(1, Math.Min(line.Box.W * line.Box.H, en[i].Box.W * en[i].Box.H));
-                    if (o > bestOverlap) { bestOverlap = o; best = i; }
-                }
-                if (best >= 0) chosen = en[best].Text;
+                var words = enWords.Where(w => Within(w.Box, part.Box)).OrderBy(w => w.Box.X).Select(w => w.Text).ToList();
+                if (words.Count > 0) chosen = string.Join(' ', words);
             }
-            result.Add((chosen, line.Box));
+            result.Add((chosen, part.Box));
         }
         return result;
+    }
+
+    /// <summary>Most of the word's box (over half) lies in the part's.</summary>
+    static bool Within(Rect word, Rect part)
+    {
+        var inter = word.Intersect(part);
+        return !inter.IsEmpty && (double)inter.W * inter.H > 0.5 * Math.Max(1, word.W * word.H);
     }
 }

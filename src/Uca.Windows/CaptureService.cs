@@ -305,8 +305,13 @@ public sealed class CaptureService
             return GC.AllocateUninitializedArray<byte>(len, pinned: true);
         }
 
+        // Up to one 1440p frame is kept; a bigger one (a 4K monitor, a desktop of several) is let go at once: pinned,
+        // it would stay until a gen2 collection, which background GC makes rare.
+        const int MaxKeep = 2560 * 1440 * 4;
+
         public void Give(byte[] b)
         {
+            if (b.Length > MaxKeep) return;
             lock (_lock)
             {
                 if (_buf is null || b.Length > _buf.Length) _buf = b;

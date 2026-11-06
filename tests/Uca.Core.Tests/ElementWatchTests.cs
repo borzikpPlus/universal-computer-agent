@@ -100,17 +100,31 @@ public class ElementWatchTests
     }
 
     [Fact]
-    public void SettleWaitsForQuietAfterTheFirstSignal()
+    public void SettleNeverEndsBeforeTheFixedWaitAndGoesOnWhileSignalsCome()
     {
         long acted = 10_000;
-        // Nothing reacted within 150 ms: done at 150.
-        Assert.Equal(100, SettleClock.Remaining(true, acted, acted + 50, lastSignal: acted - 5));
-        Assert.Equal(0, SettleClock.Remaining(true, acted, acted + 150, acted - 5));
-        // A signal at 30 ms: 100 ms of quiet after it.
-        Assert.Equal(80, SettleClock.Remaining(true, acted, acted + 50, acted + 30));
-        Assert.Equal(0, SettleClock.Remaining(true, acted, acted + 130, acted + 30));
+        // Nothing reacted: the fixed 150 ms.
+        Assert.Equal(100, SettleClock.Remaining(true, acted, acted + 50, lastSignal: acted - 500));
+        Assert.Equal(0, SettleClock.Remaining(true, acted, acted + 150, acted - 500));
+        // A quick reaction at 10 ms still waits the 150 (the content after it may matter).
+        Assert.Equal(40, SettleClock.Remaining(true, acted, acted + 110, acted + 10));
+        // Signals at 140 ms: on until 100 ms of quiet (240).
+        Assert.Equal(60, SettleClock.Remaining(true, acted, acted + 180, acted + 140));
+        Assert.Equal(0, SettleClock.Remaining(true, acted, acted + 240, acted + 140));
         // Signals keep coming: capped at 600 ms.
         Assert.Equal(50, SettleClock.Remaining(true, acted, acted + 550, acted + 540));
         Assert.Equal(0, SettleClock.Remaining(true, acted, acted + 600, acted + 595));
+    }
+
+    [Fact]
+    public void AStreamBeforeTheActionAndOtherWindowsDoNotCount()
+    {
+        Assert.True(SettleClock.Streaming(signalBefore: 9_950, actStart: 10_000)); // events 50 ms before: a stream
+        Assert.False(SettleClock.Streaming(9_800, 10_000));
+        var w = New();
+        w.Use(5);
+        w.OnEvent(5, root: 100); // the chat window streams
+        Assert.Equal(_now, w.LastSignalIn(100));
+        Assert.True(w.LastSignalIn(200) < 0); // the acted window saw nothing
     }
 }

@@ -28,11 +28,13 @@ public sealed partial class Agent
     /// </summary>
     void Settle(Session s, nint hwnd)
     {
-        int pid = Windows.Describe(hwnd)?.Pid ?? 0;
-        bool signals = pid != 0 && Ui.Elements.Hooked(pid);
+        var info = hwnd == 0 ? null : Windows.Describe(hwnd);
+        // Its own window's events, its process hooked, and of a class that raises them (a reused pid is not).
+        bool signals = info is not null && !s.SettlePlain && Ui.Elements.Hooked(info.Pid)
+                       && AppClasses.HasElementSignals(AppClasses.Classify(info.App, info.ClassName));
         long acted = s.ActedAt != 0 && Environment.TickCount64 - s.ActedAt < SettleClock.CapMs ? s.ActedAt : Environment.TickCount64;
         int wait;
-        while ((wait = SettleClock.Remaining(signals, acted, Environment.TickCount64, signals ? Ui.Elements.LastSignal(pid) : 0)) > 0)
+        while ((wait = SettleClock.Remaining(signals, acted, Environment.TickCount64, signals ? Ui.Elements.LastSignalIn(hwnd) : 0)) > 0)
             Thread.Sleep(Math.Min(wait, 25));
     }
 

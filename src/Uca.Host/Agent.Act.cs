@@ -89,8 +89,10 @@ public sealed partial class Agent
                 Recheck(ok, t); // the background (pattern) paths act right away
                 _recheck = () => { Recheck(ok, t); return Task.CompletedTask; }; // a burst first waits for the user to go idle
             }
+            long actStart = Environment.TickCount64, signalBefore = Ui.Elements.LastSignalIn(t.Hwnd);
             var (via, extra) = await Perform(s, action, a, t, risk, ct);
             s.ActedAt = Environment.TickCount64; // what the effects' settle clock counts from
+            s.SettlePlain = SettleClock.Streaming(signalBefore, actStart); // its events were already flowing: no tell
             acted?.Invoke(t, risk);
             if (_userStopped) extra += " (the user pressed Esc during this step: stop and ask them)";
             if (A.Obj(a, "expect") is { } exp)

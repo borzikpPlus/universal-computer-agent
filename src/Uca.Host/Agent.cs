@@ -38,6 +38,8 @@ public sealed class Session
     public long ActedAt;
     /// <summary>The element id (in LastActWindow) the last action was on; 0 for none.</summary>
     public int LastActElement;
+    /// <summary>The acted window's element events were streaming before the action: its effects get the fixed wait.</summary>
+    public bool SettlePlain;
     public bool ExpectNav;
     /// <summary>The model's think time between this session's calls (journaled as gap_ms).</summary>
     public readonly GapMeter Gaps = new();

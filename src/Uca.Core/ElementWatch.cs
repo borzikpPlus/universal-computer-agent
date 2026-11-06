@@ -59,12 +59,19 @@ public sealed class ElementWatch(Func<long>? clock = null)
     /// One element event of a watched process. Unhook: it floods, pause it now (its hooks off for PauseMs). Events of a
     /// process not watched (a hook being removed) or paused are not signals.
     /// </summary>
-    public WatchVerdict OnEvent(int pid)
+    /// <param name="root">The top-level window the element is in (0 when unknown): one process runs many windows (VS Code,
+    /// a browser), and a stream in one must not hold back the effects of an action in another.</param>
+    public WatchVerdict OnEvent(int pid, long root = 0)
     {
         lock (_lock)
         {
             if (!_procs.TryGetValue(pid, out var p) || !p.Hooked) return WatchVerdict.None;
             long now = _clock();
+            if (root != 0)
+            {
+                if (_roots.Count >= MaxRoots && !_roots.ContainsKey(root)) _roots.Clear(); // only recent windows matter
+                _roots[root] = now;
+            }
             if (now - p.Bucket >= 1000)
             {
                 // The second that ended: a flood continues the storm, anything less ends it; a silent second too.
@@ -120,6 +127,15 @@ public sealed class ElementWatch(Func<long>? clock = null)
         lock (_lock) return _procs.TryGetValue(pid, out var p) ? p.LastSignal : Never;
     }
 
+    const int MaxRoots = 256;
+    readonly Dictionary<long, long> _roots = [];
+
+    /// <summary>When an element in this top-level window last changed; long.MinValue/2 when never seen.</summary>
+    public long LastSignalIn(long root)
+    {
+        lock (_lock) return _roots.TryGetValue(root, out var t) ? t : Never;
+    }
+
     /// <summary>Its element events are on now: effects may settle on them.</summary>
     public bool Hooked(int pid)
     {
@@ -128,24 +144,28 @@ public sealed class ElementWatch(Func<long>? clock = null)
 }
 
 /// <summary>
-/// How long the effects of an action wait for the UI to react (P1.T7). With element events (a hooked Chromium/Firefox
-/// process): until the first signal within <see cref="FirstSignalMs"/> is followed by <see cref="QuietMs"/> of quiet,
-/// at most <see cref="CapMs"/>; without a signal by then, nothing is coming. Others (Qt, XAML, Win32): the fixed
-/// <see cref="PlainMs"/> as before.
+/// How long the effects of an action wait for the UI to react (P1.T7). Never less than the fixed
+/// <see cref="PlainMs"/> it always waited (a quick reaction may be followed by the content that matters). With
+/// element events in the acted window (a hooked Chromium/Firefox process): on past that while they keep coming,
+/// until <see cref="QuietMs"/> of quiet, at most <see cref="CapMs"/>. A window whose events were already streaming
+/// before the action (a chat being typed into, a video) says nothing about it: the fixed wait. Others (Qt, XAML,
+/// Win32): the fixed wait as before.
 /// </summary>
 public static class SettleClock
 {
-    public const int PlainMs = 150, FirstSignalMs = 150, QuietMs = 100, CapMs = 600;
+    public const int PlainMs = 150, QuietMs = 100, CapMs = 600;
 
     /// <summary>Milliseconds still to wait (0: settled).</summary>
-    /// <param name="lastSignal">The process's last element event (ElementWatch.LastSignal).</param>
+    /// <param name="lastSignal">The acted window's last element event (ElementWatch.LastSignalIn).</param>
     public static int Remaining(bool signals, long actedAt, long now, long lastSignal)
     {
         long elapsed = now - actedAt;
-        if (!signals) return (int)Math.Max(0, PlainMs - elapsed);
-        if (elapsed >= CapMs) return 0;
-        if (lastSignal < actedAt) return (int)Math.Max(0, FirstSignalMs - elapsed); // no reaction yet
+        long floor = Math.Max(0, PlainMs - elapsed);
+        if (!signals || elapsed >= CapMs || lastSignal < actedAt) return (int)floor; // no reaction: the fixed wait
         long quiet = now - lastSignal;
-        return quiet >= QuietMs ? 0 : (int)Math.Min(QuietMs - quiet, CapMs - elapsed);
+        return (int)Math.Max(floor, quiet >= QuietMs ? 0 : Math.Min(QuietMs - quiet, CapMs - elapsed));
     }
+
+    /// <summary>The window's events were streaming right before the action: they cannot tell its effects.</summary>
+    public static bool Streaming(long signalBefore, long actStart) => signalBefore >= actStart - QuietMs;
 }
