@@ -494,6 +494,41 @@ public sealed class WindowService
         }
     }
 
+    readonly List<(nint Window, nint Below)> _raised = [];
+
+    /// <summary>
+    /// Before a window is brought up: the nearest ordinary (not topmost) visible window above it, so a burst's wrap-up
+    /// can put it back in its place and leave the user's stack of windows as it was.
+    /// </summary>
+    void RememberPlace(nint h)
+    {
+        if (IsForeground(h)) return;
+        nint below = 0;
+        for (nint p = GetWindow(h, GW_HWNDPREV); p != 0 && below == 0; p = GetWindow(p, GW_HWNDPREV))
+            if (IsWindowVisible(p) && !IsIconic(p) && (GetWindowLongPtrW(p, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0
+                && !(DwmGetWindowAttribute(p, DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0))
+                below = p;
+        lock (_raised) if (!_raised.Exists(r => r.Window == h)) _raised.Add((h, below));
+    }
+
+    /// <summary>Windows activation brought up since the last call, each with the window it was under.</summary>
+    public List<(nint Window, nint Below)> TakeRaised()
+    {
+        lock (_raised)
+        {
+            var l = new List<(nint, nint)>(_raised);
+            _raised.Clear();
+            return l;
+        }
+    }
+
+    /// <summary>Back under the window it was under, without activating anything (never into the topmost band).</summary>
+    public static void PutBack(nint h, nint below)
+    {
+        if (below == 0 || !IsWindow(below) || (GetWindowLongPtrW(below, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) return;
+        SetWindowPos(h, below, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
     /// <summary>Back to the taskbar without taking the focus: a window UCA restored only to act on it.</summary>
     public static void Reminimize(nint h)
     {
@@ -504,6 +539,7 @@ public sealed class WindowService
     {
         // UCA's hidden windows must never be restored or brought up (one taken for the user's would sit invisible in front).
         if (IsOwn(h)) return ActivationPath.Fail;
+        RememberPlace(h);
         if (IsIconic(h))
         {
             ShowWindow(h, SW_RESTORE);

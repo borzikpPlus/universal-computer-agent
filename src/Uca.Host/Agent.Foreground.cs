@@ -184,6 +184,7 @@ public sealed partial class Agent
         Ui.Focus.BurstBegin(); // the target activating itself at any point of the burst is never the user's choice
         Interlocked.Increment(ref _inBurst);
         Windows.TakeRestored(); // only what this burst restores goes back to the taskbar
+        Windows.TakeRaised();   // ...and only what it brings up goes back to its place
         try
         {
             Input.BeginAction();
@@ -212,8 +213,14 @@ public sealed partial class Agent
                 _pinned = 0;
                 // A minimized window UCA restored only to type or click in goes back to the taskbar: never left open on
                 // the user's screen. Not when the agent showed it on purpose, nor the window the user is in now.
-                foreach (var h in Windows.TakeRestored())
+                var restored = Windows.TakeRestored();
+                foreach (var h in restored)
                     if (restore && h != WindowService.Foreground()) WindowService.Reminimize(h);
+                // A window brought up to act on goes back under the window it was under: the user's stack stays as it was
+                // (also when there was no window of theirs to pin, the desktop in front). Never their window, nor the one
+                // in front now.
+                foreach (var (h, below) in Windows.TakeRaised())
+                    if (restore && h != prevFg && h != WindowService.Foreground() && !restored.Contains(h)) WindowService.PutBack(h, below);
                 // Their own cursor (moved live in a keyboard burst, or after the shield expired) stays where they put it.
                 if (!Ui.ShieldUserMovedMouse)
                 {
