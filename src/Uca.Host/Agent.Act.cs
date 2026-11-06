@@ -1156,8 +1156,8 @@ public sealed partial class Agent
             // user's typing there; never longer than PollPlan.FloorMs. Asked again after each pause: other waiters may
             // have spent the budget meanwhile, or the user kept typing.
             var poll = PollPlan.IntervalMs(now - start);
-            // Only watched tabs to check: their pages say when they change, polling is the safety net (shadow roots and
-            // frames are not observed), not the clock that finds the change.
+            // Only watched tabs to check: their pages say when they change (their frames read so far too), polling is
+            // the safety net (shadow roots and frames that appear later are not observed), not the clock that finds it.
             if (tabsOnly && watched.Count == tabs.Count) poll = Math.Max(poll, PollPlan.WatchedTabMs);
             var dom = watched.Count > 0 ? domNext : change;
             var woke = await Task.WhenAny(change, dom, Task.Delay(poll, ct));

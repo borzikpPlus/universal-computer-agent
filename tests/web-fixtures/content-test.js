@@ -81,5 +81,20 @@ async () => {
   ed.contentDocument.body.focus();
   const fr = u('focused', {});
   check(fr.role === 'edit' && fr.id === id('Rich editor'), `focused: the frame's editor body (${fr.role}, ${fr.id})`);
+  // Ids stay inside the document's span: past its end those of removed elements are reused, under a new document id
+  // (so the daemon refuses every older ref). A frame with its own script instance and a span of 10.
+  const sp = document.createElement('iframe');
+  sp.srcdoc = '<body>' + [1, 2, 3, 4, 5].map((i) => `<button>Old ${i}</button>`).join('') + '</body>';
+  await new Promise((r) => { sp.onload = r; document.body.appendChild(sp); });
+  sp.contentWindow.__ucaIdSpan = 10;
+  await new Promise((r, j) => { const s = sp.contentDocument.createElement('script'); s.src = '/extension/content.js?' + Date.now(); s.onload = r; s.onerror = j; sp.contentDocument.head.appendChild(s); });
+  const fu = sp.contentWindow.__ucaContent;
+  const doc1 = fu('snapshot', {}).doc;
+  sp.contentDocument.querySelectorAll('button').forEach((b, i) => { if (i < 3) b.remove(); });
+  for (let i = 1; i <= 6; i++) sp.contentDocument.body.insertAdjacentHTML('beforeend', `<button>New ${i}</button>`);
+  const s2 = fu('snapshot', {});
+  const got = [...s2.text.matchAll(/^e(\d+) /gm)].map((m) => +m[1]);
+  check(s2.doc !== doc1, 'past the span the document id changes');
+  check(got.length === 8 && got.every((n) => n >= 1 && n < 10) && new Set(got).size === got.length, `ids stay in the span, unique (${got})`);
   return fails.length ? { FAIL: fails } : 'OK';
 }

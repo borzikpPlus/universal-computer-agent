@@ -1,0 +1,6 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Late frame</title>
+<p>A frame of another origin adds a button 1.5 s after it loads: a wait on it should wake on its DOM change.</p>
+<iframe id="lf" style="height:60px"></iframe>
+<script>document.getElementById('lf').src = location.href.replace('127.0.0.1', 'localhost').replace(/late-frame\.html.*/, 'late-inner.html');</script>

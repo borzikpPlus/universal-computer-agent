@@ -76,6 +76,17 @@ if [ -n "$TL" ]; then
   "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"close\",\"target\":\"$TL\"}" >/dev/null
 else fails+=("tab open late.html"); fi
 
+# A frame of another origin is watched too: a wait on a button it adds 1.5 s after load wakes on that change.
+TF2="$(open_tab "$BASE/late-frame.html")"
+if [ -n "$TF2" ]; then
+  W2="$("$U" dev mcp wait "{\"until\":{\"exists\":{\"window\":\"$TF2\",\"role\":\"button\",\"name\":\"Late in frame\"}},\"timeoutMs\":8000}")"
+  ENTRY="$(grep '"kind":"call"' "$JOURNAL" | grep '"tool":"wait"' | tail -1)"
+  echo "frame wait journal: $(grep -oE '"(checks|wakes_dom|wake)":("[a-z]+"|[0-9]+)' <<<"$ENTRY" | tr '\n' ' ')"
+  grep -qE '"ok":true' <<<"$ENTRY" || { echo "$W2" | head -3; fails+=("wait on the frame of $TF2 did not succeed"); }
+  grep -q '"wake":"dom"' <<<"$ENTRY" || fails+=("wait on the frame of $TF2 was not woken by the frame's DOM change")
+  "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"close\",\"target\":\"$TF2\"}" >/dev/null
+else fails+=("tab open late-frame.html"); fi
+
 # Tab effects settle on the page's DOM signals: a result rendered 250 ms after the click is in the act's answer.
 TS="$(open_tab "$BASE/spa.html")"
 if [ -n "$TS" ]; then

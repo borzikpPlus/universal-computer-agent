@@ -13,10 +13,33 @@
   const idBase = Object.hasOwn(globalThis, "__ucaIdBase") ? Number(globalThis.__ucaIdBase) || 0 : 0;
   let nextId = idBase + 1;
   // This script instance = this document. Ids start over on every page, so the daemon refuses an eN from another one.
-  const doc = Math.random().toString(36).slice(2, 10);
+  let doc = Math.random().toString(36).slice(2, 10);
+  // Ids stay inside this document's span (FRAME_ID_SPAN in background.js: a frame's start at its slot * span), and the
+  // map behind them does not keep every element a long-lived page (a chat open for days) ever showed.
+  // (__ucaIdSpan: tests only; a page cannot set this isolated world's globals.)
+  const ID_SPAN = Object.hasOwn(globalThis, "__ucaIdSpan") ? Number(globalThis.__ucaIdSpan) : 1_000_000;
+  const PRUNE_EVERY = Math.min(50_000, ID_SPAN);
+  function prune() {
+    for (const [id, ref] of els) {
+      const e = ref.deref();
+      if (!e || !e.isConnected) { els.delete(id); if (e) ids.delete(e); }
+    }
+  }
   const idOf = (el) => {
     let id = ids.get(el);
-    if (!id) { id = nextId++; ids.set(el, id); els.set(id, new WeakRef(el)); }
+    if (!id) {
+      if ((nextId - idBase) % PRUNE_EVERY === 0) prune();
+      if (nextId >= idBase + ID_SPAN) {
+        // Past the span's end: ids of elements gone from the page are given out again, under a new document id, so
+        // the daemon refuses every ref from before (one could now name another element) and the agent observes again.
+        prune();
+        if (els.size >= ID_SPAN - 1) throw new Error("NOT_INTERACTABLE this page holds too many elements to number");
+        nextId = idBase + 1;
+        doc = Math.random().toString(36).slice(2, 10);
+      }
+      while (els.has(nextId)) nextId++;
+      id = nextId++; ids.set(el, id); els.set(id, new WeakRef(el));
+    }
     return id;
   };
   const byId = (id) => {
@@ -375,8 +398,21 @@
   // asked again (a daemon that died mid-wait leaves nothing running). The first change signals at once, from the
   // observer itself: a background tab's timers fire up to a second late, its observers do not. Further changes within
   // 150 ms coalesce into one trailing signal, never postponed again, so a page that keeps changing still wakes the wait.
-  // Shadow roots and frames are not observed: the daemon's own polling still covers them.
+  // Same-origin frames there when the watch starts are observed too (one of another origin has its own script, which
+  // the background turns on with this one). Shadow roots and later frames are not: the daemon's polling covers them.
   const WatchSignalMs = 150, WatchExpiryMs = 310_000;
+  const WATCH_OPTS = { subtree: true, childList: true, attributes: true, characterData: true };
+
+  function observeFrames(o, root, depth = 0) {
+    if (depth > 3) return;
+    for (const fr of root.querySelectorAll("iframe, frame")) {
+      let d = null;
+      try { d = fr.contentDocument; } catch { /* another origin */ }
+      if (!d?.documentElement) continue;
+      try { o.observe(d.documentElement, WATCH_OPTS); } catch { continue; }
+      observeFrames(o, d, depth + 1);
+    }
+  }
   let observer = null, watchers = 0, signalTimer = null, expiry = null, lastSignal = -Infinity;
 
   function notifyDom() {
@@ -403,7 +439,8 @@
     if (watchers > 0) {
       if (!observer) {
         observer = new MutationObserver(signal);
-        observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+        observer.observe(document.documentElement, WATCH_OPTS);
+        observeFrames(observer, document);
       }
       expiry = setTimeout(() => watch({ reset: true }), WatchExpiryMs);
     } else if (observer) {

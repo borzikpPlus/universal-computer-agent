@@ -4,7 +4,7 @@ const api = globalThis.browser ?? globalThis.chrome;
 const HOST = "com.uca.bridge";
 // The bridge protocol (BridgeDoctor.Protocol in UCA): bump both whenever this extension changes. The daemon asks an
 // older one to reload itself, so a Load-unpacked install picks up the files a UCA update put in its folder.
-const BRIDGE = 10;
+const BRIDGE = 11;
 const isFirefox = typeof globalThis.browser !== "undefined" && api.runtime.getURL("").startsWith("moz-extension:");
 let port = null;
 let tabsTimer = null;
@@ -212,6 +212,30 @@ async function withFrames(tabId, op, args, top) {
   return op === "find" ? { ...top, text, count, ids } : { ...top, text, total };
 }
 
+// A wait's DOM watch (P3.T10b) covers the frames of another origin read so far: their scripts observe their own
+// documents and wake it as the top one does. Each "off" goes with the document that frame's "on" answered from, so a
+// frame that loaded another page since is not counted down.
+async function watchFrames(tabId, args) {
+  const f = frameState(tabId);
+  f.watched ??= new Map(); // frameId -> { doc: the document its watch was turned on in, n: waits counting on it }
+  if (args.on === false) {
+    await Promise.all([...f.watched].map(async ([frameId, w]) => {
+      if (--w.n <= 0) f.watched.delete(frameId);
+      await within(api.tabs.sendMessage(tabId, { uca: "watch", args: { on: false, doc: w.doc } }, { frameId }), FRAME_MS).catch(() => {});
+    }));
+    return;
+  }
+  await Promise.all([...f.byslot.values()].map(async (fr) => {
+    try {
+      const r = await within(api.tabs.sendMessage(tabId, { uca: "watch", args: { on: true } }, { frameId: fr.frameId }), FRAME_MS);
+      if (!r || r.error) return;
+      const w = f.watched.get(fr.frameId);
+      if (w && w.doc === r.doc) w.n++;
+      else f.watched.set(fr.frameId, { doc: r.doc, n: 1 });
+    } catch { /* gone or busy: the daemon's polling covers it */ }
+  }));
+}
+
 async function frameCall(tabId, op, args) {
   const f = frameState(tabId);
   const fr = f.byslot.get(Math.floor(args.id / FRAME_ID_SPAN));
@@ -286,6 +310,7 @@ async function handle(method, p) {
       if (typeof args.id === "number" && args.id >= FRAME_ID_SPAN) return frameCall(p.tabId, p.op, args);
       const r = await api.tabs.sendMessage(p.tabId, { uca: p.op, args }, { frameId: 0 });
       if (r && r.error) throw new Error(r.error);
+      if (p.op === "watch") await watchFrames(p.tabId, args);
       return p.op === "snapshot" || p.op === "find" ? withFrames(p.tabId, p.op, args, r) : r;
     }
     case "eval": {

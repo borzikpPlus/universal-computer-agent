@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Late inner</title>
+<p id="s">waiting</p>
+<script>
+  setTimeout(() => {
+    const b = document.createElement('button');
+    b.textContent = 'Late in frame';
+    document.body.appendChild(b);
+  }, 1500);
+</script>
