@@ -853,7 +853,7 @@ public sealed partial class Agent
     (string Via, string Extra) Invoked(Target t, Func<bool> invoke)
     {
         var before = OwnedDialogs(t);
-        if (Quietly(invoke)) return ("invoke", "");
+        if (Quietly(invoke, bounded: true)) return ("invoke", "");
         if (OwnedDialogs(t).FirstOrDefault(d => !before.Any(b => b.Id == d.Id)) is { } dlg)
             return ("invoke", $" (clicked; dialog open: {dlg.Id} \"{Format.Fence(Format.Clip(dlg.Title, 40))}\")");
         return ("invoke(pending)", "");

@@ -90,18 +90,23 @@ public sealed partial class Agent
     /// doing it (UIA SetValue on a Win32 edit does): the user's window stays pinned on top so nothing shows, their
     /// keys are held meanwhile, and their window gets the focus back.
     /// </summary>
-    T Quietly<T>(Func<T> body)
+    /// <param name="bounded">The call returns within a fixed time whatever the app does (Invoke's 1.5 s wait): only such a
+    /// call may run inside a plan's open burst, where the target, not the user's window, has the focus.</param>
+    T Quietly<T>(Func<T> body, bool bounded = false)
     {
         // Inside a burst (navigate's address bar) the shield, the pin and the give-back are the burst's: a second shield
         // would drop its held keys and end it early, a give-back would hand the user's window the burst's keys.
         if (_inBody > 0) return body();
         if (Plan.Current is not null)
         {
-            // A pattern call in the app the plan's burst is in runs inside it: a menu the step before opened stays open for
-            // it (P2.T19). Any other is not this burst's: it wraps up first, and an Esc the user pressed meanwhile stops here.
-            if (Plan.TryJoin(_stepPid, mergeable: true, keyboard: true, PlanFacts()) != PlanBursts<BurstScope>.Join.No)
+            // A bounded pattern call in the app the plan's burst is in runs inside it: a menu the step before opened stays
+            // open for it (P2.T19). Any other is not this burst's: it wraps up first, and an Esc or a switch-off the user
+            // made meanwhile stops here.
+            if (Plan.TryJoin(_stepPid, mergeable: bounded, keyboard: true, PlanFacts()) != PlanBursts<BurstScope>.Join.No)
                 return InBurstQuietly(body);
             if (_userStopped) throw new UcaException(ErrorCodes.PausedByUser, "the user pressed Esc; action not started. Wait for the user or ask them.");
+            if (Ui.ControlDisabled)
+                throw new UcaException(ErrorCodes.Disabled, "the user disabled computer control (tray / Ctrl+Alt+Esc); ask them to re-enable");
         }
         EnterFocus();
         try { return QuietlyCore(body); }
@@ -195,6 +200,8 @@ public sealed partial class Agent
     /// <summary>A background pattern call inside the plan's open burst: its shield, pin and give-back are the burst's.</summary>
     T InBurstQuietly<T>(Func<T> body)
     {
+        if (Ledger.Value is { } c) c.Merged++;
+        Plan.Current!.Steps++;
         _inBody++;
         Ui.PatternCallBegin();
         try { return body(); }
