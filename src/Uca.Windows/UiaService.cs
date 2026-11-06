@@ -12,6 +12,12 @@ namespace Uca.Windows;
 /// UI Automation client: cached subtree snapshots (one cross-process round trip), provider-side search,
 /// stable element ids (eN) keyed by RuntimeId, pattern-based actions.
 /// </summary>
+/// <summary>Where the keyboard focus is relative to an element.</summary>
+public enum FocusPlace { Unknown, Inside, Container, Elsewhere }
+
+/// <summary>What a background scroll did.</summary>
+public enum ScrollResult { None, Scrolled, AtEnd }
+
 public sealed class UiaService
 {
     // Property ids (UIAutomationClient.h)
@@ -577,7 +583,7 @@ public sealed class UiaService
     /// </summary>
     Entry Reacquire(nint hwnd, WindowElements reg, int id, Entry e)
     {
-        Snapshot(hwnd);
+        SnapshotAuto(hwnd, WindowService.Bounds(hwnd)); // the read observe takes: bounded, and never a full Qt walk
         if (reg.Get(id) is not { El: { } el } fresh)
             throw new UcaException(ErrorCodes.StaleRef, $"e{id} {e.Node.Role} \"{Format.Clip(e.Node.Name, 40)}\" is not in the window's view any more; observe again");
         if (!ReferenceEquals(fresh, e)) reg.Refresh(e, el, n => Fill(el, n));
@@ -679,12 +685,24 @@ public sealed class UiaService
         return entries.LastOrDefault(e => prefer(e.Node)) ?? entries.LastOrDefault(e => e.Node.Name.Length > 0) ?? entries[^1];
     });
 
-    /// <summary>The element has the keyboard focus right now (live, not the snapshot's flag).</summary>
-    public bool IsFocused(Entry e)
+    /// <summary>Where the keyboard focus is right now relative to the element (live, not the snapshot's flag).</summary>
+    public FocusPlace FocusOf(Entry e)
     {
-        if (e.El is null || e.Node.Src == ElementSource.Ocr) return false;
-        try { return _uia.CompareElements(e.El, _uia.GetFocusedElement()) != 0; }
-        catch (Exception uiaEx) when (IsUia(uiaEx)) { return false; }
+        if (e.El is not { } el || e.Node.Src == ElementSource.Ocr) return FocusPlace.Unknown;
+        try
+        {
+            var f = _uia.GetFocusedElement();
+            if (f is null) return FocusPlace.Unknown;
+            var walker = _uia.RawViewWalker;
+            int i = 0;
+            for (var x = f; x is not null && i < 16; x = walker.GetParentElement(x), i++)
+                if (_uia.CompareElements(el, x) != 0) return FocusPlace.Inside; // the element or something inside it (a combo's edit)
+            i = 0;
+            for (var x = walker.GetParentElement(el); x is not null && i < 16; x = walker.GetParentElement(x), i++)
+                if (_uia.CompareElements(x, f) != 0) return FocusPlace.Container;
+            return FocusPlace.Elsewhere;
+        }
+        catch (Exception uiaEx) when (IsUia(uiaEx)) { return FocusPlace.Unknown; }
     }
 
     public ElementNode? FocusedElement(out nint hwnd)
@@ -776,33 +794,33 @@ public sealed class UiaService
         return false;
     }
 
-    public void ScrollBy(Entry e, int dy, int dx)
-    {
-        var p = Pattern<IUIAutomationScrollPattern>(e, Pat_Scroll);
-        var v = dy > 0 ? ScrollAmount.ScrollAmount_SmallIncrement : dy < 0 ? ScrollAmount.ScrollAmount_SmallDecrement : ScrollAmount.ScrollAmount_NoAmount;
-        var h = dx > 0 ? ScrollAmount.ScrollAmount_SmallIncrement : dx < 0 ? ScrollAmount.ScrollAmount_SmallDecrement : ScrollAmount.ScrollAmount_NoAmount;
-        for (int i = 0; i < Math.Max(Math.Abs(dy), Math.Abs(dx)); i++)
-            Do(e, () => p.Scroll(i < Math.Abs(dx) ? h : ScrollAmount.ScrollAmount_NoAmount, i < Math.Abs(dy) ? v : ScrollAmount.ScrollAmount_NoAmount), "scroll");
-    }
-
     /// <summary>
-    /// Scrolls only when the element can move that way (the axis scrolls and is not at its end); false when it cannot or
-    /// the provider refuses (UIA_E_INVALIDOPERATION surfaces as InvalidOperationException), so the caller tries further up
-    /// or the wheel.
+    /// Scrolls when the element can move that way. Scrolled: at least one step moved (a provider refusing a later one,
+    /// UIA_E_INVALIDOPERATION as InvalidOperationException, ends it there: never scrolled twice). AtEnd: it scrolls that
+    /// way but is at its end. None: it cannot, or refused at once, for the caller to try further up or the wheel.
     /// </summary>
-    public bool TryScrollBy(Entry e, int dy, int dx)
+    public ScrollResult TryScrollBy(Entry e, int dy, int dx)
     {
         try
         {
-            if (Live(e).GetCurrentPattern(Pat_Scroll) is not IUIAutomationScrollPattern p) return false;
-            if (dy != 0 && (p.CurrentVerticallyScrollable == 0 || p.CurrentVerticalScrollPercent < 0
-                || (dy > 0 ? p.CurrentVerticalScrollPercent >= 100 : p.CurrentVerticalScrollPercent <= 0))) return false;
-            if (dx != 0 && (p.CurrentHorizontallyScrollable == 0 || p.CurrentHorizontalScrollPercent < 0
-                || (dx > 0 ? p.CurrentHorizontalScrollPercent >= 100 : p.CurrentHorizontalScrollPercent <= 0))) return false;
-            ScrollBy(e, dy, dx);
-            return true;
+            if (Live(e).GetCurrentPattern(Pat_Scroll) is not IUIAutomationScrollPattern p) return ScrollResult.None;
+            double vp = p.CurrentVerticalScrollPercent, hp = p.CurrentHorizontalScrollPercent;
+            if (dy != 0 && (p.CurrentVerticallyScrollable == 0 || vp < 0)) return ScrollResult.None;
+            if (dx != 0 && (p.CurrentHorizontallyScrollable == 0 || hp < 0)) return ScrollResult.None;
+            bool vEnd = dy == 0 || (dy > 0 ? vp >= 100 : vp <= 0), hEnd = dx == 0 || (dx > 0 ? hp >= 100 : hp <= 0);
+            if (vEnd && hEnd) return ScrollResult.AtEnd;
+            var v = dy > 0 ? ScrollAmount.ScrollAmount_SmallIncrement : dy < 0 ? ScrollAmount.ScrollAmount_SmallDecrement : ScrollAmount.ScrollAmount_NoAmount;
+            var h = dx > 0 ? ScrollAmount.ScrollAmount_SmallIncrement : dx < 0 ? ScrollAmount.ScrollAmount_SmallDecrement : ScrollAmount.ScrollAmount_NoAmount;
+            int done = 0;
+            for (int i = 0; i < Math.Max(Math.Abs(dy), Math.Abs(dx)); i++)
+            {
+                try { p.Scroll(i < Math.Abs(dx) ? h : ScrollAmount.ScrollAmount_NoAmount, i < Math.Abs(dy) ? v : ScrollAmount.ScrollAmount_NoAmount); }
+                catch (Exception ex) when (ex is InvalidOperationException || IsUia(ex)) { break; }
+                done++;
+            }
+            return done > 0 ? ScrollResult.Scrolled : ScrollResult.None;
         }
-        catch (Exception ex) when (ex is UcaException or InvalidOperationException || IsUia(ex)) { return false; }
+        catch (Exception ex) when (ex is UcaException or InvalidOperationException || IsUia(ex)) { return ScrollResult.None; }
     }
 
     public (int X, int Y)? ClickablePoint(Entry e)

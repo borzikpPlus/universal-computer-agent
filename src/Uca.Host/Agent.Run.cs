@@ -60,7 +60,6 @@ public sealed partial class Agent
         catch (OperationCanceledException) { rc.Out.Append("CANCELLED\n"); stopped = true; }
         finally
         {
-            MinimizeRestored();
             NoteUserWindow(end: true);
             _lease.Release();
         }
@@ -72,7 +71,8 @@ public sealed partial class Agent
             : $"{title ?? "run"} FAILED at step {rc.FailedAt ?? "?"} ({rc.Ok}/{rc.Executed} ok) {sw.ElapsedMilliseconds}ms\n";
         if (rc.Assigned.Count > 0)
             rc.Out.Append("vars: ").Append(string.Join(", ", rc.Assigned.Select(k => $"{k}=\"{Format.Fence(Format.Clip(rc.Vars[k], 60))}\""))).Append('\n');
-        rc.Out.Append(await Effects(s, ct));
+        try { rc.Out.Append(await Effects(s, ct)); }
+        finally { MinimizeRestored(); } // after the effects were read: a minimized window shows none
         return head + rc.Out + SafeDelta(s);
     }
 

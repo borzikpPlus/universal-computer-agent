@@ -217,14 +217,18 @@ public sealed partial class Agent
                 // were read, and not between the steps of a plan). Shown on purpose (keepFocus): left open.
                 var restored = Windows.TakeRestored();
                 lock (_toMinimize)
+                {
                     foreach (var h in restored)
                         if (restore) _toMinimize.Add(h);
                         else _toMinimize.Remove(h);
+                    // Shown on purpose: also when an earlier step of the plan restored it.
+                    if (!restore) _toMinimize.Remove(WindowService.Foreground());
+                }
                 // A window brought up to act on goes back under the window it was under: the user's stack stays as it was
                 // (also when there was no window of theirs to pin, the desktop in front). Never their window, nor the one
                 // in front now.
                 foreach (var (h, below) in Windows.TakeRaised())
-                    if (restore && h != prevFg && h != WindowService.Foreground() && !restored.Contains(h)) WindowService.PutBack(h, below);
+                    if (restore && h != prevFg && !WindowService.IsFrontOrOwnsFront(h)) WindowService.PutBack(h, below);
                 // Their own cursor (moved live in a keyboard burst, or after the shield expired) stays where they put it.
                 if (!Ui.ShieldUserMovedMouse)
                 {
@@ -246,20 +250,25 @@ public sealed partial class Agent
     readonly HashSet<nint> _toMinimize = [];
 
     /// <summary>
-    /// End of an act or plan: the windows its bursts restored from minimized go back to the taskbar, without taking the
-    /// focus. Not the window in front, nor one with a visible window of its own (the dialog the action opened: it would
-    /// vanish with its owner).
+    /// End of an act or plan, after its effects were read: the windows its bursts restored from minimized go back to the
+    /// taskbar, without taking the focus. Not while another act holds the lease (they wait for its end), not the window in
+    /// front or owning it, nor one blocked by a modal dialog it opened (the dialog would vanish with it).
     /// </summary>
     void MinimizeRestored()
     {
-        List<nint> list;
-        lock (_toMinimize)
+        if (!_lease.Wait(0)) return;
+        try
         {
-            list = [.. _toMinimize];
-            _toMinimize.Clear();
+            List<nint> list;
+            lock (_toMinimize)
+            {
+                list = [.. _toMinimize];
+                _toMinimize.Clear();
+            }
+            foreach (var h in list)
+                if (!WindowService.IsFrontOrOwnsFront(h) && WindowService.IsEnabled(h)) WindowService.Reminimize(h);
         }
-        foreach (var h in list)
-            if (!WindowService.IsFrontOrOwnsFront(h) && !WindowService.HasVisibleOwned(h)) WindowService.Reminimize(h);
+        finally { _lease.Release(); }
     }
 
     // ---- Focus guard: late steals after an action -----------------------------------------------------------------

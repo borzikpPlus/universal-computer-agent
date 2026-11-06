@@ -512,10 +512,18 @@ public sealed class WindowService
         if (IsForeground(h)) return;
         nint below = 0;
         for (nint p = GetWindow(h, GW_HWNDPREV); p != 0 && below == 0; p = GetWindow(p, GW_HWNDPREV))
-            if (IsWindowVisible(p) && !IsIconic(p) && (GetWindowLongPtrW(p, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0
+            if (IsWindowVisible(p) && !IsIconic(p) && (GetWindowLongPtrW(p, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0 && !Owns(h, p)
                 && !(DwmGetWindowAttribute(p, DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0))
                 below = p;
         lock (_raised) if (!_raised.Exists(r => r.Window == h)) _raised.Add((h, below));
+    }
+
+    /// <summary>The window is owned by <paramref name="owner"/>, directly or through other owned windows.</summary>
+    static bool Owns(nint owner, nint w)
+    {
+        for (int i = 0; i < 16 && (w = GetWindow(w, GW_OWNER)) != 0; i++)
+            if (w == owner) return true;
+        return false;
     }
 
     /// <summary>Windows activation brought up since the last call, each with the window it was under.</summary>
@@ -543,17 +551,8 @@ public sealed class WindowService
         return fg != 0 && (GetAncestor(fg, GA_ROOT) == h || GetAncestor(fg, GA_ROOTOWNER) == h);
     }
 
-    /// <summary>A visible top-level window is owned by <paramref name="h"/> (a dialog or popup it opened).</summary>
-    public static bool HasVisibleOwned(nint h)
-    {
-        bool found = false;
-        EnumWindows((w, _) =>
-        {
-            if (IsWindowVisible(w) && GetWindow(w, GW_OWNER) == h) { found = true; return false; }
-            return true;
-        }, 0);
-        return found;
-    }
+    /// <summary>The window takes input (false: a modal dialog of it is open).</summary>
+    public static bool IsEnabled(nint h) => IsWindowEnabled(h);
 
     /// <summary>Back to the taskbar without taking the focus: a window UCA restored only to act on it.</summary>
     public static void Reminimize(nint h)

@@ -19,8 +19,12 @@ public sealed partial class Agent
 
     public async Task<string> Act(Session s, JsonElement a, CancellationToken ct)
     {
-        var line = await ActCore(s, a, leaseHeld: false, ct);
-        return line + "\n" + await Effects(s, ct) + SafeDelta(s);
+        try
+        {
+            var line = await ActCore(s, a, leaseHeld: false, ct);
+            return line + "\n" + await Effects(s, ct) + SafeDelta(s);
+        }
+        finally { MinimizeRestored(); } // after the effects were read: a minimized window shows none
     }
 
     async Task<string> ActCore(Session s, JsonElement a, bool leaseHeld, CancellationToken ct)
@@ -107,7 +111,6 @@ public sealed partial class Agent
             Ui.SetBusy(false);
             if (!leaseHeld)
             {
-                MinimizeRestored();
                 NoteUserWindow(end: true);
                 _lease.Release();
             }
@@ -546,8 +549,8 @@ public sealed partial class Agent
                 return Uia.TryScrollIntoView(e) ? ("uia", "") : throw new UcaException(ErrorCodes.NotInteractable, "cannot scroll element into view");
             // The element, or the nearest container around it that can move that way (a message in a chat: its list),
             // scrolls in the background; otherwise (no such container, at its end, refused) the real wheel below.
-            case "scroll" when e is not null && patterns && ScrollInBackground(t, e, A.Int(a, "dy") ?? 0, A.Int(a, "dx") ?? 0):
-                return ("uia", "");
+            case "scroll" when e is not null && patterns && ScrollInBackground(t, e, A.Int(a, "dy") ?? 0, A.Int(a, "dx") ?? 0) is var sc && sc != ScrollResult.None:
+                return ("uia", sc == ScrollResult.AtEnd ? " (already at the end: nothing moved)" : "");
         }
 
         // ---- foreground burst: real cursor/keyboard for a moment, then the user's window and cursor are restored ----
@@ -790,18 +793,21 @@ public sealed partial class Agent
     /// Scrolls the element itself if it can move that way, else the nearest ancestor (as the snapshot read it) that can;
     /// false when none could, for the wheel to try.
     /// </summary>
-    bool ScrollInBackground(Target t, UiaEntry e, int dy, int dx)
+    ScrollResult ScrollInBackground(Target t, UiaEntry e, int dy, int dx)
     {
-        if (e.Node.Has(ElementFlags.CanScroll) && Uia.TryScrollBy(e, dy, dx)) return true;
+        var best = ScrollResult.None;
+        if (e.Node.Has(ElementFlags.CanScroll) && (best = Uia.TryScrollBy(e, dy, dx)) == ScrollResult.Scrolled) return best;
         for (var p = e.Node.Parent; p is not null; p = p.Parent)
         {
             if (!p.Has(ElementFlags.CanScroll) || p.Id <= 0) continue;
             UiaEntry box;
             try { box = Uia.Resolve(t.Hwnd, p.Id); }
             catch (UcaException) { continue; }
-            if (Uia.TryScrollBy(box, dy, dx)) return true;
+            var r = Uia.TryScrollBy(box, dy, dx);
+            if (r == ScrollResult.Scrolled) return r;
+            if (r == ScrollResult.AtEnd) best = r;
         }
-        return false;
+        return best;
     }
 
     List<WindowInfo> OwnedDialogs(Target t) =>
@@ -830,9 +836,20 @@ public sealed partial class Agent
         {
             // Checked live, not by the snapshot's flag: a window restores its own saved focus as it activates, possibly
             // after UCA set it (live: a Save As dialog whose activation the focus guard took back early restored the focus
-            // to its address bar, and Enter went there instead of saving). Set, let the window settle, check again.
-            for (int i = 0; i < 3 && !Uia.IsFocused(e); i++)
+            // to its address bar, and Enter went there instead of saving). Let it settle, set, check again; focus on the
+            // element or inside it counts. Still on another control after ~300 ms: nothing is sent (FOCUS_LOST). On a
+            // container of it, or unreadable: typed as before (some providers never report focus on the element itself).
+            Thread.Sleep(40);
+            long until = Environment.TickCount64 + 300;
+            FocusPlace where;
+            while ((where = Uia.FocusOf(e)) != FocusPlace.Inside)
             {
+                if (Environment.TickCount64 >= until)
+                {
+                    if (where == FocusPlace.Elsewhere)
+                        throw new UcaException(ErrorCodes.FocusLost, $"the focus in {t.Window?.Id} stayed on another control, not {t.Label}; nothing was typed", retryable: true);
+                    break;
+                }
                 try { Uia.Focus(e); }
                 catch (UcaException)
                 {
@@ -841,6 +858,7 @@ public sealed partial class Agent
                     Input.Click(p.X, p.Y, target: t.Hwnd);
                     return;
                 }
+                Input.Beat(); // the shield must outlast this
                 Thread.Sleep(40);
             }
         }
