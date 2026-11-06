@@ -76,6 +76,33 @@ public class CoverageTests
     }
 
     [Fact]
+    public void BrowserCanvasExposedAsAnImageIsBlind()
+    {
+        // Chromium/Electron/Firefox map a <canvas> without fallback content to an image: Figma, Excalidraw, a game.
+        var w = new Rect(0, 0, 1600, 1000);
+        var canvas = new Rect(0, 80, 1600, 920);
+        var root = N("window", "Board - Browser", w, kids:
+            N("pane", "", w, ElementFlags.None,
+                N("toolbar", "Address and search bar", new(0, 0, 1600, 40), ElementFlags.None, N("edit", "Address", new(100, 4, 1000, 32), ElementFlags.CanValue)),
+                N("doc", "Board", new(0, 80, 1600, 920), ElementFlags.ReadOnly,
+                    N("image", "", canvas),
+                    N("image", "", new(20, 90, 300, 200)))));   // a picture on the page: not a surface
+        Assert.Equal([canvas], Coverage.Find(root, w).Regions);
+        // Window unknown: images are never blind.
+        Assert.False(Coverage.IsBlindLeaf(root.Descendants().First(n => n.Role == "image")));
+    }
+
+    [Fact]
+    public void ChromiumDocumentWithoutATreeYetIsBlind()
+    {
+        var w = new Rect(0, 0, 1200, 800);
+        var doc = new Rect(0, 30, 1200, 770);
+        var host = N("pane", "", w, ElementFlags.None, N("doc", "App", doc, ElementFlags.ReadOnly | ElementFlags.Focusable));
+        host.ClassName = "Chrome_RenderWidgetHostHWND";
+        Assert.Equal([doc], Coverage.Find(N("window", "App", w, kids: host), w).Regions);
+    }
+
+    [Fact]
     public void TreeWithNothingBelowTheRootIsBlindAsAWhole()
     {
         var w = new Rect(0, 0, 800, 600);

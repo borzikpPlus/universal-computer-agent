@@ -13,6 +13,8 @@ public static class Coverage
     public const int MinW = 24, MinH = 12;
     /// <summary>Leaves at least this big are blind even when named: a canvas's accessible name does not describe its content.</summary>
     public const int LargeArea = 200 * 100;
+    /// <summary>An image covering at least 1/SurfaceShare of the window is a surface (canvas, game), not a picture.</summary>
+    public const int SurfaceShare = 5;
     /// <summary>A small unnamed box is worth OCR only at this size, and only twice as wide as tall (a line of text, not an icon).</summary>
     public const int MinTextW = 48, MinTextArea = 2000;
     /// <summary>More regions are merged pairwise (cheapest union first), so OCR runs over a few boxes, not hundreds.</summary>
@@ -50,7 +52,7 @@ public static class Coverage
 
         var cands = new List<Rect>();
         if (!HasMeaningfulChildren(root)) cands.Add(window);
-        else foreach (var n in root.Descendants()) if (IsBlindLeaf(n)) cands.Add(n.Bounds);
+        else foreach (var n in root.Descendants()) if (IsBlindLeaf(n, window)) cands.Add(n.Bounds);
 
         var regions = cands.Select(r => r.Intersect(window)).Where(Big).ToList();
         regions = Normalize(regions);
@@ -73,20 +75,31 @@ public static class Coverage
     /// A leaf whose pixels hold content the tree does not: a large surface (its name does not describe its content),
     /// or a small unnamed box shaped like a line of text (an owner-drawn label or button). Not blind: text hosts and
     /// value controls (UI Automation reads them through their patterns; an empty one is empty and its placeholder is
-    /// no content), pictures, and small square boxes (icon buttons, avatars).
+    /// no content), pictures in the content, and small square boxes (icon buttons, avatars).
     /// </summary>
-    internal static bool IsBlindLeaf(ElementNode n)
+    /// <param name="window">The window's bounds: an image covering <see cref="SurfaceShare"/> of it is a surface.
+    /// Unknown (empty): images are never blind.</param>
+    internal static bool IsBlindLeaf(ElementNode n, Rect window = default)
     {
         if (HasMeaningfulChildren(n) || n.Has(ElementFlags.Offscreen) || n.Has(ElementFlags.Password)) return false;
         if (!Big(n.Bounds) || Roles.Skipped.Contains(n.Role)) return false;
         if (!string.IsNullOrEmpty(n.Value)) return false;
-        if (n.Role is "text" or "edit" or "image" || n.Has(ElementFlags.CanValue) || n.Has(ElementFlags.CanToggle)) return false;
+        if (n.Role is "text" or "edit" || n.Has(ElementFlags.CanValue) || n.Has(ElementFlags.CanToggle)) return false;
+        // Browsers expose a <canvas> as an image (Figma, Excalidraw, games), as do page-as-image viewers: a surface that
+        // covers much of the window is blind, a picture in a message is not.
+        if (n.Role == "image")
+            return !window.IsEmpty && AreaOf(n.Bounds.Intersect(window)) * SurfaceShare >= AreaOf(window);
         // A focusable or read-only document is a text host (console, empty editor): TextPattern serves its content.
-        if (n.Role == "doc" && (n.Has(ElementFlags.Focusable) || n.Has(ElementFlags.ReadOnly))) return false;
+        // Not a Chromium render host's document without children: its accessibility tree is not built (yet).
+        if (n.Role == "doc" && (n.Has(ElementFlags.Focusable) || n.Has(ElementFlags.ReadOnly)) && !ChromiumHost(n)) return false;
         long area = (long)n.Bounds.W * n.Bounds.H;
         if (area >= LargeArea) return true;
         return n.Name.Length == 0 && n.Bounds.W >= MinTextW && n.Bounds.W >= 2 * n.Bounds.H && area >= MinTextArea;
     }
+
+    static bool ChromiumHost(ElementNode n) => IsRenderHost(n.ClassName) || IsRenderHost(n.Parent?.ClassName);
+
+    static bool IsRenderHost(string? cls) => cls?.StartsWith("Chrome_RenderWidgetHost", StringComparison.Ordinal) == true;
 
     static Rect Inflate(Rect r, int d) => new(r.X - d, r.Y - d, r.W + 2 * d, r.H + 2 * d);
 

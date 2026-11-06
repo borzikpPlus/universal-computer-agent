@@ -43,7 +43,8 @@ public sealed partial class Agent
         if (route.Kind == CaptureRoute.Kind.Blocked) return null; // the app excludes it from capture: no pixels, no OCR
 
         var view = OcrOf(hwnd, info.Pid);
-        if (view.Quiet(plan, info.Bounds, Environment.TickCount64)) return null; // the same regions read as nothing a moment ago
+        lock (view.Lock) // Refresh writes the state Quiet reads
+            if (view.Quiet(plan, info.Bounds, Environment.TickCount64)) return null; // the same regions read as nothing a moment ago
         var sw = Stopwatch.StartNew();
         byte[] px;
         int w, h, stride;
