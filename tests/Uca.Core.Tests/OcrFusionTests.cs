@@ -93,6 +93,18 @@ public class CoverageTests
     }
 
     [Fact]
+    public void ACanvasImagesNameDoesNotSwallowItsText()
+    {
+        // The canvas's accessible name does not describe what is drawn: lines that share its words are content.
+        var w = new Rect(0, 0, 1600, 1000);
+        var canvas = new Rect(0, 80, 1600, 920);
+        var root = N("window", "Board", w, kids: N("image", "Whiteboard drawing canvas", canvas));
+        var plan = Coverage.Find(root, w);
+        var res = Fusion.Fuse(root, plan, [new OcrText("Drawing", new Rect(200, 300, 120, 24)), new OcrText("Canvas", new Rect(200, 400, 120, 24))]);
+        Assert.Equal(2, res.Added.Count);
+    }
+
+    [Fact]
     public void ChromiumDocumentWithoutATreeYetIsBlind()
     {
         var w = new Rect(0, 0, 1200, 800);

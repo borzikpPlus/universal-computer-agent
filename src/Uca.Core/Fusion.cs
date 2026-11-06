@@ -42,7 +42,7 @@ public static class Fusion
             if (text.Length == 0 || l.Box.IsEmpty) continue;
             if (plan.Masks.Any(m => !m.Intersect(l.Box).IsEmpty)) { masked++; continue; }
             if (!plan.Regions.Any(r => Mostly(l.Box, r))) { outside++; continue; }
-            if (known.Any(n => SameSpot(text, l.Box, n)) || kept.Any(k => IoU(k.Box, l.Box) > DupIoU)) { dups++; continue; }
+            if (known.Any(n => SameSpot(text, l.Box, n, root.Bounds)) || kept.Any(k => IoU(k.Box, l.Box) > DupIoU)) { dups++; continue; }
             kept.Add(l with { Text = Format.Clip(text, MaxChars) });
         }
 
@@ -79,11 +79,11 @@ public static class Fusion
     /// whose own text contains it. An element that merely contains a much smaller line (the window, a named canvas,
     /// a pane) is its context, not the same text, even though their IoU can creep above the threshold.
     /// </summary>
-    static bool SameSpot(string text, Rect line, ElementNode el)
+    static bool SameSpot(string text, Rect line, ElementNode el, Rect window)
     {
         bool context = el.Bounds.Contains(line) && (long)el.Bounds.W * el.Bounds.H > 4L * line.W * line.H;
         if (!context) return IoU(line, el.Bounds) > DupIoU;
-        if (Coverage.HasMeaningfulChildren(el) || Coverage.IsBlindLeaf(el)) return false;
+        if (Coverage.HasMeaningfulChildren(el) || Coverage.IsBlindLeaf(el, window)) return false;
         return el.Name.Contains(text, StringComparison.OrdinalIgnoreCase)
             || (el.Value?.Contains(text, StringComparison.OrdinalIgnoreCase) ?? false);
     }
