@@ -122,6 +122,12 @@ public static class PollPlan
     /// <summary>Spacing between checks: fast at first, when most UIs react, slower in long waits (a chat reply).</summary>
     public static int IntervalMs(long elapsedMs) => elapsedMs < 1000 ? 40 : elapsedMs < 15_000 ? 120 : 500;
 
+    /// <summary>
+    /// A wait that reads only browser tabs whose pages report their DOM changes (P3.T10b) polls this rarely: the page's
+    /// signal wakes it within ~150 ms, and the poll only covers what the page cannot observe (shadow roots, frames).
+    /// </summary>
+    public const int WatchedTabMs = 1000;
+
     /// <param name="budgetDelayMs">The longest <see cref="UiaBudget.DelayMs"/> of the processes the check reads.</param>
     /// <param name="lastCheck">When this waiter last checked.</param>
     /// <param name="lastKeyInApp">The user's last keystroke while one of those processes was in front; null if none.</param>

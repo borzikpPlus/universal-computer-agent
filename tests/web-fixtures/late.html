@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Late button</title>
+<p id="status">waiting</p>
+<script>
+  // A button that appears 1.5 s after load: a DOM wait on this tab should wake on the change, not on its next poll.
+  setTimeout(() => {
+    const b = document.createElement('button');
+    b.textContent = 'Late';
+    document.body.appendChild(b);
+    document.getElementById('status').textContent = 'added';
+  }, 1500);
+</script>

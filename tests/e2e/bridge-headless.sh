@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# E2E of the browser bridge without any window: a headless Edge (throwaway profile) loads the installed extension,
+# which attaches to the running daemon through the registered native host. Checks: `uca doctor` says connected;
+# a tab's page lists a cross-origin frame as not readable (P3.T10d); a wait on a tab wakes on the page's DOM change
+# (P3.T10b: the journal says the wake was an event). Nothing is shown on screen and no input is sent, so it needs no
+# idle user. The browser, its profile and the fixture server are removed at the end, also on failure.
+# Usage: tests/e2e/bridge-headless.sh [path-to-uca.exe]
+set -u
+U="${1:-$(cygpath -u "$LOCALAPPDATA")/UCA/bin/uca.exe}"
+cd "$(dirname "$0")/../.." || exit 1
+EDGE="/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+EXT="$(cygpath -w "$(cygpath -u "$LOCALAPPDATA")/UCA/bin/extension")"
+JOURNAL="$(cygpath -u "$LOCALAPPDATA")/UCA/journal/$(date +%F).jsonl"
+PROFILE="$(mktemp -d "$(cygpath -u "$LOCALAPPDATA")/Temp/uca-headless-XXXX")"
+LOG="$PROFILE.server.log"
+BPID="" SPID=""
+
+cleanup() {
+  [ -n "$BPID" ] && kill "$BPID" 2>/dev/null
+  [ -n "$SPID" ] && kill "$SPID" 2>/dev/null
+  # Edge's helper processes of this profile, if any outlived the browser process.
+  powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { \$_.CommandLine -match '$(basename "$PROFILE")' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" 2>/dev/null
+  sleep 1
+  rm -rf "$PROFILE" "$LOG"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+python -u -m http.server 0 --bind 127.0.0.1 > "$LOG" 2>&1 & SPID=$!
+for _ in $(seq 50); do PORT="$(grep -oE 'port [0-9]+' "$LOG" | grep -oE '[0-9]+')"; [ -n "$PORT" ] && break; sleep 0.1; done
+[ -n "${PORT:-}" ] || { echo "E2E BRIDGE FAIL: no fixture server"; exit 1; }
+BASE="http://127.0.0.1:$PORT/tests/web-fixtures"
+
+"$EDGE" --headless=new --user-data-dir="$(cygpath -w "$PROFILE")" --no-first-run --no-default-browser-check --disable-gpu \
+  --load-extension="$EXT" --disable-extensions-except="$EXT" about:blank >/dev/null 2>&1 & BPID=$!
+fails=()
+for _ in $(seq 30); do "$U" doctor 2>/dev/null | grep -q '^msedge: connected$' && break; sleep 0.5; done
+"$U" doctor | head -4
+"$U" doctor | grep -q '^msedge: connected$' || fails+=("doctor: msedge not connected")
+
+open_tab() { "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"open\",\"url\":\"$1\"}" | grep -oE '^t[0-9]+' | head -1; }
+
+# P3.T10d: a cross-origin frame is listed, not skipped.
+TF="$(open_tab "$BASE/form.html")"
+if [ -n "$TF" ]; then
+  OBS="$("$U" dev mcp observe "{\"target\":\"$TF\"}")"
+  grep -qE 'frame "localhost:[0-9]+" \(not readable\)' <<<"$OBS" || { echo "$OBS" | head -30; fails+=("observe $TF: no not-readable frame line"); }
+  "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"close\",\"target\":\"$TF\"}" >/dev/null
+else fails+=("tab open form.html"); fi
+
+# P3.T10b: the wait wakes on the DOM change (the button appears 1.5 s after load).
+TL="$(open_tab "$BASE/late.html")"
+if [ -n "$TL" ]; then
+  W="$("$U" dev mcp wait "{\"until\":{\"exists\":{\"window\":\"$TL\",\"role\":\"button\",\"name\":\"Late\"}},\"timeoutMs\":8000}")"
+  echo "$W" | head -5
+  ENTRY="$(grep '"kind":"call"' "$JOURNAL" | grep '"tool":"wait"' | tail -1)"
+  echo "journal: $(grep -oE '"(checks|wakes_event|wakes_poll|wake)":("[a-z]+"|[0-9]+)' <<<"$ENTRY" | tr '\n' ' ')"
+  grep -qE '"ok":true' <<<"$ENTRY" || fails+=("wait on $TL did not succeed")
+  grep -q '"wake":"event"' <<<"$ENTRY" || fails+=("wait on $TL woke by poll, not by the DOM change")
+  "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"close\",\"target\":\"$TL\"}" >/dev/null
+else fails+=("tab open late.html"); fi
+
+if [ ${#fails[@]} -eq 0 ]; then echo "E2E BRIDGE OK"; else printf 'E2E BRIDGE FAIL: %s\n' "${fails[@]}"; fi

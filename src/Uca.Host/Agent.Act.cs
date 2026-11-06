@@ -1096,7 +1096,7 @@ public sealed partial class Agent
         var deadline = start + timeoutMs;
         // P3.T10b: the tabs it reads report their DOM changes while it waits, so it checks again at once, not at its
         // next poll. Asked again once the tab shows another document (a navigation starts the page's count over).
-        var tabs = TabsIn(cond);
+        var (tabs, tabsOnly) = TabsIn(cond);
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -1153,6 +1153,9 @@ public sealed partial class Agent
             // user's typing there; never longer than PollPlan.FloorMs. Asked again after each pause: other waiters may
             // have spent the budget meanwhile, or the user kept typing.
             var poll = PollPlan.IntervalMs(now - start);
+            // Only watched tabs to check: their pages say when they change, polling is the safety net (shadow roots and
+            // frames are not observed), not the clock that finds the change.
+            if (tabsOnly && watched.Count == tabs.Count) poll = Math.Max(poll, PollPlan.WatchedTabMs);
             var change = State.NextChange;
             var dom = watched.Count > 0 ? Browser.NextDom : change;
             var woke = await Task.WhenAny(change, dom, Task.Delay(poll, ct));
@@ -1163,17 +1166,22 @@ public sealed partial class Agent
         }
     }
 
-    /// <summary>The tabs a condition reads (tN and tN.eM refs in any of its leaves); a malformed one is the evaluation's to report.</summary>
-    static List<int> TabsIn(JsonElement cond)
+    /// <summary>
+    /// The tabs a condition reads (tN refs in any of its leaves), and whether it reads nothing else; a malformed one is
+    /// the evaluation's to report.
+    /// </summary>
+    static (List<int> Tabs, bool Only) TabsIn(JsonElement cond)
     {
         var tabs = new List<int>();
+        bool only = true;
         try
         {
             foreach (var (leaf, _) in Conditions.Leaves(cond))
-                if (ConditionSpec.Parse(leaf).Scope is { IsTab: true, Ref: { } r } && !tabs.Contains(r.ScopeId)) tabs.Add(r.ScopeId);
+                if (ConditionSpec.Parse(leaf).Scope is { IsTab: true, Ref: { } r }) { if (!tabs.Contains(r.ScopeId)) tabs.Add(r.ScopeId); }
+                else only = false;
         }
-        catch (UcaException) { }
-        return tabs;
+        catch (UcaException) { only = false; }
+        return (tabs, only && tabs.Count > 0);
     }
 
     /// <summary>Turns a tab page's DOM watch on or off; the document it answered from, null when the page did not answer.</summary>
