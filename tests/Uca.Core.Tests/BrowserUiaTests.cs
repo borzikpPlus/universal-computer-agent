@@ -333,15 +333,19 @@ public class BrowserUiaTests
     }
 
     [Fact]
-    public void RenderCoveredByExtensionPointsToTab()
+    public void RenderCoveredByExtensionIsTheHeaderOnly()
     {
+        // The caller appends the tab's page as the extension reads it (P3.T7).
         var (text, emitted, _, hidden) = BrowserUia.Render(ChromeEn(), Opts, bridgeTab: "t5")!.Value;
         var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(3, lines.Length);
-        Assert.Equal("(page content: observe t5)", lines[2]);
+        Assert.Equal(2, lines.Length);
+        Assert.StartsWith("tabs: ", lines[0]);
+        Assert.Contains(" url \"example.com/path\"", lines[1]);
         Assert.DoesNotContain("more information", text);
-        Assert.Equal(5, emitted); // three tabs, the address and the pointer: no covered-window handling
+        Assert.Equal(4, emitted); // three tabs and the address: no covered-window handling
         Assert.False(hidden);
+        // A later page has no header lines left: nothing, not "no elements".
+        Assert.Equal("", BrowserUia.Render(ChromeEn(), Opts with { Offset = 4 }, bridgeTab: "t5")!.Value.Text);
     }
 
     [Fact]
@@ -475,5 +479,94 @@ public class BrowserUiaTests
         Assert.Equal(4 + 2, small.Split('\n', StringSplitOptions.RemoveEmptyEntries).Count(l => !l.Contains("… +")));
         Assert.Contains("… +", small);
         Assert.Equal(3 + 1 + 1 + 1 + 2, emitted); // three tabs, url, bubble, doc, then two page lines
+    }
+
+    // ---- P3.T7: the browser's own UI without the page ------------------------------------------------------------
+
+    static ElementNode Copy(ElementNode el, ElementNode? parent) => new()
+    {
+        Id = el.Id, Role = el.Role, Name = el.Name, Value = el.Value, AutomationId = el.AutomationId, ClassName = el.ClassName,
+        Bounds = el.Bounds, Flags = el.Flags, Parent = parent,
+    };
+
+    /// <summary>The walk UiaService.SnapshotChrome makes, over a synthetic tree; <paramref name="entered"/> gets every node whose children were asked for.</summary>
+    static ElementNode ChromeWalk(ElementNode full, List<ElementNode> entered) =>
+        BoundedWalk.Run(full, 1500, Screen, (el, _) => { entered.Add(el); return el.Children; }, Copy, BrowserUia.ChromeLeaf);
+
+    static bool InsideDoc(ElementNode n)
+    {
+        for (var p = n.Parent; p is not null; p = p.Parent) if (p.Role == "doc") return true;
+        return false;
+    }
+
+    static IEnumerable<ElementNode> Browsers()
+    {
+        yield return ChromeEn();
+        yield return EdgeRu();
+        yield return Firefox("https://example.org/", covered: false);
+        var withBubble = ChromeEn();
+        withBubble.Children[0].Children.Add(N("window", "example.com wants to show notifications", new(160, 90, 400, 160),
+            kids: [B("Allow", new(170, 200, 80, 30)), B("Block", new(260, 200, 80, 30))]));
+        yield return Ids(withBubble);
+    }
+
+    [Fact]
+    public void ChromeWalkNeverAsksForThePage()
+    {
+        foreach (var full in Browsers())
+        {
+            var entered = new List<ElementNode>();
+            var chrome = ChromeWalk(full, entered);
+            // No round trip into a document, a field, a button or a tab; nothing of the page is read at all.
+            Assert.All(entered, n => Assert.False(n.Role is "doc" or "edit" or "button" or "tabitem" || InsideDoc(n), $"{n.Role} \"{n.Name}\""));
+            Assert.All(chrome.Descendants(), n => Assert.False(InsideDoc(n), $"{n.Role} \"{n.Name}\""));
+            // The top documents stay, as leaves: the shown one is still found by its address.
+            var docs = chrome.Descendants().Where(n => n.Role == "doc").ToList();
+            Assert.NotEmpty(docs);
+            Assert.All(docs, d => Assert.Empty(d.Children));
+            Assert.True(chrome.Descendants().Count() < full.Descendants().Count());
+        }
+    }
+
+    [Fact]
+    public void ChromeWalkRendersTheSameHeader()
+    {
+        foreach (var full in Browsers())
+        {
+            var chrome = ChromeWalk(full, []);
+            Assert.Equal(BrowserUia.Render(full, Opts, bridgeTab: "t5"), BrowserUia.Render(chrome, Opts, bridgeTab: "t5"));
+            // The same element ids: refs from the header act on the same controls either way.
+            Assert.Equal(BrowserUia.AddressBar(full)!.Id, BrowserUia.AddressBar(chrome)!.Id);
+        }
+        var c = ChromeWalk(ChromeEn(), []);
+        Assert.Equal("example.com", BrowserUia.PageHost(BrowserUia.AddressBar(c), c.Descendants().Where(n => n.Role == "doc"), "Example Domain - Google Chrome"));
+    }
+
+    [Fact]
+    public void TabShownOnlyWhenTheAddressNamesItsHost()
+    {
+        Assert.True(BrowserUia.ShowsTab(ChromeEn(), "https://example.com/path"));
+        Assert.True(BrowserUia.ShowsTab(ChromeWalk(ChromeEn(), []), "https://EXAMPLE.com/other#x")); // the host, from the page-less read too
+        Assert.True(BrowserUia.ShowsTab(Firefox("https://example.org/", covered: true), "https://example.org/"));
+        Assert.False(BrowserUia.ShowsTab(ChromeEn(), "https://www.youtube.com/"));                 // same title, another window's tab
+        Assert.False(BrowserUia.ShowsTab(ChromeEn(address: ""), "edge://newtab/"));                 // a new tab names no host
+        Assert.False(BrowserUia.ShowsTab(ChromeEn(address: "about:blank"), "about:blank"));
+        Assert.False(BrowserUia.ShowsTab(ChromeEn(focused: true), "https://example.com/path"));     // being typed in: proves nothing
+        var noBar = ChromeEn();
+        noBar.Children[0].Children.RemoveAt(1); // the toolbar with the address field (fullscreen, a UI of its own)
+        Assert.False(BrowserUia.ShowsTab(noBar, "https://example.com/path"));
+    }
+
+    [Fact]
+    public void LaterPageOfAWindowReadThroughItsTabIsNotEmpty()
+    {
+        // QuietRead.Render, the path Agent.Observe takes: the header was on the first page, the page comes from the tab.
+        var edge = Win("msedge", "Example Domain - Microsoft Edge", "Chrome_WidgetWin_1", Screen);
+        var read = new QuietReadResult(ChromeEn(), Screen, null);
+        Assert.Equal("", QuietRead.Render(edge, read, Opts with { Offset = 4 }, bridge: true, lastSeen: null, bridgeTab: "t5").Text);
+        var first = QuietRead.Render(edge, read, Opts, bridge: true, lastSeen: null, bridgeTab: "t5");
+        Assert.StartsWith("⟦untrusted:ui⟧\ntabs: ", first.Text);
+        Assert.DoesNotContain("more information", first.Text);
+        Assert.False(first.Hidden);
     }
 }

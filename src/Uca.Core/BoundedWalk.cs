@@ -10,8 +10,9 @@ public static class BoundedWalk
 {
     /// <param name="children">The element's children (isRoot: the root's arrived with it), or null when the read failed.</param>
     /// <param name="read">Turns an element into its node under the given parent (not yet added to it).</param>
+    /// <param name="leaf">Nodes kept but never entered (a browser's page documents, P3.T7): no round trip for their children.</param>
     public static ElementNode Run<TEl>(TEl root, int maxNodes, Rect? viewport,
-        Func<TEl, bool, IReadOnlyList<TEl>?> children, Func<TEl, ElementNode?, ElementNode> read)
+        Func<TEl, bool, IReadOnlyList<TEl>?> children, Func<TEl, ElementNode?, ElementNode> read, Func<ElementNode, bool>? leaf = null)
     {
         int budget = maxNodes - 1;
         var rootNode = read(root, null);
@@ -29,7 +30,7 @@ public static class BoundedWalk
                 budget--;
                 var kn = read(kids[i], node);
                 node.Children.Add(kn);
-                if (Descends(kn, viewport)) queue.Enqueue((kids[i], kn));
+                if (Descends(kn, viewport) && leaf?.Invoke(kn) != true) queue.Enqueue((kids[i], kn));
             }
         }
         return rootNode;

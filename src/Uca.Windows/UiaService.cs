@@ -292,8 +292,16 @@ public sealed class UiaService
         return list;
     }
 
+    /// <summary>
+    /// P3.T7: a browser window's own UI, for a window whose page the extension reads: every page document is a leaf
+    /// (<see cref="BrowserUia.ChromeLeaf"/>), so the page's subtree costs no round trip at all. Not remembered as a
+    /// settled or full read: those caches judge whole trees.
+    /// </summary>
+    public ElementNode SnapshotChrome(nint hwnd, Rect? viewport) => SnapshotBounded(hwnd, 1500, viewport, BrowserUia.ChromeLeaf);
+
     /// <summary>Alternative for huge trees: breadth-first, one round trip per container, stops at a node budget.</summary>
-    public ElementNode SnapshotBounded(nint hwnd, int maxNodes, Rect? viewport = null) => _exec.Run(hwnd, "snapshot", () =>
+    /// <param name="leaf">Nodes read but not entered.</param>
+    public ElementNode SnapshotBounded(nint hwnd, int maxNodes, Rect? viewport = null, Func<ElementNode, bool>? leaf = null) => _exec.Run(hwnd, "snapshot", () =>
     {
         using var meter = Meter(hwnd);
         var reg = Registry(hwnd);
@@ -310,7 +318,7 @@ public sealed class UiaService
         {
             int ignored = 0; // the walk keeps its own budget
             return Convert(el, parent, read, ref ignored, withChildren: false);
-        });
+        }, leaf);
         reg.Commit(read, trim: true);
         return rootNode;
     });

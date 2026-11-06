@@ -81,8 +81,14 @@ public sealed partial class Agent
         catch (UcaException) { return (null, []); }
     }
 
-    /// <summary>The extension tab whose page a browser window's default observe points to instead of reading it.</summary>
-    string? BridgeTabOf(WindowInfo info) => BrowserUia.KindOf(info) != BrowserKind.None ? CoveringTab(info)?.Ref : null;
+    /// <summary>The extension tab whose page a browser window's default observe shows instead of reading it (P3.T7).</summary>
+    TabInfo? BridgeTabOf(WindowInfo info) => BrowserUia.KindOf(info) != BrowserKind.None ? CoveringTab(info) : null;
+
+    /// <summary>
+    /// A window observe's page read through the extension: short, so a page that does not answer (an alert open, a
+    /// busy script, a breakpoint) leaves the window's own answer quick, with a pointer to its tab instead.
+    /// </summary>
+    const int InnerPageMs = 2500;
 
     /// <summary>
     /// navigate for a browser window no extension tab covers: the URL goes into its address field, then Enter in a
@@ -158,9 +164,10 @@ public sealed partial class Agent
         var text = await Task.Run(() => Observe(s, a, out page), ct);
         if (page is not null)
         {
-            // A covered Firefox hides its content from UI Automation: its page answers through the bridge instead.
-            try { text += await ObserveTab(s, Ref.Parse(page), a, ct, inner: true); }
-            catch (UcaException) { /* the note already points at tab refs */ }
+            // The page of a browser window the extension shows (P3.T7), or of a covered Firefox, which hides its
+            // content from UI Automation: read through the bridge.
+            try { text += await ObserveTab(s, Ref.Parse(page), a, ct, inner: true, timeoutMs: InnerPageMs); }
+            catch (UcaException) { text += $"(page content: observe {page})\n"; }
         }
         if (target is null or "desktop" && A.Obj(a, "window") is null && A.Obj(a, "query") is null && Browser.Connected)
             text += TabsSection(A.Bool(a, "tabs"));
@@ -178,7 +185,7 @@ public sealed partial class Agent
     }
 
     /// <param name="inner">Part of a window observe, which already reports the delta and journals the call.</param>
-    async Task<string> ObserveTab(Session s, Ref r, JsonElement a, CancellationToken ct, bool inner = false)
+    async Task<string> ObserveTab(Session s, Ref r, JsonElement a, CancellationToken ct, bool inner = false, int timeoutMs = 15000)
     {
         var sw = Stopwatch.StartNew();
         var tab = Browser.Tab(r.ScopeId);
@@ -190,20 +197,20 @@ public sealed partial class Agent
         {
             // Read one char past the page, so the footer knows whether more follows.
             int offset = Math.Clamp(A.Int(a, "offset") ?? 0, 0, MaxTextOffset), take = Math.Clamp(A.Int(a, "max") ?? 6000, 100, Format.TreeChars);
-            res = await Browser.Page(r.ScopeId, "act", new { id = r.Item == 'e' ? r.ItemId : (int?)null, action = "text", max = offset + take + 1 }, ct);
+            res = await Browser.Page(r.ScopeId, "act", new { id = r.Item == 'e' ? r.ItemId : (int?)null, action = "text", max = offset + take + 1 }, ct, timeoutMs);
             RememberDoc(s, r.ScopeId, res);
             sb.Append(Format.TextPage(A.Str(res, "text") ?? "", offset, take)).Append(Delta(s));
             Log(s, "observe", tab.Ref, sw);
             return sb.ToString();
         }
         if (A.Obj(a, "query") is { } q)
-            res = await Browser.Page(r.ScopeId, "find", new { sel = WebSelector(q), max }, ct);
+            res = await Browser.Page(r.ScopeId, "find", new { sel = WebSelector(q), max }, ct, timeoutMs);
         else
         {
             // changes:true answers with a diff against this session's last look at the same page, else the full view.
             bool changes = A.Bool(a, "changes") && !A.Bool(a, "full"), had = s.TabLines.TryGetValue(r.ScopeId, out var prev);
             if (changes && had) max = Math.Min(2000, Math.Max(max, prev.Lines.Count)); // fewer lines would read as gone
-            res = await Browser.Page(r.ScopeId, "snapshot", new { max, offset = changes ? 0 : A.Int(a, "offset") ?? 0, full = A.Bool(a, "full") }, ct);
+            res = await Browser.Page(r.ScopeId, "snapshot", new { max, offset = changes ? 0 : A.Int(a, "offset") ?? 0, full = A.Bool(a, "full") }, ct, timeoutMs);
             if (!A.Bool(a, "full") && (changes || (A.Int(a, "offset") ?? 0) == 0))
             {
                 var url = A.Str(res, "url") ?? tab.Url;
@@ -212,9 +219,10 @@ public sealed partial class Agent
                 if (changes && had && prev.Url == url)
                 {
                     RememberDoc(s, r.ScopeId, res);
-                    var diff = Format.Changes(tab.Ref, prev.Lines, lines, max, "web") + Delta(s);
+                    var diff = Format.Changes(tab.Ref, prev.Lines, lines, max, "web");
+                    if (inner) return diff;
                     Log(s, "observe", tab.Ref, sw);
-                    return diff;
+                    return diff + Delta(s);
                 }
             }
         }

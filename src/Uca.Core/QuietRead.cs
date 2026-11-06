@@ -140,7 +140,7 @@ public static class QuietRead
     /// hidden while covered is never rendered from the offscreen nodes: the extension's tabs (when connected), else
     /// an honest note plus the lines this session last saw.
     /// </summary>
-    /// <param name="bridgeTab">A browser window's extension tab: its page is pointed to, not read (<see cref="BrowserUia.View"/>).</param>
+    /// <param name="bridgeTab">A browser window's extension tab: its page is not read here, the caller appends it (<see cref="BrowserUia.View"/>).</param>
     public static ObserveBody Render(WindowInfo w, QuietReadResult read, TreeOptions opts, bool bridge, (long AgoMs, string Lines)? lastSeen,
         string? bridgeTab = null)
     {
@@ -159,7 +159,8 @@ public static class QuietRead
             }
             return new(sb.ToString(), "", true);
         }
-        sb.Append(tree.Length > 0 ? Format.Untrusted("ui", tree) : NoElements(w));
+        // A later page of a window whose page the extension reads has no header lines left: not "no elements".
+        sb.Append(tree.Length > 0 ? Format.Untrusted("ui", tree) : bridgeTab is not null && opts.Offset > 0 ? "" : NoElements(w));
         return new(sb.ToString(), tree, false);
     }
 }

@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# E2E of P3.T7 on a real browser window: an Edge window of a throwaway profile (the installed extension loaded, no
+# background services) shows a heavy fixture page. observe of that window reads through UI Automation only Edge's own
+# UI and appends the page as the extension reads it; the same window read whole (full:true) is the yardstick.
+# Checks: the header, then the tab's page lines and no page lines read through UI Automation; the journal says
+# strategy "chrome" and its read is faster than the whole one; a later page (offset) does not say "no accessible
+# elements"; an action on Edge's own UI (Refresh, through UI Automation) does not list the page as its effect.
+# The window shows for the test's few seconds: it waits until the user is idle first. Edge, its profile and the
+# fixture server are removed at the end, also on failure.
+# Usage: tests/e2e/bridge-window.sh [path-to-uca.exe]
+set -u
+U="${1:-$(cygpath -u "$LOCALAPPDATA")/UCA/bin/uca.exe}"
+cd "$(dirname "$0")/../.." || exit 1
+EDGE="/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+EXT="$(cygpath -w "$(cygpath -u "$LOCALAPPDATA")/UCA/bin/extension")"
+JOURNAL="$(cygpath -u "$LOCALAPPDATA")/UCA/journal/$(date +%F).jsonl"
+TITLE="UCA heavy page"
+BPID="" SPID="" PROFILE="" LOG=""
+
+cleanup() {
+  [ -z "$PROFILE" ] && return
+  # Closed through its DevTools endpoint first: a killed Edge leaves an identity_helper.exe nobody can end.
+  if [ -n "$BPID" ] && node tests/e2e/cdp-close.mjs "$(cygpath -w "$PROFILE")" 2>/dev/null; then
+    for _ in $(seq 50); do "$U" dev list | grep -qF "\"$TITLE" || break; sleep 0.1; done
+  fi
+  [ -n "$BPID" ] && kill "$BPID" 2>/dev/null
+  [ -n "$SPID" ] && kill "$SPID" 2>/dev/null
+  # (WMI Terminate: Stop-Process cannot end identity_helper.exe.)
+  powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -in @('msedge.exe','identity_helper.exe') -and \$_.CommandLine -match '$(basename "$PROFILE")' } | ForEach-Object { [void](Invoke-CimMethod -InputObject \$_ -MethodName Terminate) }" 2>/dev/null
+  sleep 1
+  rm -rf "$PROFILE" "$LOG"
+}
+
+"$U" dev waitidle "${IDLE_SEC:-45}" "${MAX_WAIT_MIN:-120}" || exit 1
+PROFILE="$(mktemp -d "$(cygpath -u "$LOCALAPPDATA")/Temp/uca-window-XXXX")"
+LOG="$PROFILE.server.log"
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+python -u -m http.server 0 --bind 127.0.0.1 > "$LOG" 2>&1 & SPID=$!
+for _ in $(seq 50); do PORT="$(grep -oE 'port [0-9]+' "$LOG" | grep -oE '[0-9]+')"; [ -n "$PORT" ] && break; sleep 0.1; done
+[ -n "${PORT:-}" ] || { echo "E2E WINDOW FAIL: no fixture server"; exit 1; }
+
+"$EDGE" --remote-debugging-port=0 --user-data-dir="$(cygpath -w "$PROFILE")" --no-first-run --no-default-browser-check \
+  --disable-background-networking --disable-sync --disable-component-update --no-service-autorun \
+  --disable-features=msEdgeSignInPromo,msImplicitSignin,msWebAppDomainScopedIdentity \
+  --window-position=80,80 --window-size=1280,900 \
+  --load-extension="$EXT" --disable-extensions-except="$EXT" "http://127.0.0.1:$PORT/tests/web-fixtures/heavy.html" >/dev/null 2>&1 & BPID=$!
+
+# The window, and its tab in the extension's list (the desktop observe lists active tabs; it reads no window).
+W="" TAB=""
+for _ in $(seq 60); do
+  W="$("$U" dev list | grep -F "\"$TITLE" | grep -oE '^w[0-9]+' | head -1)"
+  TAB="$("$U" dev mcp observe '{}' | grep -E "^t[0-9]+ msedge \"$TITLE\"" | grep -oE '^t[0-9]+' | head -1)"
+  [ -n "$W" ] && [ -n "$TAB" ] && break
+  sleep 0.5
+done
+[ -n "$W" ] && [ -n "$TAB" ] || { "$U" doctor | head -4; echo "E2E WINDOW FAIL: no window ($W) or no extension tab ($TAB) for the fixture"; exit 1; }
+sleep 2.5 # past the snapshot cache's 2 s: every read below is live
+fails=()
+
+step_of() { grep '"kind":"step"' "$JOURNAL" | grep '"tool":"observe"' | grep "\"target\":\"$W\"" | tail -1; }
+field() { grep -oE "\"$1\":(\"[a-z]+\"|[0-9]+)" <<<"$2" | head -1 | cut -d: -f2 | tr -d '"'; }
+
+# The default observe: Edge's own UI through UI Automation, the page from the extension.
+best_chrome=999999
+for i in 1 2 3; do
+  OBS="$("$U" dev mcp observe "{\"target\":\"$W\"}")"
+  E="$(step_of)"
+  [ "$(field strategy "$E")" = "chrome" ] || fails+=("observe $W #$i: strategy $(field strategy "$E"), not chrome")
+  ms="$(field snapshot_ms "$E")"; [ -n "$ms" ] && [ "$ms" -lt "$best_chrome" ] && best_chrome=$ms
+done
+UI="$(sed -n '/⟦untrusted:ui⟧/,/⟦\/untrusted⟧/p' <<<"$OBS")"
+WEB="$(sed -n '/⟦untrusted:web⟧/,/⟦\/untrusted⟧/p' <<<"$OBS")"
+grep -q '^tabs: ' <<<"$UI" || fails+=("no tabs line in the header")
+grep -qE ' url ".*heavy\.html' <<<"$UI" || fails+=("no address line in the header")
+grep -q 'Heavy item' <<<"$UI" && fails+=("page lines read through UI Automation")
+grep -qE "^$TAB msedge \"$TITLE\"" <<<"$OBS" || fails+=("the tab line of $TAB is not appended")
+grep -q 'Heavy item 1"' <<<"$WEB" || fails+=("the page lines from the extension are missing")
+grep -q 'page content: observe' <<<"$OBS" && fails+=("the page was not read through the extension")
+echo "$OBS" | head -8
+
+# A later page: the page continues from the extension; no "no accessible elements" for the header's part.
+OFF="$("$U" dev mcp observe "{\"target\":\"$W\",\"offset\":40}")"
+grep -q 'no accessible elements' <<<"$OFF" && fails+=("offset:40 says no accessible elements")
+grep -q 'Heavy item' <<<"$OFF" || fails+=("offset:40 shows no page lines")
+
+# The yardstick: the whole window through UI Automation (the first full read may wait for Chromium to build its tree).
+best_full=999999
+for i in 1 2; do
+  "$U" dev mcp observe "{\"target\":\"$W\",\"full\":true,\"max\":5}" >/dev/null
+  E="$(step_of)"
+  ms="$(field snapshot_ms "$E")"; [ -n "$ms" ] && [ "$ms" -lt "$best_full" ] && best_full=$ms
+  nodes_full="$(field nodes "$E")"
+done
+echo "bench: chrome ${best_chrome} ms, whole window ${best_full} ms (${nodes_full} nodes)"
+[ "$best_chrome" -lt "$best_full" ] || fails+=("the chrome read (${best_chrome} ms) is not faster than the whole one (${best_full} ms)")
+
+# An action on Edge's own UI after a page-less read: its effects are its surroundings, never the page as "added".
+"$U" dev mcp observe "{\"target\":\"$W\"}" >/dev/null
+ACT="$("$U" dev mcp act "{\"action\":\"invoke\",\"target\":\"$W\",\"query\":{\"role\":\"button\",\"name/\":\"^(Reload|Refresh|Обновить)\"}}")"
+echo "$ACT" | head -4
+grep -qE '^ok ' <<<"$ACT" || fails+=("invoke of Refresh failed")
+grep -q 'Heavy item' <<<"$ACT" && fails+=("the Refresh effects list page lines")
+
+if [ ${#fails[@]} -eq 0 ]; then echo "E2E WINDOW OK"; else printf 'E2E WINDOW FAIL: %s\n' "${fails[@]}"; fi

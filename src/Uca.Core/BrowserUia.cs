@@ -71,6 +71,14 @@ public static class BrowserUia
     public static bool IsAddressBar(ElementNode n) =>
         n.Role == "edit" && (n.ClassName == ChromiumOmnibox || n.AutomationId == FirefoxUrlbar || AddressNames.Contains(n.Name));
 
+    /// <summary>
+    /// P3.T7: where a read of the browser's own UI stops, for a window whose page the extension reads. Page documents
+    /// are kept as leaves: <see cref="Render"/> and <see cref="PageHost"/> still find them. Their content, most of a
+    /// browser's UI Automation cost, is never walked. Nor are the insides of fields, buttons and tabs, which the header
+    /// does not show.
+    /// </summary>
+    public static bool ChromeLeaf(ElementNode n) => n.Role is "doc" or "edit" or "button" or "tabitem";
+
     /// <summary>The address field of a browser tree: in the browser chrome, never a field of the page.</summary>
     public static ElementNode? AddressBar(ElementNode root) => Chrome(root).FirstOrDefault(IsAddressBar);
 
@@ -150,6 +158,14 @@ public static class BrowserUia
             && (d.Name.Length == 0 || windowTitle.StartsWith(d.Name, StringComparison.Ordinal)))
             ? host : null;
 
+    /// <summary>
+    /// P3.T7: the extension tab matched to a window by its title is really the page this window shows: the window's own
+    /// address field (not being typed in) names the tab's host. A title alone can be another window's, of a profile the
+    /// extension does not see; then, or when either side names no host (new tab, about:blank), the window is read
+    /// whole through UI Automation and nothing of that tab is shown as its page.
+    /// </summary>
+    public static bool ShowsTab(ElementNode root, string tabUrl) => HostOf(AddressBar(root)) is { } host && host == HostFromUrl(tabUrl);
+
     static string? HostFromUrl(string? url) =>
         Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var u) && u.Host.Length > 0 ? u.Host.ToLowerInvariant() : null;
 
@@ -199,9 +215,10 @@ public static class BrowserUia
 
     /// <summary>
     /// observe text of a browser window: a header (tabs with the selected one marked, the address field, dialogs and
-    /// bubbles of the browser's own UI that may block the page), then the shown page's subtree, or with
-    /// <paramref name="bridgeTab"/> one line pointing to it. Header lines count toward MaxItems. Null when the tree has
-    /// no address field (popups, DevTools, app windows): the caller renders it like any other window.
+    /// bubbles of the browser's own UI that may block the page), then the shown page's subtree. With
+    /// <paramref name="bridgeTab"/>, the header only: the caller appends that tab's page as read by the extension
+    /// (P3.T7). Header lines count toward MaxItems. Null when the tree has no address field (popups, DevTools, app
+    /// windows): the caller renders it like any other window.
     /// </summary>
     public static (string Text, int Emitted, int Total, bool PageHidden)? Render(ElementNode root, TreeOptions o, string? bridgeTab = null)
     {
@@ -244,12 +261,8 @@ public static class BrowserUia
             }
         }
         total += Math.Min(tabs.Count, MaxTabs) + 1 + dialogs.Count;
-        if (bridgeTab is not null)
-        {
-            // Counted as shown: the page is not hidden, only read elsewhere (no covered-window handling for it).
-            sb.Append("(page content: observe ").Append(bridgeTab).Append(")\n");
-            return (sb.ToString(), emitted + 1, total + 1, false);
-        }
+        // Not hidden, only read elsewhere: no covered-window handling for it.
+        if (bridgeTab is not null) return (sb.ToString(), emitted, total, false);
         var doc = ActiveDocument(root, o.Viewport, bar.Value, selected?.Name);
         if (doc is null)
         {

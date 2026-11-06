@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>UCA heavy page</title>
+<h1>Heavy fixture</h1>
+<input id="q" placeholder="Search the heavy page">
+<div id="list"></div>
+<script>
+  // A page whose accessibility tree is big (P3.T7): reading it through UI Automation costs what reading only the
+  // browser's own UI saves. Generated text only.
+  const list = document.getElementById('list');
+  for (let i = 1; i <= 600; i++) {
+    const row = document.createElement('div');
+    const a = document.createElement('a');
+    a.href = '#item' + i;
+    a.textContent = 'Heavy item ' + i;
+    const b = document.createElement('button');
+    b.textContent = 'Open ' + i;
+    row.append(a, ' ', b);
+    list.appendChild(row);
+  }
+</script>

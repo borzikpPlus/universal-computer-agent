@@ -291,25 +291,44 @@ public sealed partial class Agent : IDisposable
             long? cachedMs = null;
             QuietReadResult read;
             bool cacheable = !A.Bool(a, "changes") && !A.Bool(a, "full");
+            // A browser window whose shown tab the extension reads (P3.T7): its page comes from there (ObserveAsync
+            // appends it), so UI Automation reads only the browser's own UI. Not for changes: diffs compare whole reads.
+            var cover = A.Bool(a, "full") ? null : BridgeTabOf(info);
+            bool chromeOnly = false;
             if (cacheable && _snapshots.Get(hwnd, info.Pid, Changes.Version(hwnd), Ui.Elements.LastSignalIn(hwnd)) is { } hit)
                 (read, cachedMs) = (hit.Value, hit.AgeMs);
-            else
+            else if (cacheable && cover is not null)
             {
-                read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info));
-                if (read.Root is not null) _snapshots.Put(hwnd, info.Pid, Changes.Version(hwnd), read);
+                // Not cached: a read without the page must never answer an observe that needs it.
+                read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info, chromeOnly: true));
+                chromeOnly = true;
             }
-            (strategy, snapMs, nodes) = (cachedMs is null ? "tree" : "cached", sw.ElapsedMilliseconds - t0, read.Root is null ? null : UiaService.Count(read.Root));
+            else read = WholeRead(hwnd, info);
+            // The tab matched by its title must be this window's page: the window's address field names its host. Else
+            // (another window's tab of the same title, a new tab, no address field found) the window is read whole, as
+            // without the extension, and nothing of that tab is shown as its page.
+            if (cover is not null && read.Root is not null && !BrowserUia.ShowsTab(read.Root, cover.Url))
+            {
+                cover = null;
+                if (chromeOnly) (read, chromeOnly) = (WholeRead(hwnd, info), false);
+            }
+            var bridgeTab = cover?.Ref;
+            (strategy, snapMs, nodes) = (cachedMs is not null ? "cached" : chromeOnly ? "chrome" : "tree", sw.ElapsedMilliseconds - t0,
+                read.Root is null ? null : UiaService.Count(read.Root));
             if (cachedMs is { } age) sb.Append($"(read {age} ms ago; nothing changed in it since)\n");
             // An explicit max asks for that many lines: then only it bounds the view, not the default token budget.
             var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, MaxChars: Format.TreeChars,
                 TokenBudget: A.Int(a, "max") is null ? TreeOptions.DefaultTokenBudget : 0);
             var tabs = opts.Full ? [] : Browser.Tabs().Where(t => t.Browser == info.App).ToList();
             (long, string)? last = s.LastSeen.TryGetValue(hwnd, out var ls) && ls.Pid == info.Pid ? (Environment.TickCount64 - ls.Tick, ls.Lines) : null;
-            var body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last, opts.Full ? null : BridgeTabOf(info));
+            var body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last, bridgeTab);
             // The page this window shows, read through the extension in the background (see ObserveAsync).
             if (body.Hidden && read.Root is not null)
                 pageTab = tabs.FirstOrDefault(t => t.Active && t.Title.Length > 0 && info.Title.StartsWith(t.Title, StringComparison.Ordinal))?.Ref;
-            if (read.Root is not null && !opts.Full && !body.Hidden)
+            // Without the page, the read is no baseline: the next diff (every one reads whole trees) would list the
+            // page as added. Without one, an action's effects show the acted element's surroundings instead.
+            if (chromeOnly) s.WinLines.TryRemove(hwnd, out _);
+            else if (read.Root is not null && !opts.Full && !body.Hidden)
             {
                 // Hidden content keeps the last real view: as the effects baseline and as "last seen" lines.
                 RememberWindow(s, hwnd, read.Root, info);
@@ -330,15 +349,17 @@ public sealed partial class Agent : IDisposable
             // UIA-blind regions (canvas, RDP, owner-drawn) read by OCR, after the window was remembered: action diffs
             // compare accessibility reads only. Best effort: the accessibility read stands on its own if OCR fails.
             string? ocrNote = null;
-            // A cached read already holds the OCR lines fused into it then: read again they would be doubled.
-            if (read.Root is not null && !body.Hidden && cachedMs is null)
+            // A cached read already holds the OCR lines fused into it then: read again they would be doubled. A read
+            // without the page holds none of its password fields: its pixels are never OCRed.
+            if (read.Root is not null && !body.Hidden && cachedMs is null && !chromeOnly)
             {
                 try { ocrNote = ObserveOcr(hwnd, info, read.Root, ocrLog); }
                 catch (Exception ex) { Host.Log.Error(ex, "observe ocr"); }
                 if (ocrLog.GetValueOrDefault("ocr") is int added && added > 0)
-                    body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last, opts.Full ? null : BridgeTabOf(info));
+                    body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last, bridgeTab);
             }
             sb.Append(body.Text).Append(ocrNote);
+            if (bridgeTab is not null) pageTab = bridgeTab; // the header above, the page from the extension below it
             // A terminal's tree is one text area: its visible text as "~term" lines (P3.T6, read-only).
             // conhost exposes a document; Windows Terminal a "text" control (named like the tab): the biggest that has
             // a text pattern is the screen.
@@ -460,12 +481,22 @@ public sealed partial class Agent : IDisposable
     }
 
     /// <summary>The live side of <see cref="QuietRead"/>: plain reads of the window, nothing that shows or activates it.</summary>
-    sealed class UiaQuietReader(Agent agent, nint hwnd, WindowInfo info) : IQuietReader
+    /// <summary>A window read whole where it is, kept for the next observe of it (P2.T7).</summary>
+    QuietReadResult WholeRead(nint hwnd, WindowInfo info)
+    {
+        var read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info));
+        if (read.Root is not null) _snapshots.Put(hwnd, info.Pid, Changes.Version(hwnd), read);
+        return read;
+    }
+
+    /// <param name="chromeOnly">A browser's own UI without its pages' subtrees (P3.T7).</param>
+    sealed class UiaQuietReader(Agent agent, nint hwnd, WindowInfo info, bool chromeOnly = false) : IQuietReader
     {
         public bool HostsCoreWindow() => WindowService.HostsCoreWindow(hwnd);
         public Rect? RestoredBounds() => agent.Windows.RestoredBounds(hwnd);
         public IReadOnlyList<Rect> RootRects() => agent.Uia.RootRects(hwnd);
-        public ElementNode Snapshot(Rect? viewport) => agent.Uia.SnapshotSettled(hwnd, info.ClassName, viewport);
+        public ElementNode Snapshot(Rect? viewport) =>
+            chromeOnly ? agent.Uia.SnapshotChrome(hwnd, viewport) : agent.Uia.SnapshotSettled(hwnd, info.ClassName, viewport);
     }
 
     // ---- capture -----------------------------------------------------------------------------------------------
