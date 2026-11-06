@@ -26,8 +26,8 @@ public static class ToolText
         Send/pay/delete/install/system-setting actions wait for the user's physical click (ERR CONFIRMATION_* = refused).
         The user keeps working and watching the screen; UCA stays out of sight. Clicks on buttons/fields (by ref or by
         coordinates) and typing into fields go through UI Automation in the background; key and other typing take the
-        keyboard behind the user's window. Only real mouse input (canvas spots, hover, drag) brings the window to the
-        front for a moment: prefer refs.
+        keyboard behind the user's window. Real mouse input (canvas spots, hover, drag) and real keys into a browser tab
+        covered by other windows (browsers drop input to hidden pages) bring the window to the front for a moment: prefer refs.
         PAUSED_BY_USER (Esc) / DISABLED: the user stopped you — stop and ask.
         """.ReplaceLineEndings("\n");
 

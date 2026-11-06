@@ -8,7 +8,8 @@ public class ToolTextTests
 {
     // The tool text may grow by at most this many calibrated tokens over the baseline (golden/tooltext.baseline.txt,
     // the text as it was before the move into Core). Every growth must be paid for by a saving listed in the ledger.
-    const int Cap = 40;
+    // 40 until 2026-11-06, when the owner said accuracy outweighs these tokens: 80, every growth still in the ledger.
+    const int Cap = 80;
 
     // Every change since the baseline, applied in order to the baseline text: why, old bytes, new bytes.
     // An edit to ToolText without its ledger row fails Golden; a row that grows the text must name what pays for it.
@@ -65,6 +66,12 @@ public class ToolTextTests
         ("P3.T9 (pays: the three savings above, and a turn per item): a plan acts on every match of a query",
          "{retry:n,steps:[..],delayMs?} | {read:",
          "{retry:n,steps:[..],delayMs?} | {foreach:{target|window+query},steps:[..]} (${item}=ref) | {read:"),
+        ("measured 2026-11-06 (pays: cap): a browser tab wholly covered by other windows is hidden to the browser, which " +
+         "drops real input to it, so real keys there show its window for a moment too, not only mouse input",
+         "keyboard behind the user's window. Only real mouse input (canvas spots, hover, drag) brings the window to the\n" +
+         "front for a moment: prefer refs.",
+         "keyboard behind the user's window. Real mouse input (canvas spots, hover, drag) and real keys into a browser tab\n" +
+         "covered by other windows (browsers drop input to hidden pages) bring the window to the front for a moment: prefer refs."),
     ];
 
     static string Baseline() =>
