@@ -396,6 +396,16 @@ public sealed class WindowService
 
     public static bool IsMinimized(nint h) => IsIconic(h);
 
+    /// <summary>The process of a window (0 once it is gone).</summary>
+    public static int PidOf(nint h)
+    {
+        GetWindowThreadProcessId(h, out uint pid);
+        return (int)pid;
+    }
+
+    /// <summary>The current virtual desktop, 1-based; 0 with one desktop or when it cannot be told.</summary>
+    public static int CurrentDesk() => VirtualDesktopProbe.CurrentDesk();
+
     /// <summary>
     /// The window Windows would activate after <paramref name="h"/>: the next visible, not minimized, not cloaked app
     /// window below it (not a tool window, not UCA's own); 0 when none.

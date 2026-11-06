@@ -31,6 +31,9 @@ public sealed class Session
     /// Kept with the process id: a reused handle must not show another app's lines.</summary>
     public readonly ConcurrentDictionary<nint, (long Tick, int Pid, string Lines)> LastSeen = new();
     public nint LastActWindow;
+    /// <summary>The ChangeTracker sequence this session's Δ has reported up to, and the virtual desktop it last saw.</summary>
+    public long ChangeCursor;
+    public int SeenDesk;
     /// <summary>When the last desktop action finished (Environment.TickCount64): its effects settle from there.</summary>
     public long ActedAt;
     /// <summary>The element id (in LastActWindow) the last action was on; 0 for none.</summary>
@@ -130,6 +133,7 @@ public sealed partial class Agent : IDisposable
         Input.NameWindow = h => Windows.Describe(h) is { } w ? $"{w.Id} {w.App}" : "another window";
         Uia.RestoredBounds = Windows.RestoredBounds;
         Ui.WinEvent += State.OnWinEvent;
+        Ui.WinEvent += RecordChange; // P2.T6: changes between snapshots (a dialog that flashed)
         // Monitor plugged, resolution changed (WM_DISPLAYCHANGE): points from earlier captures no longer map to the screen.
         Ui.DisplayChanged += Windows.Displays.Invalidate;
         Ui.WindowDestroyed += Uia.Forget; // per-window caches must not outlive the handle value
@@ -529,13 +533,43 @@ public sealed partial class Agent : IDisposable
             var prevFg = s.SeenFg;
             s.Seen = map;
             s.SeenFg = fg?.Handle ?? 0;
+            // What happened between the two snapshots (P2.T6): each change reaches one Δ of this session only.
+            long upTo = Changes.Seq, cursor = s.ChangeCursor;
+            s.ChangeCursor = upTo;
+            int desk = WindowService.CurrentDesk(), prevDesk = s.SeenDesk;
+            s.SeenDesk = desk;
             if (prev is null) return "";
 
             var parts = WindowDelta.Parts(prev, now, prevFg, fg);
+            // A dialog that opened and closed meanwhile (an error that flashed, a confirmation that auto-closed) is in
+            // neither snapshot.
+            foreach (var (_, pid) in ChangeTracker.Transient([.. Changes.Since(cursor).Where(c => c.Seq <= upTo)], prev.ContainsKey, map.ContainsKey))
+                parts.Add($"±dialog {AppName(pid)} (opened and closed)");
+            // The user switched virtual desktops: windows on the others are read-only now.
+            if (desk != 0 && prevDesk != 0 && desk != prevDesk) parts.Add($"desk={desk}");
             TabDelta(s, parts);
             if (parts.Count == 0) return "";
             return "Δ " + string.Join("; ", parts.Take(10)) + (parts.Count > 10 ? $"; +{parts.Count - 10} more" : "") + "\n";
         }
+    }
+
+    /// <summary>Window-level changes as they happen, between the snapshots Δ compares (P2.T6).</summary>
+    public ChangeTracker Changes { get; } = new();
+
+    void RecordChange(uint ev, nint hwnd)
+    {
+        ChangeKind? kind = ev switch
+        {
+            0x10 => ChangeKind.DialogStart, 0x11 => ChangeKind.DialogEnd, 0x8001 => ChangeKind.Destroyed,
+            0x8002 => ChangeKind.Shown, 0x8003 => ChangeKind.Hidden, 0x800C => ChangeKind.Name, _ => null,
+        };
+        if (kind is { } k && hwnd != 0) Changes.Record(k, hwnd, k == ChangeKind.Destroyed ? 0 : WindowService.PidOf(hwnd), Environment.TickCount64);
+    }
+
+    static string AppName(int pid)
+    {
+        try { return System.Diagnostics.Process.GetProcessById(pid).ProcessName.ToLowerInvariant(); }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return "(exited)"; }
     }
 
     void TabDelta(Session s, List<string> parts)

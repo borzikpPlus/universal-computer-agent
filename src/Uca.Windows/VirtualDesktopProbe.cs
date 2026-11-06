@@ -62,6 +62,13 @@ internal static class VirtualDesktopProbe
         return l;
     }
 
+    /// <summary>The current virtual desktop, 1-based; 0 with one desktop or when it cannot be told.</summary>
+    public static int CurrentDesk()
+    {
+        var l = Current();
+        return l.Desktops.Length < 2 ? 0 : Array.IndexOf(l.Desktops, l.Current) + 1;
+    }
+
     public static (DesktopPlace Place, int Desk) Place(nint h)
     {
         int? cloaked = DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int c, 4) == 0 ? c : null;
