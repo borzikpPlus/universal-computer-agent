@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # E2E of the browser bridge without any window: a headless Edge (throwaway profile) loads the installed extension,
 # which attaches to the running daemon through the registered native host. Checks: `uca doctor` says connected;
-# a tab's page lists a cross-origin frame as not readable (P3.T10d); a wait on a tab wakes on the page's DOM change
+# a tab's page shows a cross-origin frame through its own script and a click inside it lands (P3.T10d); a wait on a tab wakes on the page's DOM change
 # (P3.T10b: the journal says the wake was an event). Nothing is shown on screen and no input is sent, so it needs no
 # idle user. The browser, its profile and the fixture server are removed at the end, also on failure.
 # Usage: tests/e2e/bridge-headless.sh [path-to-uca.exe]
@@ -52,7 +52,12 @@ open_tab() { "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"open\",\"url\":\"$1\
 TF="$(open_tab "$BASE/form.html")"
 if [ -n "$TF" ]; then
   OBS="$("$U" dev mcp observe "{\"target\":\"$TF\"}")"
-  grep -qE 'frame "localhost:[0-9]+" \(not readable\)' <<<"$OBS" || { echo "$OBS" | head -30; fails+=("observe $TF: no not-readable frame line"); }
+  # Its own script reads it (ids from 1000000 up), in place of the not-readable line; a click there lands.
+  FE="$(grep -A3 -E '^frame "localhost:[0-9]+":$' <<<"$OBS" | grep -oE 'e[0-9]{7,} button "Inside another origin"' | grep -oE '^e[0-9]+')"
+  if [ -n "$FE" ]; then
+    "$U" dev mcp act "{\"action\":\"click\",\"target\":\"$TF.$FE\"}" | grep -E '^ok ' | head -1
+    "$U" dev mcp observe "{\"target\":\"$TF\"}" | grep -q 'button "Clicked inside"' || fails+=("click on $TF.$FE inside the frame did not land")
+  else echo "$OBS" | head -30; fails+=("observe $TF: the cross-origin frame's button is not listed"); fi
   "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"close\",\"target\":\"$TF\"}" >/dev/null
 else fails+=("tab open form.html"); fi
 

@@ -4,7 +4,7 @@ const api = globalThis.browser ?? globalThis.chrome;
 const HOST = "com.uca.bridge";
 // The bridge protocol (BridgeDoctor.Protocol in UCA): bump both whenever this extension changes. The daemon asks an
 // older one to reload itself, so a Load-unpacked install picks up the files a UCA update put in its folder.
-const BRIDGE = 4;
+const BRIDGE = 5;
 const isFirefox = typeof globalThis.browser !== "undefined" && api.runtime.getURL("").startsWith("moz-extension:");
 let port = null;
 let tabsTimer = null;
@@ -94,6 +94,91 @@ async function ensureContent(tabId) {
   await api.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
 }
 
+// ---- frames of another origin (P3.T10d) ------------------------------------------------------------------------------
+// The top document's script walks same-origin frames inline. A frame of another origin (or a sandboxed one) gets a
+// script of its own, whose element ids start at its slot * FRAME_ID_SPAN, so "t3.e2000005" names element 5 of the
+// tab's second such frame and the daemon's refs stay as they are. The frame's lines replace the top document's
+// `frame "host" (not readable)` line for it. Its document is remembered per read: an id of a frame that loaded another
+// document since is refused (STALE_REF), like a page that navigated.
+const FRAME_ID_SPAN = 1_000_000;
+const frames = new Map(); // tabId -> { slots: Map(frameId -> slot), byslot: Map(slot -> {frameId, url, doc}), top }
+api.tabs.onRemoved.addListener((id) => frames.delete(id));
+
+function frameState(tabId) {
+  let f = frames.get(tabId);
+  if (!f) frames.set(tabId, f = { slots: new Map(), byslot: new Map(), top: null });
+  return f;
+}
+
+async function opaqueFrames(tabId) {
+  let res;
+  try {
+    res = await api.scripting.executeScript({ target: { tabId, allFrames: true }, func: () => [location.origin, location.href, !!globalThis.__ucaContent] });
+  } catch { return []; }
+  const top = res.find((r) => r.frameId === 0)?.result?.[0];
+  const f = frameState(tabId);
+  const out = [];
+  for (const r of res) {
+    if (r.frameId === 0 || !Array.isArray(r.result) || (r.result[0] === top && top !== "null")) continue;
+    let slot = f.slots.get(r.frameId);
+    if (slot == null) f.slots.set(r.frameId, slot = f.slots.size + 1);
+    if (!r.result[2]) {
+      try {
+        await api.scripting.executeScript({ target: { tabId, frameIds: [r.frameId] }, func: (b) => { globalThis.__ucaIdBase = b; }, args: [slot * FRAME_ID_SPAN] });
+        await api.scripting.executeScript({ target: { tabId, frameIds: [r.frameId] }, files: ["content.js"] });
+      } catch { continue; } // a frame that went away or refuses scripts stays "not readable"
+    }
+    out.push({ frameId: r.frameId, slot, url: r.result[1] });
+  }
+  return out;
+}
+
+const hostOf = (url) => { try { return new URL(url).host; } catch { return ""; } };
+
+async function withFrames(tabId, op, args, top) {
+  const f = frameState(tabId);
+  f.top = top.doc ?? f.top;
+  let text = top.text ?? "", total = top.total ?? 0, count = top.count ?? 0;
+  const ids = [...(top.ids ?? [])];
+  for (const fr of await opaqueFrames(tabId)) {
+    let r;
+    try { r = await api.tabs.sendMessage(tabId, { uca: op, args }, { frameId: fr.frameId }); } catch { continue; }
+    if (!r || r.error) continue;
+    f.byslot.set(fr.slot, { frameId: fr.frameId, url: fr.url, doc: r.doc });
+    if (op === "find") {
+      if (r.text) text += (text ? "\n" : "") + r.text;
+      count += r.count ?? 0;
+      ids.push(...(r.ids ?? []));
+      continue;
+    }
+    const host = hostOf(fr.url);
+    const body = (r.text ?? "").split("\n").filter((l) => l).map((l) => " " + l).join("\n");
+    const section = `frame "${host}":` + (body ? "\n" + body : " (empty)");
+    const marker = `frame "${host}" (not readable)`;
+    text = text.includes(marker) ? text.replace(marker, section) : text + (text ? "\n" : "") + section;
+    total += r.total ?? 0;
+  }
+  return op === "find" ? { ...top, text, count, ids } : { ...top, text, total };
+}
+
+async function frameCall(tabId, op, args) {
+  const f = frameState(tabId);
+  const fr = f.byslot.get(Math.floor(args.id / FRAME_ID_SPAN));
+  if (!fr) throw new Error(`STALE_REF e${args.id}: its frame is gone; observe the tab again`);
+  let r;
+  try { r = await api.tabs.sendMessage(tabId, { uca: op, args }, { frameId: fr.frameId }); }
+  catch { throw new Error(`STALE_REF e${args.id}: its frame is gone; observe the tab again`); }
+  if (r && r.error) throw new Error(r.error);
+  if (r && r.doc !== fr.doc) throw new Error(`STALE_REF e${args.id}: its frame shows another document now; observe the tab again`);
+  if (r && op === "act" && args.action === "rect") {
+    // Frame-relative: moved by where the frame sits in the top document, measured in its viewport.
+    const at = await api.tabs.sendMessage(tabId, { uca: "frameRect", args: { url: fr.url } }, { frameId: 0 });
+    if (!at || at.error) throw new Error(`NOT_INTERACTABLE e${args.id}: its frame was not found on the page`);
+    Object.assign(r, { x: r.x + at.x, y: r.y + at.y, vw: at.vw, vh: at.vh });
+  }
+  return r && typeof r === "object" ? { ...r, doc: f.top ?? r.doc } : r;
+}
+
 async function handle(method, p) {
   switch (method) {
     case "tabs.list":
@@ -124,9 +209,12 @@ async function handle(method, p) {
       return waitLoaded(p.tabId, p.timeoutMs ?? 15000);
     case "page": {
       await ensureContent(p.tabId);
-      const r = await api.tabs.sendMessage(p.tabId, { uca: p.op, args: p.args ?? {} }, { frameId: 0 });
+      const args = p.args ?? {};
+      // An element of a frame the top document cannot read lives in that frame's own script (P3.T10d).
+      if (typeof args.id === "number" && args.id >= FRAME_ID_SPAN) return frameCall(p.tabId, p.op, args);
+      const r = await api.tabs.sendMessage(p.tabId, { uca: p.op, args }, { frameId: 0 });
       if (r && r.error) throw new Error(r.error);
-      return r;
+      return p.op === "snapshot" || p.op === "find" ? withFrames(p.tabId, p.op, args, r) : r;
     }
     case "eval": {
       const [res] = await api.scripting.executeScript({

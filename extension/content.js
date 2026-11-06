@@ -7,7 +7,8 @@
 
   const ids = new WeakMap();
   const els = new Map();
-  let nextId = 1;
+  // A frame of another origin numbers its elements from its slot's base (set by the background before it injects this).
+  let nextId = (globalThis.__ucaIdBase ?? 0) + 1;
   // This script instance = this document. Ids start over on every page, so the daemon refuses an eN from another one.
   const doc = Math.random().toString(36).slice(2, 10);
   const idOf = (el) => {
@@ -380,6 +381,17 @@
     switch (op) {
       case "ping": return "pong";
       case "watch": return watch(a);
+      case "frameRect": {
+        // Where a frame of another origin sits (its content box), by the URL it shows or, failing that, the only such frame.
+        const all = [];
+        for (const el of walk(document.documentElement)) if (opaqueFrame(el) !== null) all.push(el);
+        const same = (el) => { try { return new URL(el.getAttribute("src") || "about:blank", location.href).href === a.url; } catch { return false; } };
+        const el = all.find(same) ?? (all.length === 1 ? all[0] : null);
+        if (!el) return { error: "NOT_FOUND frame" };
+        el.scrollIntoView({ block: "nearest", inline: "nearest" });
+        const r = rectOf(el);
+        return { x: r.x + el.clientLeft, y: r.y + el.clientTop, vw: innerWidth, vh: innerHeight };
+      }
       case "snapshot": return snapshot(a);
       case "find": return find(a);
       case "act": return act(a);
