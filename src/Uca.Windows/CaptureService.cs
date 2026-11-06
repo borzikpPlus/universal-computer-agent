@@ -120,13 +120,13 @@ public sealed class CaptureService
         return bmp;
     }
 
-    static bool IsBlank(Bitmap b)
+    /// <summary>Every point of a grid black: for a window grab, an app that does not support PrintWindow.</summary>
+    public static bool IsBlank(Bitmap b, int grid = 8)
     {
-        // Sample a grid; all-black means the app does not support PrintWindow.
-        for (int y = 1; y < 8; y++)
-        for (int x = 1; x < 8; x++)
+        for (int y = 1; y < grid; y++)
+        for (int x = 1; x < grid; x++)
         {
-            var c = b.GetPixel(b.Width * x / 8, b.Height * y / 8);
+            var c = b.GetPixel(b.Width * x / grid, b.Height * y / grid);
             if (c.R > 8 || c.G > 8 || c.B > 8) return false;
         }
         return true;

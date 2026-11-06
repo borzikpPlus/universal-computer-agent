@@ -514,6 +514,10 @@ public sealed partial class Agent : IDisposable
         }
         if (src.IsEmpty) throw new UcaException(ErrorCodes.CaptureFailed, "empty capture area");
         var bmp = win is null ? CaptureService.GrabScreen(src) : CaptureWindow(win, src, ref what);
+        // A screen grab that came back black is still sent (a black area is one), but said so: protected video and a
+        // locked screen look the same.
+        if ((win is null || what.EndsWith("(screen grab)", StringComparison.Ordinal)) && CaptureService.IsBlank(bmp, grid: 16))
+            what += " (all black: protected content, a locked screen, or a black area)";
         Capture cap;
         using (bmp) cap = Capture.Store(bmp, src, maxSide, ocr, png: A.Str(a, "format") == "png", hwnd: (nint)(win?.Handle ?? 0),
             windowBounds: win?.Bounds ?? default, display: display);
