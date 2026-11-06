@@ -709,15 +709,18 @@ public sealed partial class Agent
         if (method == "paste" || (method is "auto" or "pattern" && multiWord && !password))
         {
             Func<bool>? pasted = null;
-            if (focused?.Has(ElementFlags.CanValue) == true)
-            {
-                var tail = Squash(text.Length > 24 ? text[^24..] : text);
-                pasted = () => Squash((t.Element is { } e ? Uia.CurrentValue(e) : Uia.FocusedElement(out _)?.Value) ?? "").Contains(tail);
-            }
+            bool landed = false;
+            string? Value() => t.Element is { } e ? Uia.CurrentValue(e) : Uia.FocusedElement(out _)?.Value;
+            if (focused?.Has(ElementFlags.CanValue) == true && PasteCheck.Tail(text) is { } tail)
+                // The input stays held until the text shows up: the value first, then the text pattern (rich editors).
+                pasted = () => landed = PasteCheck.Landed(tail, Value()) || t.Element is { } te && PasteCheck.Landed(tail, Uia.ReadText(te, 8000));
             // The user's clipboard could not be saved (another app holds it): type instead of destroying it.
             if (ClipboardPaste.Paste(Input, text, pasted))
             {
                 Dist().ClipboardSwap = true;
+                // Held for the whole read-back wait: the class of mismatch, never the text, to fix the check later.
+                if (pasted is not null && !landed)
+                    Journal.Write(new() { ["kind"] = "paste_readback", ["app"] = t.Window?.App, ["class"] = string.IsNullOrEmpty(Value()) ? "empty" : "other" });
                 return "paste";
             }
             if (method == "paste") throw new UcaException(ErrorCodes.ActionFailed, "clipboard is busy (another app holds it); retry or use method:\"keys\"", retryable: true);
@@ -739,8 +742,6 @@ public sealed partial class Agent
         }
         return "keys";
     }
-
-    static string Squash(string s) => string.Join(' ', s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     /// <summary>
     /// An Invoke that did not return in time is never retried (it may have run: a second one would act twice). When the
