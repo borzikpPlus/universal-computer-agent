@@ -166,6 +166,8 @@ public static class Format
         public Line? Legend;
         /// <summary>Skeleton: this many lines below it were folded away.</summary>
         public int Folded;
+        /// <summary>Skeleton: only the first records were folded; the rest still follow the header.</summary>
+        public bool Head;
         /// <summary>Cached <see cref="Format.Template"/> of Node.</summary>
         public string? Tpl;
     }
@@ -218,11 +220,12 @@ public static class Format
             }
             sb.Append(']');
         }
-        if (l.Folded > 0) sb.Append(FoldNote(l.Folded, l.Node.Id));
+        if (l.Folded > 0) sb.Append(FoldNote(l.Folded, l.Node.Id, l.Head));
         sb.Append('\n');
     }
 
-    static string FoldNote(int folded, int id) => $" +{folded} folded (observe e{id})";
+    static string FoldNote(int folded, int id, bool head) =>
+        head ? $" +{folded} earlier folded (observe e{id})" : $" +{folded} folded (observe e{id})";
 
     static bool Collect(ElementNode n, int depth, List<Line> lines, TreeOptions o, bool isRoot = false, bool inItem = false)
     {
@@ -365,7 +368,8 @@ public static class Format
     /// <summary>
     /// Over budget (more than MaxItems lines or TokenBudget tokens): fold whole containers that do not hold the focus to
     /// their header line until the view fits: the smallest single fold that is enough, else list-like ones first (most
-    /// lines directly under them) with the container covering most of the window, the main content, last. Each folded line
+    /// lines directly under them) with the container covering most of the window, the main content, last. The main content
+    /// never folds whole: its first records fold until the view fits, so a chat keeps its newest messages. Each folded line
     /// says how many lines it hides and how to read them, so nothing disappears silently. Null when nothing needs
     /// folding, or when folding cannot bring the lines under MaxItems: plain paging applies then, and its offsets keep
     /// meaning the same lines. Over the token budget alone, the most it could fold is used.
@@ -416,30 +420,77 @@ public static class Format
             return r.IsEmpty ? 0 : (long)r.W * r.H;
         }
         int mainAt = -1;
-        if (candidates.Count > 1 && candidates.MaxBy(c => Area(c.Index)) is var main && Area(main.Index) > 0)
+        if (candidates.Count > 0 && candidates.MaxBy(c => Area(c.Index)) is var main && Area(main.Index) > 0)
         {
-            candidates.Remove(main);
-            candidates.Add(main);
             mainAt = main.Index;
+            // Lists inside the main content are part of it: they are trimmed with it, never folded whole first.
+            candidates.RemoveAll(c => c.Index >= mainAt && c.Index < end[mainAt]);
+            candidates.Add(main);
         }
 
         var gone = new bool[n];
         var folded = new Dictionary<int, int>();
+        var heads = new HashSet<int>(); // folded from the head only
         int count = n;
 
-        // What folding i would save now: lines, and tokens net of its own note and the notes of folds inside it.
-        (int Lines, long Tokens) Saves(int i)
+        long Note(int i) => Tokens.Estimate(FoldNote(folded[i], lines[i].Node!.Id, heads.Contains(i)));
+
+        // What hiding lines [from, to) would save now: lines, and tokens with the notes of folds among them.
+        (int Lines, long Tokens) Span(int from, int to)
         {
             int k = 0;
-            long t = -Tokens.Estimate(FoldNote(end[i] - i - 1, lines[i].Node!.Id));
-            for (int j = i + 1; j < end[i]; j++)
+            long t = 0;
+            for (int j = from; j < to; j++)
             {
                 if (gone[j]) continue;
                 k++;
                 t += cost[j];
-                if (folded.TryGetValue(j, out var inner)) t += Tokens.Estimate(FoldNote(inner, lines[j].Node!.Id));
+                if (folded.ContainsKey(j)) t += Note(j);
             }
             return (k, t);
+        }
+
+        // What folding i would save now, net of its own note.
+        (int Lines, long Tokens) Saves(int i)
+        {
+            var (k, t) = Span(i + 1, end[i]);
+            return (k, t - Tokens.Estimate(FoldNote(end[i] - i - 1, lines[i].Node!.Id, false)));
+        }
+
+        bool Fits((int Lines, long Tokens) s) =>
+            !(count - s.Lines > o.MaxItems || (o.TokenBudget > 0 && tokens - s.Tokens > o.TokenBudget));
+
+        void Hide(int from, int to)
+        {
+            for (int j = from; j < to; j++)
+            {
+                if (gone[j]) continue;
+                gone[j] = true;
+                count--;
+                tokens -= cost[j];
+                if (folded.ContainsKey(j)) { tokens -= Note(j); folded.Remove(j); heads.Remove(j); }
+            }
+        }
+
+        // The main content folds from its head, record by record: a chat keeps its newest messages (at the bottom)
+        // instead of vanishing behind one note. A record that is a list itself is trimmed the same way when hiding it
+        // whole would be more than enough.
+        void TrimHead(int at)
+        {
+            for (int j = at + 1; j < end[at] && Over(count); j = end[j])
+            {
+                if (lines[j].Node is null) continue; // a legend stays: the records kept below it still need it
+                if (end[j] - j - 1 >= MinFold && !folded.ContainsKey(j) && Fits(Span(j, end[j])))
+                {
+                    TrimHead(j);
+                    if (!Over(count)) return;
+                }
+                if (folded.ContainsKey(at)) tokens -= Note(at);
+                Hide(j, end[j]);
+                folded[at] = folded.GetValueOrDefault(at) + end[j] - j;
+                heads.Add(at);
+                tokens += Note(at);
+            }
         }
 
         while (Over(count))
@@ -450,32 +501,24 @@ public static class Format
             foreach (var (i, _) in candidates)
             {
                 if (gone[i] || folded.ContainsKey(i) || i == mainAt) continue; // the main content only as a last resort
-                var (l, t) = Saves(i);
-                if (t < least && !(count - l > o.MaxItems || (o.TokenBudget > 0 && tokens - t > o.TokenBudget)))
-                    (pick, least) = (i, t);
+                var s = Saves(i);
+                if (s.Tokens < least && Fits(s)) (pick, least) = (i, s.Tokens);
             }
             if (pick < 0)
                 foreach (var (i, _) in candidates)
                     if (!gone[i] && !folded.ContainsKey(i)) { pick = i; break; }
             if (pick < 0) break;
-            int at = pick;
-            for (int j = at + 1; j < end[at]; j++)
-            {
-                if (gone[j]) continue;
-                gone[j] = true;
-                count--;
-                tokens -= cost[j];
-                if (folded.Remove(j, out var inner)) tokens -= Tokens.Estimate(FoldNote(inner, lines[j].Node!.Id));
-            }
-            folded[at] = end[at] - at - 1;
-            tokens += Tokens.Estimate(FoldNote(folded[at], lines[at].Node!.Id));
+            if (pick == mainAt) { TrimHead(pick); break; }
+            Hide(pick + 1, end[pick]);
+            folded[pick] = end[pick] - pick - 1;
+            tokens += Note(pick);
         }
         if (count > o.MaxItems || folded.Count == 0) return null;
         var result = new List<Line>(count);
         for (int i = 0; i < n; i++)
         {
             if (gone[i]) continue;
-            if (folded.TryGetValue(i, out var f)) lines[i].Folded = f;
+            if (folded.TryGetValue(i, out var f)) (lines[i].Folded, lines[i].Head) = (f, heads.Contains(i));
             result.Add(lines[i]);
         }
         return result;

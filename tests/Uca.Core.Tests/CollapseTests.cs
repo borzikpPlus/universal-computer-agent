@@ -143,7 +143,7 @@ public partial class CollapseTests
             Assert.True(emitted <= o.MaxItems);
             Assert.Equal(full.Total, total); // the view's size, folded or not
             // Shown lines plus what each fold says it hides add up to the whole view: nothing disappears silently.
-            int hidden = lines.Sum(l => Regex.Match(l, @" \+(\d+) folded \(observe e\d+\)$") is { Success: true } m ? int.Parse(m.Groups[1].Value) : 0);
+            int hidden = lines.Sum(l => Regex.Match(l, @" \+(\d+) (?:earlier )?folded \(observe e\d+\)$") is { Success: true } m ? int.Parse(m.Groups[1].Value) : 0);
             Assert.Equal(full.Total, emitted + hidden);
             // The focus is never folded away.
             foreach (var f in root.Descendants().Where(n => n.Has(ElementFlags.Focused) && full.Text.Contains($"e{n.Id} ")))
@@ -240,6 +240,29 @@ public partial class CollapseTests
     }
 
     [Theory]
+    [InlineData("qt-chat", 900)]
+    [InlineData("qt-chat", 2000)]
+    [InlineData("electron-chat", 200)]
+    [InlineData("electron-chat", 1200)]
+    public void WellOverBudgetTheConversationKeepsItsNewestMessages(string name, int taller)
+    {
+        // Folding the sidebar is not enough: the messages fold from the oldest, they never vanish behind one note.
+        var f = Get(name);
+        var b = f.Window.Bounds;
+        var o = new TreeOptions(Viewport: new Rect(b.X, b.Y - taller, b.W, b.H + taller));
+        var unfolded = Tree(f.Root, o with { TokenBudget = 0 });
+        var text = Tree(f.Root, o);
+        Assert.True(Tokens.Estimate(text) <= TreeOptions.DefaultTokenBudget, text);
+        Assert.Matches(@"list ""[^""]+"" \+\d+ earlier folded \(observe e\d+\)", text);
+        static List<string> Messages(string t) => [.. Regex.Matches(t, @"Message (\d+):").Select(m => m.Groups[1].Value).Distinct()];
+        var all = Messages(unfolded);
+        var kept = Messages(text);
+        Assert.Contains(all[^1], kept);   // the newest message stays
+        Assert.True(kept.Count >= 5, text);
+        Assert.Equal(all[^kept.Count..], kept); // what stays is the newest run, in order
+    }
+
+    [Theory]
     [InlineData("terminal")]
     [InlineData("qt-chat")]
     [InlineData("electron-chat")]
@@ -252,7 +275,7 @@ public partial class CollapseTests
         var text = Tree(f.Root, new TreeOptions(Bounds: true, Viewport: f.Window.Bounds));
         Assert.DoesNotContain(Legend, text);
         Assert.All(text.Split('\n').Where(l => ElementRx().IsMatch(l)),
-            l => Assert.Matches(@" \[-?\d+,-?\d+ \d+x\d+\]( \+\d+ folded \(observe e\d+\))?$", l));
+            l => Assert.Matches(@" \[-?\d+,-?\d+ \d+x\d+\]( \+\d+ (?:earlier )?folded \(observe e\d+\))?$", l));
     }
 
     [Theory]
