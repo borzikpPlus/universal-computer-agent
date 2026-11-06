@@ -120,9 +120,20 @@ public sealed class UiThread : IDisposable
         Focus.Reset(WindowService.IsOwn(fgAtStart) || IsIconic(fgAtStart) ? 0 : fgAtStart); // a minimized window is nobody's
         _mouseProc = MouseHook;
         _kbdProc = KeyboardHook;
-        var mod = GetModuleHandleW(null);
-        _mouseHook = SetWindowsHookExW(WH_MOUSE_LL, _mouseProc, mod, 0);
-        _kbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, _kbdProc, mod, 0);
+        if (HookThreadSwitch)
+        {
+            // P2.T3 (UCA_HOOKTHREAD=1, off by default): the low-level hooks on a thread of their own with a bare message
+            // loop, so the tray, the dialogs and the shell messages of this thread never delay the user's input.
+            _inputThread = new Thread(RunInputHooks) { IsBackground = true, Name = "uca-input" };
+            _inputThread.Start();
+            _inputReady.Wait(TimeSpan.FromSeconds(5));
+        }
+        else
+        {
+            var mod = GetModuleHandleW(null);
+            _mouseHook = SetWindowsHookExW(WH_MOUSE_LL, _mouseProc, mod, 0);
+            _kbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, _kbdProc, mod, 0);
+        }
         // Without them UCA cannot tell the user's input from its own: no pause on user activity, no physical-click check.
         if (_mouseHook == 0 || _kbdHook == 0) SetupError = "low-level input hooks not installed: confirmations cannot be approved";
 
@@ -140,9 +151,14 @@ public sealed class UiThread : IDisposable
 
         if (_eventsThreadId != 0) PostThreadMessageW(_eventsThreadId, WM_QUIT, 0, 0);
         _eventsThread?.Join(1000);
+        if (_inputThreadId != 0) PostThreadMessageW(_inputThreadId, WM_QUIT, 0, 0); // it unhooks on its own thread
+        _inputThread?.Join(1000);
         DeregisterShellHookWindow(_host.Handle);
-        UnhookWindowsHookEx(_mouseHook);
-        UnhookWindowsHookEx(_kbdHook);
+        if (_inputThread is null)
+        {
+            UnhookWindowsHookEx(_mouseHook);
+            UnhookWindowsHookEx(_kbdHook);
+        }
         _tray.Visible = false;
         _tray.Dispose();
     }
@@ -150,6 +166,37 @@ public sealed class UiThread : IDisposable
     Thread? _eventsThread;
     volatile uint _eventsThreadId;
     readonly ManualResetEventSlim _eventsReady = new();
+
+    /// <summary>UCA_HOOKTHREAD=1: the input hooks on their own thread (P2.T3). Off by default until a consented run measures it.</summary>
+    static readonly bool HookThreadSwitch = Environment.GetEnvironmentVariable("UCA_HOOKTHREAD") == "1";
+    Thread? _inputThread;
+    volatile uint _inputThreadId;
+    readonly ManualResetEventSlim _inputReady = new();
+
+    /// <summary>Where the hooks run: "ui" (with the tray) or "input" (their own thread).</summary>
+    public string HookThread => _inputThread is null ? "ui" : "input";
+
+    /// <summary>
+    /// The uca-input thread: owns both low-level hooks and nothing else. Its loop handles only the latency ping (so the
+    /// latency meters keep one writer: this thread) and WM_QUIT; the callbacks themselves arrive through GetMessage.
+    /// </summary>
+    void RunInputHooks()
+    {
+        QosState = ThreadTuning.ApplyToCurrent(Uca.Core.ThreadRole.InputHooks);
+        _inputThreadId = GetCurrentThreadId();
+        var mod = GetModuleHandleW(null);
+        _mouseHook = SetWindowsHookExW(WH_MOUSE_LL, _mouseProc!, mod, 0);
+        _kbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, _kbdProc!, mod, 0);
+        _inputReady.Set();
+        while (GetMessageW(out var msg, 0, 0, 0) > 0)
+        {
+            if (msg.hwnd == 0 && msg.message == WM_UCA_PING) { OnPing(msg.wParam); continue; }
+            TranslateMessage(ref msg);
+            DispatchMessageW(ref msg);
+        }
+        UnhookWindowsHookEx(_mouseHook);
+        UnhookWindowsHookEx(_kbdHook);
+    }
 
     /// <summary>
     /// WinEvent hooks on a thread of their own (P1.T19). A foreground change looks the process up (elevation), judges
@@ -313,7 +360,9 @@ public sealed class UiThread : IDisposable
         // A ping unanswered for 30 s was dropped (a full queue), not slow: start over rather than stop pinging for good.
         long prev = Interlocked.Read(ref _pingSent);
         if (prev != 0 && now - prev > 30 * Stopwatch.Frequency) Interlocked.CompareExchange(ref _pingSent, 0, prev);
-        if (Interlocked.CompareExchange(ref _pingSent, now, 0) == 0 && !PostMessageW(_hostHandle, WM_UCA_PING, (nint)now, 0))
+        // Through the pump of the thread that owns the hooks: theirs is the latency the user feels.
+        if (Interlocked.CompareExchange(ref _pingSent, now, 0) == 0
+            && !(_inputThreadId != 0 ? PostThreadMessageW(_inputThreadId, WM_UCA_PING, (nint)now, 0) : PostMessageW(_hostHandle, WM_UCA_PING, (nint)now, 0)))
             Interlocked.Exchange(ref _pingSent, 0);
         if (!_fixture) return;
         var probe = new INPUT
