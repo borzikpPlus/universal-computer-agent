@@ -39,7 +39,7 @@ public sealed class DisturbanceRecord
     public static readonly string[] Keys =
     [
         "tier", "bursts", "idle_wait_ms", "hold_ms", "shield", "held", "replayed", "dropped_keys", "dropped_mouse", "overflow",
-        "act_path", "activations", "flash_seen", "giveback_ms", "giveback_ok", "peek", "cursor_restored", "clipboard_swap",
+        "act_path", "activations", "flash_seen", "flash_ours", "giveback_ms", "giveback_ok", "peek", "cursor_restored", "clipboard_swap",
     ];
 
     public BurstTier Tier { get; private set; }
@@ -59,10 +59,21 @@ public sealed class DisturbanceRecord
     public ActivationPath? ActPath { get; private set; }
     public int Activations { get; private set; }
     /// <summary>
-    /// Taskbar flashes (HSHELL_FLASH) from any app while the step ran: unattributed, so other apps' notifications and
-    /// parallel calls count too. An upper bound on the refused focus requests UCA caused (attribution: P1.T20/S18).
+    /// Taskbar flashes (HSHELL_FLASH) from any app while the step ran: other apps' notifications and parallel calls
+    /// count too. <see cref="FlashOurs"/> is the part UCA caused.
     /// </summary>
     public int FlashSeen { get; set; }
+    /// <summary>
+    /// Of <see cref="FlashSeen"/>, the flashes of a window UCA tried to bring to the front in the step (a refused focus
+    /// request: the target, or the user's window on give-back) or of a window of an app the call worked on (its own
+    /// request from behind, a launched app's first window). An upper bound: that app's unrelated notifications count too.
+    /// UCA's own windows are left out: the confirmation dialog asks for attention on purpose.
+    /// </summary>
+    public int FlashOurs { get; set; }
+
+    /// <summary>How many of the flashed windows count for <see cref="FlashOurs"/>.</summary>
+    public static int Ours(IEnumerable<long> flashed, IReadOnlySet<long> activated, IReadOnlySet<int> pids, Func<long, int> pidOf, Func<long, bool> isOwn) =>
+        flashed.Count(h => h != 0 && !isOwn(h) && (activated.Contains(h) || pids.Contains(pidOf(h))));
     public long GiveBackMs { get; private set; }
     /// <summary>Whether every give-back left the user's window in front; null if none was needed.</summary>
     public bool? GiveBackOk { get; private set; }
@@ -129,6 +140,7 @@ public sealed class DisturbanceRecord
         e["act_path"] = ActPath is { } p ? Name(p) : null;
         e["activations"] = Activations;
         e["flash_seen"] = FlashSeen;
+        e["flash_ours"] = FlashOurs;
         e["giveback_ms"] = GiveBackOk is null ? null : GiveBackMs;
         e["giveback_ok"] = GiveBackOk;
         e["peek"] = Peek;

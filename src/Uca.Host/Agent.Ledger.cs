@@ -21,6 +21,8 @@ public sealed partial class Agent
         public (int X, int Y) Cursor;
         /// <summary>Processes whose windows this call worked on.</summary>
         public readonly HashSet<int> Pids = [];
+        /// <summary>Windows this call tried to bring to the front (targets, and the user's on give-back).</summary>
+        public readonly HashSet<long> Activated = [];
         /// <summary>P2.T19: bursts this call opened (each one focus flip and give-back) and steps that joined an open one.</summary>
         public int Flips, Merged;
         /// <summary>Windows a fresh view was given for in this call (P1.T8: once each).</summary>
@@ -56,9 +58,11 @@ public sealed partial class Agent
         return c.Dist;
     }
 
-    void NoteActivation(ActivationPath p)
+    void NoteActivation(nint h, ActivationPath p)
     {
-        if (Ledger.Value?.Dist is { } d) d.NoteActivation(p); // activations outside a burst step are not a disturbance record
+        if (Ledger.Value is not { } c) return;
+        c.Activated.Add(h);
+        c.Dist?.NoteActivation(p); // activations outside a burst step are not a disturbance record
     }
 
     void NoteWait(WaitStats w)
@@ -82,6 +86,9 @@ public sealed partial class Agent
     {
         if (Ledger.Value is not { Dist: { } d } c) return;
         d.FlashSeen = Ui.Flashes - c.FlashBase;
+        if (d.FlashSeen > 0)
+            d.FlashOurs = DisturbanceRecord.Ours(Ui.FlashedSince(c.FlashBase).Select(h => (long)h), c.Activated, c.Pids,
+                h => WindowService.PidOf((nint)h), h => WindowService.IsOwn((nint)h));
         d.WriteTo(e);
         c.Dist = null;
     }

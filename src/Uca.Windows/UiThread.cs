@@ -51,6 +51,24 @@ public sealed class UiThread : IDisposable
     int _flashes;
     /// <summary>Taskbar flashes seen so far (any window's): a refused focus request shows as one. Read as a difference.</summary>
     public int Flashes => Volatile.Read(ref _flashes);
+    readonly nint[] _flashed = new nint[32]; // the window of each recent flash, slot = its number % 32
+    readonly Lock _flashLock = new();
+
+    void OnFlash(nint hwnd)
+    {
+        lock (_flashLock) _flashed[_flashes++ % _flashed.Length] = hwnd;
+    }
+
+    /// <summary>The windows that flashed since <see cref="Flashes"/> was <paramref name="since"/> (the last 32 at most).</summary>
+    public List<nint> FlashedSince(int since)
+    {
+        lock (_flashLock)
+        {
+            var list = new List<nint>();
+            for (int i = Math.Max(since, _flashes - _flashed.Length); i < _flashes; i++) list.Add(_flashed[i % _flashed.Length]);
+            return list;
+        }
+    }
 
     // Callback counters for the resource sampler. Written only by this thread (plain increments keep the hooks cheap),
     // read from the sampler's thread: a value one callback behind is fine.
@@ -96,7 +114,7 @@ public sealed class UiThread : IDisposable
         // on battery: a demoted thread here lags the user's own mouse and keyboard.
         QosState = ThreadTuning.ApplyToCurrent(Uca.Core.ThreadRole.InputHooks);
         Application.EnableVisualStyles();
-        _host = new HostForm(() => DisplayChanged?.Invoke(), () => Interlocked.Increment(ref _flashes), OnPing) { ShellMsg = (int)RegisterWindowMessageW("SHELLHOOK"), ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow, Opacity = 0 };
+        _host = new HostForm(() => DisplayChanged?.Invoke(), OnFlash, OnPing) { ShellMsg = (int)RegisterWindowMessageW("SHELLHOOK"), ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow, Opacity = 0 };
         _hostHandle = _host.Handle; // create the window without showing it
         // Shell notifications, only to count taskbar flashes for the disturbance ledger (passive: changes nothing).
         RegisterShellHookWindow(_host.Handle);
@@ -318,7 +336,7 @@ public sealed class UiThread : IDisposable
     /// The hidden top-level window: it receives the WM_DISPLAYCHANGE broadcast (a sent message, so a message filter never
     /// sees it). Handled here instead of SystemEvents, which would start its own window thread.
     /// </summary>
-    sealed class HostForm(Action onDisplayChange, Action onFlash, Action<nint> onPing) : Form
+    sealed class HostForm(Action onDisplayChange, Action<nint> onFlash, Action<nint> onPing) : Form
     {
         public int ShellMsg = -1;
 
@@ -340,7 +358,7 @@ public sealed class UiThread : IDisposable
         {
             if (m.Msg == WM_DISPLAYCHANGE) onDisplayChange();
             else if (m.Msg == WM_UCA_PING) { onPing(m.WParam); return; }
-            else if (m.Msg == ShellMsg && ShellMsg > 0 && (int)m.WParam == HSHELL_FLASH) onFlash();
+            else if (m.Msg == ShellMsg && ShellMsg > 0 && (int)m.WParam == HSHELL_FLASH) onFlash(m.LParam);
             base.WndProc(ref m);
         }
     }

@@ -120,7 +120,11 @@ public static class JournalStats
             var back = Sorted(burstSteps.Select(e => e.Num("giveback_ms")));
             int backFailed = burstSteps.Count(e => e.J.TryGetProperty("giveback_ok", out var v) && v.ValueKind == JsonValueKind.False);
             sb.Append($"  возврат фокуса: p50 {N(Pct(back, 50))} мс, p95 {N(Pct(back, 95))} мс, не удался {backFailed}\n");
-            sb.Append($"  вспышек панели задач {burstSteps.Count(e => e.Flag("flash_seen"))}, подмен буфера обмена {burstSteps.Count(e => e.Flag("clipboard_swap"))}\n");
+            // Lines from before flash_ours (2026-11-06) cannot tell whose flash it was: counted apart, not as UCA's.
+            int flashSteps = burstSteps.Count(e => e.Flag("flash_seen")), ours = burstSteps.Count(e => e.Flag("flash_ours"));
+            int unknown = burstSteps.Count(e => e.Flag("flash_seen") && !e.J.TryGetProperty("flash_ours", out _));
+            sb.Append($"  вспышек панели задач {flashSteps} (из них окон, с которыми работал UCA, {ours}{(unknown > 0 ? $"; без разбора {unknown}" : "")}), " +
+                      $"подмен буфера обмена {burstSteps.Count(e => e.Flag("clipboard_swap"))}\n");
             sb.Append($"  потеряно: клавиш {N(burstSteps.Sum(e => e.Num("dropped_keys") ?? 0))}, мыши {N(burstSteps.Sum(e => e.Num("dropped_mouse") ?? 0))}, " +
                       $"переполнений {N(burstSteps.Sum(e => e.Num("overflow") ?? 0))}\n");
         }

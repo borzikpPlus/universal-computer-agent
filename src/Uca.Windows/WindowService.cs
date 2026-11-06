@@ -508,14 +508,14 @@ public sealed class WindowService
     public static bool IsForeground(nint h) => GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(h, GA_ROOT);
 
     /// <summary>Every <see cref="Activate"/> outcome, for the disturbance ledger (raised on the calling thread).</summary>
-    public event Action<ActivationPath>? Activated;
+    public event Action<nint, ActivationPath>? Activated;
 
     /// <summary>Brings a window to the foreground despite the foreground lock; verifies the result.</summary>
     /// <returns>The step that worked (the costlier ones are the ones the user can notice).</returns>
     public ActivationPath Activate(nint h, InputService input)
     {
         var path = ActivateCore(h, input);
-        Activated?.Invoke(path);
+        Activated?.Invoke(h, path);
         if (path == ActivationPath.Fail)
             throw new UcaException(ErrorCodes.FocusLost, $"could not bring {IdOf(h)} to the foreground", retryable: true);
         return path;

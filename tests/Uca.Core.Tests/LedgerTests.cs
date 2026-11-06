@@ -121,13 +121,29 @@ public class DisturbanceRecordTests
         // The report and day-over-day comparisons read these names: renaming one is a schema change, not a refactor.
         Assert.Equal(
             ["tier", "bursts", "idle_wait_ms", "hold_ms", "shield", "held", "replayed", "dropped_keys", "dropped_mouse", "overflow",
-             "act_path", "activations", "flash_seen", "giveback_ms", "giveback_ok", "peek", "cursor_restored", "clipboard_swap"],
+             "act_path", "activations", "flash_seen", "flash_ours", "giveback_ms", "giveback_ok", "peek", "cursor_restored", "clipboard_swap"],
             DisturbanceRecord.Keys);
         Assert.Equal(DisturbanceRecord.Keys, Written(new DisturbanceRecord()).Keys);
         Assert.Equal(["checks", "check_ms", "wakes_event", "wakes_poll", "wakes_dom", "wake"], WaitStats.Keys);
         var w = new Dictionary<string, object?>();
         new WaitStats().WriteTo(w);
         Assert.Equal(WaitStats.Keys, w.Keys);
+    }
+
+    [Fact]
+    public void FlashesOfActivatedWindowsAndWorkedOnAppsAreOurs()
+    {
+        // 1: the user's window UCA gave the focus back to; 2: a target app's window (pid 20); 3: another app's (pid 30);
+        // 4: UCA's own confirmation dialog, activated or not; 0: no window.
+        var pid = new Dictionary<long, int> { [1] = 10, [2] = 20, [3] = 30, [4] = 99 };
+        int Ours(params long[] flashed) =>
+            DisturbanceRecord.Ours(flashed, new HashSet<long> { 1, 4 }, new HashSet<int> { 20, 99 }, h => pid.GetValueOrDefault(h), h => h == 4);
+        Assert.Equal(1, Ours(1));
+        Assert.Equal(1, Ours(2));
+        Assert.Equal(0, Ours(3));
+        Assert.Equal(0, Ours(4));
+        Assert.Equal(0, Ours(0));
+        Assert.Equal(3, Ours(1, 2, 3, 4, 2)); // each flash counts, also a second one of the same window
     }
 
     static readonly HashSet<string> Enums =
@@ -153,6 +169,7 @@ public class DisturbanceRecordTests
         d.NoteCursor(true);
         d.ClipboardSwap = true;
         d.FlashSeen = 1;
+        d.FlashOurs = 1;
         AssertNoText(Written(d));
         var w = new WaitStats();
         w.NoteCheck(300);

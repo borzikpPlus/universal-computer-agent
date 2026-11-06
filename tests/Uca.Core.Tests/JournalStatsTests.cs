@@ -134,6 +134,8 @@ public class JournalStatsTests
         {
             Burst(400, "keys", "alt", extra: ",\"clipboard_swap\":true".Replace("\"flash_seen\":0", "")),
             L("\"kind\":\"step\",\"bursts\":1,\"hold_ms\":1,\"flash_seen\":1,\"dropped_keys\":2,\"giveback_ok\":false"),
+            L("\"kind\":\"step\",\"bursts\":1,\"hold_ms\":1,\"flash_seen\":2,\"flash_ours\":1"),
+            L("\"kind\":\"step\",\"bursts\":1,\"hold_ms\":1,\"flash_seen\":1,\"flash_ours\":0"),
             L("\"kind\":\"focus_guard\",\"app\":\"x\",\"back\":true"),
             L("\"kind\":\"focus_guard\",\"app\":\"x\",\"back\":false"),
             L("\"kind\":\"launch\",\"app\":\"notepad\",\"ms\":900,\"tookFocus\":true,\"front\":false"),
@@ -143,7 +145,7 @@ public class JournalStatsTests
             L("\"kind\":\"res\",\"gc_pause_max_us\":1200"),
         };
         var r = JournalStats.Interference(all);
-        Assert.Contains("вспышек панели задач 1, подмен буфера обмена 1", r);
+        Assert.Contains("вспышек панели задач 3 (из них окон, с которыми работал UCA, 1; без разбора 1), подмен буфера обмена 1", r);
         Assert.Contains("потеряно: клавиш 2", r);
         Assert.Contains("не удался 1", r);
         Assert.Contains("перехватов фокуса удержано 2, фокус возвращён 1", r);
