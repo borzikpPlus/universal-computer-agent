@@ -1413,7 +1413,7 @@
     {
      "id": "P5.T1",
      "title": "Any MCP client",
-     "rationale": "uca mcp is a standard stdio MCP server, but only Claude Code was tested, uca install registers only Claude Code, and some texts assume it (Monitor, skills).",
+     "rationale": "uca mcp is a standard stdio MCP server, but Claude Code is the only real client tested, uca install registers only Claude Code, and some texts assume it (Monitor, skills). The protocol itself was checked on 2026-11-06 with raw JSON-RPC (tests/mcp-protocol.mjs): initialize 2024-11-05 to 2025-11-25, the 2026-07-28 path through server/discover, schemas using only type/description/required/enum/items.",
      "changes": "- Client-neutral server instructions and tool texts; Claude-only hints only where the client is known.\n- uca install --client <name> writes the MCP config of Claude Desktop, Cursor, VS Code, Gemini CLI, Codex and others.\n- Schema and result-size checks against each client's limits.\n- Optional: Streamable HTTP on 127.0.0.1 with a per-install token, for clients without stdio.\n- Confirmations stay in UCA's own dialog, so safety does not depend on the client.",
      "acceptance": "The Notepad E2E scenario passes from at least 4 clients; a client matrix in the README.",
      "effort": "M",

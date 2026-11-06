@@ -62,6 +62,7 @@ IDLE_SEC=30 tests/e2e/notepad-save.sh            # E2E: ждёт, пока по�
 bash tests/e2e/run-all.sh > e2e.log 2>&1         # все E2E по очереди (первый ждёт 10 мин простоя)
 bash tests/e2e/bridge-headless.sh                # мост без окон: headless Edge с расширением, временный профиль
 node tests/web-fixtures/run-headless.mjs         # content.js на фикстурах в headless Chrome/Edge
+node tests/mcp-protocol.mjs                      # MCP как его видит любой клиент: версии 2024-11-05…2026-07-28, схемы, observe
 uca.exe dev system                               # что читает observe {target:"system"} (панель задач)
 uca.exe stop                                     # перед пересборкой: демон держит файлы
 ```
