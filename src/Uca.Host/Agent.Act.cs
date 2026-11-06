@@ -73,6 +73,7 @@ public sealed partial class Agent
             app = t.Window?.App;
             NoteWindow(t.Window);
             Ui.WatchElements(t.Window); // Chromium/Firefox: its element events settle the effects (P1.T19/T7)
+            _snapshots.Drop(t.Hwnd); // its next observe reads it live (P2.T7)
             s.LastActWindow = t.Hwnd;
             s.LastActElement = (t.Picked ?? t.Element)?.Node.Id ?? 0; // where a window's surroundings are read from (P1.T7)
             s.LastActTab = 0;

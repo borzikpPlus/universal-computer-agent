@@ -274,8 +274,19 @@ public sealed partial class Agent : IDisposable
             if (A.Bool(a, "changes") && !A.Bool(a, "full")) s.WinLines.TryGetValue(hwnd, out before);
             // Read where it is, never brought in front: covered and minimized windows are answered honestly instead.
             var t0 = sw.ElapsedMilliseconds;
-            var read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info));
-            (strategy, snapMs, nodes) = ("tree", sw.ElapsedMilliseconds - t0, read.Root is null ? null : UiaService.Count(read.Root));
+            // The same window read a moment ago with nothing changed since (P2.T7): that read, said to be one.
+            long? cachedMs = null;
+            QuietReadResult read;
+            bool cacheable = !A.Bool(a, "changes") && !A.Bool(a, "full");
+            if (cacheable && _snapshots.Get(hwnd, info.Pid, Changes.Version(hwnd), Ui.Elements.LastSignalIn(hwnd)) is { } hit)
+                (read, cachedMs) = (hit.Value, hit.AgeMs);
+            else
+            {
+                read = QuietRead.Read(info, new UiaQuietReader(this, hwnd, info));
+                if (read.Root is not null) _snapshots.Put(hwnd, info.Pid, Changes.Version(hwnd), read);
+            }
+            (strategy, snapMs, nodes) = (cachedMs is null ? "tree" : "cached", sw.ElapsedMilliseconds - t0, read.Root is null ? null : UiaService.Count(read.Root));
+            if (cachedMs is { } age) sb.Append($"(read {age} ms ago; nothing changed in it since)\n");
             // An explicit max asks for that many lines: then only it bounds the view, not the default token budget.
             var opts = new TreeOptions(A.Bool(a, "full"), max, A.Int(a, "offset") ?? 0, bounds, MaxChars: Format.TreeChars,
                 TokenBudget: A.Int(a, "max") is null ? TreeOptions.DefaultTokenBudget : 0);
@@ -306,7 +317,8 @@ public sealed partial class Agent : IDisposable
             // UIA-blind regions (canvas, RDP, owner-drawn) read by OCR, after the window was remembered: action diffs
             // compare accessibility reads only. Best effort: the accessibility read stands on its own if OCR fails.
             string? ocrNote = null;
-            if (read.Root is not null && !body.Hidden)
+            // A cached read already holds the OCR lines fused into it then: read again they would be doubled.
+            if (read.Root is not null && !body.Hidden && cachedMs is null)
             {
                 try { ocrNote = ObserveOcr(hwnd, info, read.Root, ocrLog); }
                 catch (Exception ex) { Host.Log.Error(ex, "observe ocr"); }
@@ -563,6 +575,8 @@ public sealed partial class Agent : IDisposable
     }
 
     readonly ConcurrentDictionary<string, byte> _srChecked = new(); // apps checked for screen-reader mode (P1.T12)
+    /// <summary>Windows' last reads, reused for 2 s while nothing changed them (P2.T7); dropped by any action on one.</summary>
+    readonly SnapshotCache<QuietReadResult> _snapshots = new();
 
     /// <summary>Window-level changes as they happen, between the snapshots Δ compares (P2.T6).</summary>
     public ChangeTracker Changes { get; } = new();
