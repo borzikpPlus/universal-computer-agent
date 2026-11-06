@@ -130,7 +130,9 @@ public sealed class ShieldState(Func<long>? clock = null)
     bool _escSwallowed;
     long _escAt;
     bool _aborted, _open, _clicked, _movedMouse;
-    int _dropped;
+    // The open shield is the focus guard's (TryBeginGuard); _gen counts every Begin.
+    bool _focusGuard;
+    int _dropped, _gen;
 
     bool Shielding => _clock() < Volatile.Read(ref _until);
 
@@ -155,22 +157,61 @@ public sealed class ShieldState(Func<long>? clock = null)
     /// <param name="kind">Where the user's Esc goes: to their window (a background guard) or nowhere (a burst).</param>
     public void Begin(int leaseMs, ShieldMode mode = ShieldMode.Full, ShieldKind kind = ShieldKind.Guard)
     {
+        lock (_lock) BeginLocked(leaseMs, mode, kind);
+    }
+
+    void BeginLocked(int leaseMs, ShieldMode mode, ShieldKind kind)
+    {
         long now = _clock();
-        lock (_lock)
+        // Over the focus guard's shield, still holding (a burst starting while the guard caught a steal): what it holds
+        // is kept, and this shield replays it.
+        if (!(_open && _focusGuard && Shielding))
         {
             _buf.Clear();
-            _aborted = false;
-            _mode = mode;
-            _kind = kind;
-            _open = true;
-            _clicked = _movedMouse = false;
             _dropped = 0;
-            _leaseMs = Math.Clamp(leaseMs, 0, HardCapMs);
-            _capAt = now + HardCapMs;
             Array.Clear(_keyUpDropped);
             Array.Clear(_buttonUpDropped);
         }
+        _focusGuard = false;
+        _gen++;
+        _aborted = false;
+        _mode = mode;
+        _kind = kind;
+        _open = true;
+        _clicked = _movedMouse = false;
+        _leaseMs = Math.Clamp(leaseMs, 0, HardCapMs);
+        _capAt = now + HardCapMs;
         Volatile.Write(ref _until, now + _leaseMs);
+    }
+
+    /// <summary>
+    /// The focus guard's shield (keys only; Esc reaches the user's window): begins only when no shield is open, so never
+    /// over a burst's or a background action's. A shield begun over it takes it over (<see cref="Begin"/>); its
+    /// <paramref name="gen"/> then no longer ends anything (<see cref="EndIf"/>).
+    /// </summary>
+    public bool TryBeginGuard(int leaseMs, out int gen)
+    {
+        lock (_lock)
+        {
+            gen = 0;
+            if (_open) return false;
+            BeginLocked(leaseMs, ShieldMode.Keys, ShieldKind.Guard);
+            _focusGuard = true;
+            gen = _gen;
+            return true;
+        }
+    }
+
+    /// <summary>The shield begun as <paramref name="gen"/> is still open and nobody took it over.</summary>
+    public bool IsCurrent(int gen)
+    {
+        lock (_lock) return _open && _gen == gen;
+    }
+
+    /// <summary>Ends the shield begun as <paramref name="gen"/>; null when it already ended or another took it over.</summary>
+    public ShieldResult? EndIf(int gen)
+    {
+        lock (_lock) return _open && _gen == gen ? EndLocked() : null;
     }
 
     /// <summary>
@@ -236,48 +277,51 @@ public sealed class ShieldState(Func<long>? clock = null)
     /// </summary>
     public ShieldResult End()
     {
+        lock (_lock) return EndLocked();
+    }
+
+    ShieldResult EndLocked()
+    {
         Volatile.Write(ref _until, 0);
-        lock (_lock)
+        _focusGuard = false;
+        _open = false;
+        var held = new List<RawInput>(_buf);
+        _buf.Clear();
+        var openKeys = new Dictionary<uint, RawInput>();
+        var openButtons = new Dictionary<int, RawInput>();
+        foreach (var e in held)
         {
-            _open = false;
-            var held = new List<RawInput>(_buf);
-            _buf.Clear();
-            var openKeys = new Dictionary<uint, RawInput>();
-            var openButtons = new Dictionary<int, RawInput>();
-            foreach (var e in held)
+            if (e.Keyboard)
             {
-                if (e.Keyboard)
-                {
-                    if (e.IsRelease) openKeys.Remove(e.Vk);
-                    else openKeys[e.Vk] = e;
-                }
-                else if (ButtonOf(e.Msg, e.MouseData) is var (b, down) && b >= 0)
-                {
-                    if (down) openButtons[b] = e;
-                    else openButtons.Remove(b);
-                }
+                if (e.IsRelease) openKeys.Remove(e.Vk);
+                else openKeys[e.Vk] = e;
             }
-            int n = held.Count;
-            foreach (var (vk, down) in openKeys)
-                if (!_keyDown[vk & 0xFF])
-                {
-                    held.Add(down with { Msg = down.Msg == InputMsg.SysKeyDown ? InputMsg.SysKeyUp : InputMsg.KeyUp });
-                    _keyUpDropped[vk & 0xFF] = default;
-                }
-            foreach (var (b, down) in openButtons)
-                if (!_buttonDown[b])
-                {
-                    held.Add(down with { Msg = down.Msg + 1 }); // WM_xBUTTONUP follows WM_xBUTTONDOWN
-                    _buttonUpDropped[b] = default;
-                }
-            for (int vk = 0; vk < 256; vk++)
-                if (_keyUpDropped[vk].Msg != 0 && !_keyDown[vk]) held.Add(_keyUpDropped[vk]);
-            for (int b = 0; b < Buttons; b++)
-                if (_buttonUpDropped[b].Msg != 0 && !_buttonDown[b]) held.Add(_buttonUpDropped[b]);
-            Array.Clear(_keyUpDropped);
-            Array.Clear(_buttonUpDropped);
-            return new ShieldResult(held, held.Count - n, _aborted, _dropped);
+            else if (ButtonOf(e.Msg, e.MouseData) is var (b, down) && b >= 0)
+            {
+                if (down) openButtons[b] = e;
+                else openButtons.Remove(b);
+            }
         }
+        int n = held.Count;
+        foreach (var (vk, down) in openKeys)
+            if (!_keyDown[vk & 0xFF])
+            {
+                held.Add(down with { Msg = down.Msg == InputMsg.SysKeyDown ? InputMsg.SysKeyUp : InputMsg.KeyUp });
+                _keyUpDropped[vk & 0xFF] = default;
+            }
+        foreach (var (b, down) in openButtons)
+            if (!_buttonDown[b])
+            {
+                held.Add(down with { Msg = down.Msg + 1 }); // WM_xBUTTONUP follows WM_xBUTTONDOWN
+                _buttonUpDropped[b] = default;
+            }
+        for (int vk = 0; vk < 256; vk++)
+            if (_keyUpDropped[vk].Msg != 0 && !_keyDown[vk]) held.Add(_keyUpDropped[vk]);
+        for (int b = 0; b < Buttons; b++)
+            if (_buttonUpDropped[b].Msg != 0 && !_buttonDown[b]) held.Add(_buttonUpDropped[b]);
+        Array.Clear(_keyUpDropped);
+        Array.Clear(_buttonUpDropped);
+        return new ShieldResult(held, held.Count - n, _aborted, _dropped);
     }
 
     /// <summary>

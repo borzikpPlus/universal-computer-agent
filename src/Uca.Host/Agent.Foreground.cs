@@ -45,18 +45,19 @@ public sealed partial class Agent
     /// Hands the foreground back to the user's window and keeps it there until it has stayed put for 200 ms (and at
     /// least minMs passed): windows opened or activated by an action often grab focus again a moment later.
     /// </summary>
-    void GiveBack(nint user, int minMs)
+    /// <param name="stop">Checked before each step: true ends it at once (the user picked another window meanwhile).</param>
+    void GiveBack(nint user, int minMs, Func<bool>? stop = null)
     {
         if (Windows.Describe(user) is null) return;
         long start = Environment.TickCount64;
-        try { GiveBackLoop(user, minMs); }
+        try { GiveBackLoop(user, minMs, stop); }
         finally { Dist().NoteGiveBack(Environment.TickCount64 - start, WindowService.Foreground() == user); }
     }
 
-    void GiveBackLoop(nint user, int minMs)
+    void GiveBackLoop(nint user, int minMs, Func<bool>? stop)
     {
         long now = Environment.TickCount64, minUntil = now + minMs, giveUp = now + 1500, stableSince = 0;
-        while ((now = Environment.TickCount64) < giveUp)
+        while ((now = Environment.TickCount64) < giveUp && stop?.Invoke() != true)
         {
             if (WindowService.Foreground() != user)
             {
@@ -76,6 +77,13 @@ public sealed partial class Agent
     /// keys are held meanwhile, and their window gets the focus back.
     /// </summary>
     T Quietly<T>(Func<T> body)
+    {
+        EnterFocus();
+        try { return QuietlyCore(body); }
+        finally { ExitFocus(); }
+    }
+
+    T QuietlyCore<T>(Func<T> body)
     {
         var user = UserWindow();
         var trackedBefore = Ui.Focus.UserWindow;
@@ -146,6 +154,7 @@ public sealed partial class Agent
         // A keyboard burst leaves the cursor live (nothing of ours moves it), unless focus follows the mouse.
         // Esc in a burst stops UCA only: swallowed, so it reaches neither the target nor the user's window.
         _burstMode = ShieldState.ForBurst(keyboard, WindowService.ActiveWindowTracking());
+        await EnterFocusAsync(ct); // after the focus guard's give-back, if one runs; released after the replay below
         Ui.ShieldBegin(shieldMs, _burstMode, ShieldKind.Burst);
         Ui.Focus.BurstBegin(); // the target activating itself at any point of the burst is never the user's choice
         try
@@ -181,9 +190,78 @@ public sealed partial class Agent
                     dist.NoteCursor(InputService.Cursor() == _cursorBack);
                 }
                 try { EndShield(prevFg, _burstMode, shieldStart); }
-                finally { Ui.Focus.BurstEnd(); }
+                finally
+                {
+                    Ui.Focus.BurstEnd();
+                    ExitFocus();
+                }
             }
         }
+    }
+
+    // ---- Focus guard: late steals after an action -----------------------------------------------------------------
+
+    readonly Lock _focusLock = new();
+    int _focusUsers;         // bursts and background actions running: they give the focus back themselves
+    volatile bool _guarding; // the focus guard is handing the user's window back
+
+    /// <summary>A burst or background action starts: the focus guard stays out, and one running finishes first.</summary>
+    void EnterFocus()
+    {
+        lock (_focusLock) _focusUsers++;
+        while (_guarding) Thread.Sleep(10); // at most its give-back (1.5 s) and replay
+    }
+
+    async Task EnterFocusAsync(CancellationToken ct)
+    {
+        lock (_focusLock) _focusUsers++;
+        try { while (_guarding) await Task.Delay(10, ct); }
+        catch { ExitFocus(); throw; }
+    }
+
+    void ExitFocus()
+    {
+        lock (_focusLock) _focusUsers--;
+    }
+
+    void OnFocusStolen(nint stealer, nint user, int gen) => _ = Task.Run(() => GuardFocus(stealer, user, gen));
+
+    /// <summary>
+    /// A window of a process UCA acted on came to the front by itself after the action (<see cref="UiThread.FocusStolen"/>;
+    /// the user's keys are held since): give the user's window back, unless they pick another meanwhile, then replay
+    /// their keys into it. A burst or background action starting meanwhile takes the guard's shield over instead: it gives
+    /// the focus back and replays itself.
+    /// </summary>
+    void GuardFocus(nint stealer, nint user, int gen)
+    {
+        bool guarding = false;
+        try
+        {
+            long start = Environment.TickCount64, until = start + UiThread.GuardLeaseMs;
+            while (true)
+            {
+                lock (_focusLock)
+                    if (_focusUsers == 0 && !_guarding) { _guarding = guarding = true; break; }
+                if (!Ui.ShieldIsCurrent(gen)) return; // taken over
+                if (Environment.TickCount64 > until) break; // a burst still winding up: end the hold below
+                Thread.Sleep(10);
+            }
+            var app = Windows.Describe(stealer)?.App;
+            if (guarding) GiveBack(user, 0, stop: () => Ui.Focus.UserWindow != user);
+            if (Ui.ShieldEndIf(gen) is not { } r) return;
+            bool back = WindowService.Foreground() == user;
+            var replay = ShieldState.ForReplay(r.Held, back);
+            foreach (var e in replay)
+                if (e.Keyboard) Ui.Focus.OnKey(e.Vk, !e.IsRelease);
+            Input.Replay(replay);
+            Journal.Write(new()
+            {
+                ["kind"] = "focus_guard", ["app"] = app, ["back"] = back, ["ms"] = Environment.TickCount64 - start,
+                ["held"] = r.Held.Count, ["replayed"] = replay.Count,
+            });
+        }
+        catch (Exception ex) { Host.Log.Error(ex, "focus guard"); }
+        finally { if (guarding) _guarding = false; }
     }
 
     Task<T> Foreground<T>(Func<T> body, CancellationToken ct, bool keepFocus = false, int shieldMs = 3000, int waitIdleMs = 90_000,

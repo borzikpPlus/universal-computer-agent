@@ -553,6 +553,92 @@ public class UserFocusSwitchTests
             }
         }
     }
+
+    // ---- Focus guard (P2.T5) ----
+
+    /// <summary>A burst on the target ended a moment ago, the user's window was given back.</summary>
+    UserFocusTracker AfterBurst()
+    {
+        var t = New();
+        t.NoteActed(TargetPid);
+        t.BurstBegin();
+        _now += 400;
+        t.BurstEnd();
+        return t;
+    }
+
+    [Fact]
+    public void ALateDialogOfTheTargetIsAStealWhileTheUserTypes()
+    {
+        var t = AfterBurst();
+        _now += 600;
+        t.OnKey(0x41, true); // typing in their own window
+        t.OnKey(0x41, false);
+        _now += 50;
+        Assert.Equal(FocusAdoption.NotAdopted, t.OnForeground(Target, TargetPid)); // Save As opens 650 ms late
+        Assert.True(t.Stolen(Target, TargetPid));
+        Assert.Equal(UserWin, t.UserWindow);
+    }
+
+    [Fact]
+    public void NoStealDuringABurstOrLongAfterIt()
+    {
+        var t = New();
+        t.NoteActed(TargetPid);
+        t.BurstBegin();
+        _now += 300;
+        Assert.False(t.Stolen(Target, TargetPid)); // the burst gives the focus back itself
+        t.BurstEnd();
+        _now += UserFocusTracker.ActedMs + 1;
+        Assert.False(t.Stolen(Target, TargetPid));
+    }
+
+    [Fact]
+    public void NoStealForAProcessUcaDidNotActOnOrForTheUsersWindow()
+    {
+        var t = AfterBurst();
+        _now += 500;
+        Assert.False(t.Stolen(Other, OtherPid));
+        Assert.False(t.Stolen(UserWin, TargetPid));
+        Assert.False(t.Stolen(0, TargetPid));
+    }
+
+    [Theory]
+    [InlineData(0x0D, false)] // Enter on a link
+    [InlineData(0x74, false)] // F5
+    [InlineData(0x54, true)]  // Ctrl+T
+    public void AUserCommandJustBeforeIsTheirs(uint vk, bool ctrl)
+    {
+        var t = AfterBurst();
+        _now += 300;
+        if (ctrl) t.OnKey(0x11, true);
+        t.OnKey(vk, true);
+        t.OnKey(vk, false);
+        if (ctrl) t.OnKey(0x11, false);
+        _now += 200;
+        Assert.False(t.Stolen(Target, TargetPid));
+        _now += UserFocusTracker.TimingMs;
+        Assert.True(t.Stolen(Target, TargetPid)); // a command long ago explains nothing
+    }
+
+    [Fact]
+    public void AClickJustBeforeIsTheirsAndALoneModifierIsNot()
+    {
+        var t = AfterBurst();
+        _now += 300;
+        t.OnClick(UserWin, shell: false);
+        _now += 200;
+        Assert.False(t.Stolen(Target, TargetPid));
+
+        var t2 = AfterBurst();
+        _now += 300;
+        t2.OnKey(0x10, true); // Shift for a capital letter
+        t2.OnKey(0x11, true); // a lone Ctrl
+        t2.OnKey(0x11, false);
+        t2.OnKey(0x10, false);
+        _now += 100;
+        Assert.True(t2.Stolen(Target, TargetPid));
+    }
 }
 
 public class ShieldXButtonTests

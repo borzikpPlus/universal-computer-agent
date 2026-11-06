@@ -52,6 +52,62 @@ public class ShieldStateTests
         Assert.Equal(A + 0x100, end.Held[0].Scan);
     }
 
+    // ---- Focus guard shield (P2.T5) ----
+
+    [Fact]
+    public void TheGuardHoldsKeysOnlyAndEndsOnlyItsOwnShield()
+    {
+        var r = new ShieldRig();
+        Assert.True(r.S.TryBeginGuard(2000, out int gen));
+        Assert.True(r.S.IsCurrent(gen));
+        Assert.Equal(Hold, r.Key(A, true));
+        Assert.Equal(Pass, r.Mouse(LButtonDown)); // the user's click goes through: picking a window stays theirs
+        var end = r.S.EndIf(gen);
+        Assert.NotNull(end);
+        Assert.Equal([(KeyDown, A)], Keys(end.Value.Held));
+        Assert.Null(r.S.EndIf(gen)); // already over
+        Assert.False(r.S.IsCurrent(gen));
+    }
+
+    [Fact]
+    public void TheGuardNeverBeginsOverAnotherShield()
+    {
+        var r = new ShieldRig();
+        r.S.Begin(3000, ShieldMode.Full, ShieldKind.Burst);
+        Assert.Equal(Hold, r.Key(A, true));
+        Assert.False(r.S.TryBeginGuard(2000, out _));
+        Assert.Equal([(KeyDown, A)], Keys(r.S.End().Held)); // the burst's held keys are intact
+    }
+
+    [Fact]
+    public void ABurstStartingOverTheGuardTakesItsKeysOver()
+    {
+        var r = new ShieldRig();
+        Assert.True(r.S.TryBeginGuard(2000, out int gen));
+        Assert.Equal(Hold, r.Key(A, true));
+        Assert.Equal(Hold, r.Key(A, false));
+        r.Now += 100;
+        r.S.Begin(3000, ShieldMode.Full, ShieldKind.Burst);
+        Assert.False(r.S.IsCurrent(gen));
+        Assert.Null(r.S.EndIf(gen)); // the guard must not end the burst's shield
+        Assert.Equal(Hold, r.Mouse(LButtonDown)); // the burst's mode now
+        Assert.Equal(Hold, r.Key(B, true));
+        var end = r.S.End();
+        Assert.Equal([(KeyDown, A), (KeyUp, A), (KeyDown, B)], Keys(end.Held.Where(e => e.Keyboard).ToList()));
+    }
+
+    [Fact]
+    public void AnExpiredGuardHandsNothingStaleToTheNextShield()
+    {
+        var r = new ShieldRig();
+        Assert.True(r.S.TryBeginGuard(2000, out _));
+        Assert.Equal(Hold, r.Key(A, true));
+        r.Now += 2500; // the guard's worker never came: its keys go live from here
+        Assert.Equal(Pass, r.Key(A, false));
+        r.S.Begin(3000);
+        Assert.Empty(r.S.End().Held);
+    }
+
     [Theory]
     [InlineData(InputOrigin.UcaMarked)]
     [InlineData(InputOrigin.ForeignInjected)]

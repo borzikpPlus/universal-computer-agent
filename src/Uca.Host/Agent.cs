@@ -114,6 +114,7 @@ public sealed partial class Agent : IDisposable
         // Monitor plugged, resolution changed (WM_DISPLAYCHANGE): points from earlier captures no longer map to the screen.
         Ui.DisplayChanged += Windows.Displays.Invalidate;
         Ui.WindowDestroyed += Uia.Forget; // per-window caches must not outlive the handle value
+        Ui.FocusStolen += OnFocusStolen;
         Uia.ProcessName = pid => Windows.ProcessInfo(pid).Name;
         Uia.Budget.Settings = PollSettings.Load(Path.Combine(dataDir, "poll.json"));
         Windows.Activated += NoteActivation;
