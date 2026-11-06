@@ -45,6 +45,8 @@ static class Program
     {
         if (NativeHost.IsInvocation(args)) return NativeHost.Run();
         var mode = args.Length > 0 ? args[0].TrimStart('-').ToLowerInvariant() : "daemon";
+        // A help flag never runs the command: "uca install --help" would install, "uca bench --help" took it for its folder.
+        if (args.Skip(1).Any(a => a is "--help" or "-h" or "-?" or "/?")) return Usage();
         try
         {
             return mode switch
