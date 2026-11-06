@@ -935,6 +935,22 @@ public sealed partial class Agent
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            // Locked, or a UAC / Ctrl+Alt+Del screen: UI Automation calls can hang there and nothing the user sees changes.
+            // The wait freezes, its deadline with it, and resumes when they are back; a long lock ends it.
+            if (!WindowService.OnInputDesktop())
+            {
+                long lockedAt = Environment.TickCount64;
+                while (!WindowService.OnInputDesktop())
+                {
+                    if (Environment.TickCount64 - lockedAt > LockedWaitMs)
+                    {
+                        stats.End("locked");
+                        throw new UcaException(ErrorCodes.UserActive, $"the screen has been locked (or on a secure desktop) for {LockedWaitMs / 1000}s: nothing to wait for there; retry when the user is back", retryable: true);
+                    }
+                    await Task.Delay(500, ct);
+                }
+                deadline += Environment.TickCount64 - lockedAt;
+            }
             var checkedAt = Environment.TickCount64;
             hits?.Clear();
             // Each check is UI Automation work that can block on a busy app: never on the caller's thread. The thread
@@ -969,6 +985,9 @@ public sealed partial class Agent
                 await Task.Delay((int)rest, ct);
         }
     }
+
+    /// <summary>How long a wait stays frozen on a locked or secure desktop before it gives up.</summary>
+    const int LockedWaitMs = 120_000;
 
     /// <summary>Windows the running wait check read through UIA, so its next check can wait for their budget.</summary>
     [ThreadStatic] static List<nint>? t_read;
