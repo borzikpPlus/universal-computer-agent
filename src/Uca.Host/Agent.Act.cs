@@ -27,7 +27,8 @@ public sealed partial class Agent
         finally { MinimizeRestored(); } // after the effects were read: a minimized window shows none
     }
 
-    async Task<string> ActCore(Session s, JsonElement a, bool leaseHeld, CancellationToken ct)
+    /// <param name="acted">A plan step's recorder: told the target and risk once the action was done.</param>
+    async Task<string> ActCore(Session s, JsonElement a, bool leaseHeld, CancellationToken ct, Action<Target, Risk>? acted = null)
     {
         var sw = Stopwatch.StartNew();
         var action = A.Str(a, "action") ?? throw new UcaException(ErrorCodes.BadArgs, "action is required");
@@ -87,6 +88,7 @@ public sealed partial class Agent
                 _recheck = () => { Recheck(ok, t); return Task.CompletedTask; }; // a burst first waits for the user to go idle
             }
             var (via, extra) = await Perform(s, action, a, t, risk, ct);
+            acted?.Invoke(t, risk);
             if (_userStopped) extra += " (the user pressed Esc during this step: stop and ask them)";
             if (A.Obj(a, "expect") is { } exp)
             {
@@ -126,7 +128,7 @@ public sealed partial class Agent
         if (t.Element is not null) s.RefWindows.TryAdd(t.Hwnd, 0); // its eN is in this result's label
         if (t.Element is { } fe && IsField(fe.Node))
         {
-            if (InnerField(t.Hwnd, fe) is { } inner) t = t with { Element = inner, Label = $"{t.Label} → inner e{inner.Node.Id}" };
+            if (InnerField(t.Hwnd, fe) is { } inner) t = t with { Element = inner, Picked = fe, Label = $"{t.Label} → inner e{inner.Node.Id}" };
             s.Field = (t.Hwnd, t.Element!.Node.Id);
         }
         else if (t.Element is not null || t.Point is not null) s.Field = default;

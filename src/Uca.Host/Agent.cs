@@ -34,11 +34,12 @@ public sealed class Session
     public bool ExpectNav;
     /// <summary>The model's think time between this session's calls (journaled as gap_ms).</summary>
     public readonly GapMeter Gaps = new();
-    StrongBox<JsonElement>? _lastRun;
-    public JsonElement? LastRunSteps
+    LastRunInfo? _lastRun;
+    /// <summary>The last plan that ran clean, with what its ref steps resolved to (for workflow save fromLastRun).</summary>
+    public LastRunInfo? LastRun
     {
-        get => Volatile.Read(ref _lastRun)?.Value;
-        set => Volatile.Write(ref _lastRun, value is { } v ? new StrongBox<JsonElement>(v) : null);
+        get => Volatile.Read(ref _lastRun);
+        set => Volatile.Write(ref _lastRun, value);
     }
     static readonly AsyncLocal<StrongBox<bool>?> CallSecret = new();
     /// <summary>
@@ -64,9 +65,14 @@ public sealed class Session
     public readonly ConcurrentDictionary<int, string> TabDocs = new();
 }
 
+/// <summary>A plan's steps and, by JSON pointer, the window/element each step with a session ref acted on (P1.T11).</summary>
+public sealed record LastRunInfo(JsonElement Steps, IReadOnlyDictionary<string, Locator> Located);
+
 /// <summary>A resolved action target: window, optional element, optional screen point.</summary>
 public sealed record Target(nint Hwnd, WindowInfo? Window, UiaEntry? Element, (int X, int Y)? Point, string Label)
 {
+    /// <summary>The element the ref or query picked, when typing goes to a field inside it (Element is that field).</summary>
+    public UiaEntry? Picked { get; init; }
     /// <summary>What UI Automation reports under Point (names a click by coordinates for the risk check).</summary>
     public ElementNode? AtPoint { get; init; }
     /// <summary>OCR text at Point (c7.oN targets): also judged by the risk check.</summary>

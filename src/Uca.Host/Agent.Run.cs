@@ -30,6 +30,8 @@ public sealed partial class Agent
         /// <summary>The top-level step running (1-based) and whether it got past its start checks.</summary>
         public int TopStep;
         public bool TopRan;
+        /// <summary>By step JSON pointer: what a step with a session ref acted on, for workflow save (shared with retries).</summary>
+        public Dictionary<string, Locator> Located = [];
     }
 
     static bool IsStop(string code) => code is ErrorCodes.PausedByUser or ErrorCodes.UserActive or ErrorCodes.Disabled
@@ -57,7 +59,7 @@ public sealed partial class Agent
         limit.CancelAfter(MaxPlanMs);
         try
         {
-            stopped = !await ExecSteps(s, steps, rc, "", 0, progress, limit.Token);
+            stopped = !await ExecSteps(s, steps, rc, "", "", 0, progress, limit.Token);
             // Which steps never ran, so the agent replans from there instead of guessing (P1.T8): from the step where the
             // plan stopped (not the first failure: stopOnError:false runs on), itself included when it never started.
             int from = rc.TopRan ? rc.TopStep + 1 : rc.TopStep;
@@ -77,7 +79,7 @@ public sealed partial class Agent
         }
 
         // A plan that typed into a password field is not kept: "workflow save fromLastRun" would store the password.
-        if (rc.FailedAt is null && !stopped) s.LastRunSteps = s.Secret ? null : stepsEl.Clone();
+        if (rc.FailedAt is null && !stopped) s.LastRun = s.Secret ? null : new(stepsEl.Clone(), rc.Located);
         var head = rc.FailedAt is null && !stopped
             ? $"{title ?? "run"} ok {rc.Ok}/{rc.Executed} {sw.ElapsedMilliseconds}ms\n"
             : $"{title ?? "run"} FAILED at step {rc.FailedAt ?? "?"} ({rc.Ok}/{rc.Executed} ok) {sw.ElapsedMilliseconds}ms\n";
@@ -89,7 +91,8 @@ public sealed partial class Agent
     }
 
     /// <summary>Returns false when execution must stop (failure with stopOnError, or the user took over).</summary>
-    async Task<bool> ExecSteps(Session s, List<JsonElement> steps, RunCtx rc, string prefix, int depth,
+    /// <param name="ptr">JSON pointer of this step list in the plan ("" for the top, "/2/then" for an if's branch).</param>
+    async Task<bool> ExecSteps(Session s, List<JsonElement> steps, RunCtx rc, string prefix, string ptr, int depth,
         IProgress<(int, int)>? progress, CancellationToken ct)
     {
         if (depth > MaxDepth) throw new UcaException(ErrorCodes.BadArgs, $"steps nested deeper than {MaxDepth}");
@@ -97,6 +100,8 @@ public sealed partial class Agent
         {
             ct.ThrowIfCancellationRequested();
             var no = prefix + (i + 1);
+            var at = $"{ptr}/{i}";
+            var raw = steps[i];
             if (depth == 0) (rc.TopStep, rc.TopRan) = (i + 1, false);
             if (++rc.Executed > MaxExecutedSteps)
             {
@@ -130,18 +135,19 @@ public sealed partial class Agent
                     var branch = A.Get(st, yes ? "then" : "else");
                     rc.Out.Append(no).Append(yes ? " if → then\n" : " if → else\n");
                     if (branch is { ValueKind: JsonValueKind.Array } b &&
-                        !await ExecSteps(s, b.EnumerateArray().ToList(), rc, no + ".", depth + 1, null, ct))
+                        !await ExecSteps(s, b.EnumerateArray().ToList(), rc, no + ".", $"{at}/{(yes ? "then" : "else")}", depth + 1, null, ct))
                         return false;
                 }
                 else if (A.Int(st, "retry") is int tries && A.Get(st, "steps") is { ValueKind: JsonValueKind.Array } group)
                 {
-                    if (!await Retry(s, group.EnumerateArray().ToList(), Math.Clamp(tries, 1, 10), A.Int(st, "delayMs") ?? 500, rc, no, depth, ct))
+                    if (!await Retry(s, group.EnumerateArray().ToList(), Math.Clamp(tries, 1, 10), A.Int(st, "delayMs") ?? 500, rc, no, at, depth, ct))
                         return false;
                 }
                 else if (A.Get(st, "foreach") is { ValueKind: JsonValueKind.Object } each && A.Get(st, "steps") is { ValueKind: JsonValueKind.Array } body)
                 {
                     // One step per item instead of one turn each (P3.T9), bounded like read all.
-                    if (!await ForEach(s, each, body.EnumerateArray().ToList(), Math.Clamp(A.Int(st, "max") ?? MaxReadAll, 1, MaxReadAll), rc, no, depth, ct))
+                    if (!await ForEach(s, each, body.EnumerateArray().ToList(), Math.Clamp(A.Int(st, "max") ?? MaxReadAll, 1, MaxReadAll), rc, no, at,
+                            w => Note(rc, at, raw, w, null, Risk.R1), depth, ct))
                         return false;
                 }
                 else if (A.Get(st, "read") is { ValueKind: JsonValueKind.Object } what && (A.Str(st, "as") is not null || A.Bool(st, "show")))
@@ -150,8 +156,8 @@ public sealed partial class Agent
                     var prop = A.Str(st, "prop") ?? "value";
                     // all:true: every element the query matches, in one step instead of one turn each (P3.T9).
                     var values = A.Bool(st, "all")
-                        ? ReadAll(s, what, prop, Math.Clamp(A.Int(st, "max") ?? MaxReadAll, 1, MaxReadAll))
-                        : [await ReadValue(s, what, prop, ct)];
+                        ? ReadAll(s, what, prop, Math.Clamp(A.Int(st, "max") ?? MaxReadAll, 1, MaxReadAll), w => Note(rc, at, raw, w, null, Risk.R1))
+                        : [await ReadValue(s, what, prop, ct, t => Note(rc, at, raw, t.Window, (t.Picked ?? t.Element)?.Node, Risk.R1))];
                     // Not newline-joined: ${x} in a later type would press Enter between items (send a message, submit).
                     var value = string.Join(" | ", values);
                     if (name is not null)
@@ -173,7 +179,9 @@ public sealed partial class Agent
                     foreach (var p in set.EnumerateObject()) { rc.Vars[p.Name] = p.Value.ToString(); rc.Assigned.Add(p.Name); }
                     rc.Out.Append(no).Append(" ok set\n");
                 }
-                else rc.Out.Append(no).Append(' ').Append(await ActCore(s, st, leaseHeld: true, ct)).Append('\n');
+                else rc.Out.Append(no).Append(' ')
+                    .Append(await ActCore(s, st, leaseHeld: true, ct, (t, risk) => Note(rc, at, raw, t.Window, (t.Picked ?? t.Element)?.Node, risk)))
+                    .Append('\n');
                 rc.Ok++;
             }
             catch (UcaException ex)
@@ -199,14 +207,14 @@ public sealed partial class Agent
         return true;
     }
 
-    async Task<bool> Retry(Session s, List<JsonElement> group, int tries, int delayMs, RunCtx rc, string no, int depth, CancellationToken ct)
+    async Task<bool> Retry(Session s, List<JsonElement> group, int tries, int delayMs, RunCtx rc, string no, string at, int depth, CancellationToken ct)
     {
         for (int attempt = 1; attempt <= tries; attempt++)
         {
             // Executed carries over, so the 500-step cap counts every attempt.
-            var inner = new RunCtx { StopOnError = true, Executed = rc.Executed };
+            var inner = new RunCtx { StopOnError = true, Executed = rc.Executed, Located = rc.Located };
             foreach (var (k, v) in rc.Vars) inner.Vars[k] = v;
-            bool ok = await ExecSteps(s, group, inner, $"{no}.", depth + 1, null, ct);
+            bool ok = await ExecSteps(s, group, inner, $"{no}.", $"{at}/steps", depth + 1, null, ct);
             rc.Executed = inner.Executed;
             if (inner.Halt)
             {
@@ -249,9 +257,9 @@ public sealed partial class Agent
     /// read with all:true: the prop of every element the query matches in a desktop window (at most max, tree order),
     /// with the same window checks as one read (elevated, UCA's own, tray-hidden).
     /// </summary>
-    List<string> ReadAll(Session s, JsonElement what, string prop, int max)
+    List<string> ReadAll(Session s, JsonElement what, string prop, int max, Action<WindowInfo>? found = null)
     {
-        var (hwnd, nodes) = FindAll(s, what, max, "read all:true", "; for a page use observe {target:\"t3\",text:true}");
+        var (hwnd, nodes) = FindAll(s, what, max, "read all:true", "; for a page use observe {target:\"t3\",text:true}", found);
         var values = new List<string>();
         foreach (var n in nodes)
             values.Add(n.Has(ElementFlags.Password) ? "(password field)" : prop switch
@@ -268,9 +276,10 @@ public sealed partial class Agent
     /// round), with ${item} = that element's ref. Each act in them is a step of its own: judged by the gate every
     /// round, and a failure stops the loop as it stops any step list.
     /// </summary>
-    async Task<bool> ForEach(Session s, JsonElement what, List<JsonElement> body, int max, RunCtx rc, string no, int depth, CancellationToken ct)
+    async Task<bool> ForEach(Session s, JsonElement what, List<JsonElement> body, int max, RunCtx rc, string no, string at,
+        Action<WindowInfo>? found, int depth, CancellationToken ct)
     {
-        var (hwnd, nodes) = FindAll(s, what, max, "foreach", "");
+        var (hwnd, nodes) = FindAll(s, what, max, "foreach", "", found);
         var id = Windows.IdOf(hwnd);
         rc.Out.Append(no).Append(" foreach ").Append(nodes.Count).Append(" item(s)\n");
         bool had = rc.Vars.TryGetValue("item", out var outer); // a foreach inside another one: the outer item comes back
@@ -279,7 +288,7 @@ public sealed partial class Agent
             for (int k = 0; k < nodes.Count; k++)
             {
                 rc.Vars["item"] = $"{id}.e{nodes[k].Id}";
-                if (!await ExecSteps(s, body, rc, $"{no}.{k + 1}.", depth + 1, null, ct)) return false;
+                if (!await ExecSteps(s, body, rc, $"{no}.{k + 1}.", $"{at}/steps", depth + 1, null, ct)) return false;
             }
         }
         finally
@@ -294,7 +303,7 @@ public sealed partial class Agent
     /// The elements a query matches in a desktop window (at most max, tree order), with the same window checks as one
     /// read (elevated, UCA's own, tray-hidden); their refs are valid in this session from here on.
     /// </summary>
-    (nint Hwnd, List<ElementNode> Nodes) FindAll(Session s, JsonElement what, int max, string verb, string tabHint)
+    (nint Hwnd, List<ElementNode> Nodes) FindAll(Session s, JsonElement what, int max, string verb, string tabHint, Action<WindowInfo>? found)
     {
         var query = (A.Obj(what, "query") is { } q ? Selector.FromJson(q) : null)
             ?? throw new UcaException(ErrorCodes.BadArgs, $"{verb} needs a query (which elements)");
@@ -313,11 +322,29 @@ public sealed partial class Agent
         NotOwnWindow(info);
         TrayWindows.RefuseRead(info);
         s.RefWindows.TryAdd(hwnd, 0);
+        found?.Invoke(info);
         return (hwnd, Uia.Find(hwnd, query, within, limit: max));
     }
 
+    /// <summary>
+    /// A step's target as it ran, for workflow save (P1.T11). Kept only where a saved copy needs it: a literal session
+    /// ref (replaced by a locator), or a confirmed action on a window selector (which then also names the title). A
+    /// point step whose element has no unique locator keeps its window-relative point under a window locator.
+    /// </summary>
+    void Note(RunCtx rc, string at, JsonElement raw, WindowInfo? info, ElementNode? element, Risk risk)
+    {
+        if (info is null) return;
+        var scope = A.Obj(raw, "read") ?? A.Obj(raw, "foreach") ?? raw;
+        bool confirmed = risk >= Risk.R3;
+        if (!PlanRewrite.IsWindowRef(A.Str(scope, "target")) && !(confirmed && A.Obj(scope, "window") is not null)) return;
+        var known = element is null ? [] : Uia.KnownNodes((nint)info.Handle, element.Role);
+        var loc = Locator.For(info, element, known, confirmed, rc.Vars)
+                  ?? (A.Get(raw, "at") is not null ? Locator.For(info, null, [], confirmed, rc.Vars) : null);
+        if (loc is not null) rc.Located[at] = loc;
+    }
+
     /// <summary>Value / name / text of a desktop or web element, for use as ${var} in later steps.</summary>
-    async Task<string> ReadValue(Session s, JsonElement what, string prop, CancellationToken ct)
+    async Task<string> ReadValue(Session s, JsonElement what, string prop, CancellationToken ct, Action<Target>? read = null)
     {
         var target = A.Str(what, "target");
         if (IsTabRef(target, out var tr))
@@ -336,6 +363,7 @@ public sealed partial class Agent
         Target t;
         try { t = Resolve(s, "read", what); }
         finally { (s.LastWindow, s.LastOwner, s.Field) = (lastWindow, lastOwner, field); }
+        read?.Invoke(t);
         if (t.Element is not { } e) return t.Window?.Title ?? "";
         return prop switch
         {

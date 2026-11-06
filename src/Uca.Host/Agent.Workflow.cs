@@ -34,11 +34,17 @@ public sealed partial class Agent
                 return Workflows.Delete(name ?? "") ? $"deleted {name}" : throw NotFound(name);
             case "save":
             {
-                var steps = A.Arr(a, "steps") is { } st ? st
-                    : A.Bool(a, "fromLastRun") && s.LastRunSteps is { } last ? last
+                // Session refs name nothing after a restart: the last run's become the windows/elements they acted on
+                // (P1.T11); what has none left is said, since that step will fail later.
+                var rw = A.Arr(a, "steps") is { } st ? PlanRewrite.Rewrite(st, new Dictionary<string, Locator>())
+                    : A.Bool(a, "fromLastRun") && s.LastRun is { } last ? PlanRewrite.Rewrite(last.Steps, last.Located)
                     : throw new UcaException(ErrorCodes.BadArgs, "save needs steps, or fromLastRun:true after a successful run in this session");
-                var w = Workflows.Save(name, A.Str(a, "description"), steps);
-                return $"saved {WorkflowStore.Signature(w)}: {steps.GetArrayLength()} steps; run it with workflow {{op:\"run\",name:\"{w.Name}\",args:{{...}}}}";
+                var w = Workflows.Save(name, A.Str(a, "description"), rw.Steps);
+                var refs = rw.KeptRefs.Count == 0 ? ""
+                    : $"; session refs kept, they fail after a UCA restart (use window+query there): {Format.Clip(string.Join(", ", rw.KeptRefs), 200)}";
+                return $"saved {WorkflowStore.Signature(w)}: {rw.Steps.GetArrayLength()} steps" +
+                       (rw.Rewritten > 0 ? $", {rw.Rewritten} ref(s) saved as window/element selectors" : "") + refs +
+                       $"; run it with workflow {{op:\"run\",name:\"{w.Name}\",args:{{...}}}}";
             }
             case "run":
             {
