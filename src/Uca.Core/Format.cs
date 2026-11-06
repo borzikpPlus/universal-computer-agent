@@ -147,6 +147,22 @@ public static partial class Format
     /// <summary>A control a user would operate (a menu item, a button, a field), or one that toggles.</summary>
     public static bool IsInteractive(ElementNode n) => StrongInteractive.Contains(n.Role) || n.Has(ElementFlags.CanToggle);
 
+    /// <summary>
+    /// The surroundings of element <paramref name="id"/> (P1.T7: an action's effects on a window without a baseline):
+    /// its container, climbing up to 4 levels until one holds at least 5 controls; the whole tree when the element
+    /// is not in it (or id is 0).
+    /// </summary>
+    public static ElementNode Around(ElementNode root, int id)
+    {
+        if (id == 0 || root.Descendants().FirstOrDefault(n => n.Id == id) is not { } scope) return root;
+        for (int up = 0; up < 4 && scope.Parent is { } p; up++)
+        {
+            scope = p;
+            if (p.Descendants().Count(IsInteractive) >= 5) break;
+        }
+        return scope;
+    }
+
     static bool IsActionable(ElementNode n)
     {
         if (Roles.Interactive.Contains(n.Role)) return true;

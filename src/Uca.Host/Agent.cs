@@ -33,6 +33,8 @@ public sealed class Session
     public nint LastActWindow;
     /// <summary>When the last desktop action finished (Environment.TickCount64): its effects settle from there.</summary>
     public long ActedAt;
+    /// <summary>The element id (in LastActWindow) the last action was on; 0 for none.</summary>
+    public int LastActElement;
     public bool ExpectNav;
     /// <summary>The model's think time between this session's calls (journaled as gap_ms).</summary>
     public readonly GapMeter Gaps = new();

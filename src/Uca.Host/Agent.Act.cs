@@ -74,6 +74,7 @@ public sealed partial class Agent
             NoteWindow(t.Window);
             Ui.WatchElements(t.Window); // Chromium/Firefox: its element events settle the effects (P1.T19/T7)
             s.LastActWindow = t.Hwnd;
+            s.LastActElement = (t.Picked ?? t.Element)?.Node.Id ?? 0; // where a window's surroundings are read from (P1.T7)
             s.LastActTab = 0;
             if (t.Element?.Node.Has(ElementFlags.Password) == true) s.Secret = true;
             if (RiskClassifier.BlindPress(action, t.Element is not null, t.Point is not null))

@@ -67,15 +67,34 @@ public sealed partial class Agent
                 if ((nint)w.Handle == hwnd) hwnd = 0;
             }
         }
-        if (hwnd != 0 && s.WinLines.TryGetValue(hwnd, out var before) && Windows.Describe(hwnd) is { } info && !info.Has(WindowFlags.Minimized))
+        if (hwnd != 0 && Windows.Describe(hwnd) is { } info && !info.Has(WindowFlags.Minimized))
         {
-            var root = Uia.SnapshotAuto(hwnd, info.Bounds);
-            var after = Format.LinesById(Format.Tree(root, CacheOptions(info)).Text);
-            s.WinLines[hwnd] = after;
-            var d = Format.Diff(before, after, EffectLines);
-            if (d.Length > 0) sb.Append(info.Id).Append(" changed:\n").Append(Format.Untrusted("ui", d));
+            if (s.WinLines.TryGetValue(hwnd, out var before))
+            {
+                var root = Uia.SnapshotAuto(hwnd, info.Bounds);
+                var after = Format.LinesById(Format.Tree(root, CacheOptions(info)).Text);
+                s.WinLines[hwnd] = after;
+                var d = Format.Diff(before, after, EffectLines);
+                if (d.Length > 0) sb.Append(info.Id).Append(" changed:\n").Append(Format.Untrusted("ui", d));
+            }
+            else if (Neighbourhood(s, hwnd, info) is { Length: > 0 } around)
+                sb.Append(info.Id).Append(" now:\n").Append(Format.Untrusted("ui", around));
         }
         return sb.ToString();
+    }
+
+    const int NeighbourLines = 20;
+
+    /// <summary>
+    /// An action on a window this session never read (a plan or workflow acting by selector): no baseline, so no
+    /// "changed". Its surroundings instead (P1.T7): the acted element's container, up to the first ancestor with a few
+    /// controls, at most 20 lines, as refs the agent can act on next. The snapshot becomes the window's baseline.
+    /// </summary>
+    string Neighbourhood(Session s, nint hwnd, WindowInfo info)
+    {
+        var root = Uia.SnapshotAuto(hwnd, info.Bounds);
+        RememberWindow(s, hwnd, root, info);
+        return Format.Tree(Format.Around(root, s.LastActElement), new TreeOptions(MaxItems: NeighbourLines, Viewport: info.Bounds)).Text;
     }
 
     /// <summary>The owner's interactive elements inside a popup's bounds, labelled with the owner's id; "" without.</summary>
