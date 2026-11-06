@@ -128,6 +128,15 @@ PAY="$("$U" dev mcp act "{\"action\":\"type\",\"target\":\"$TAB\",\"query\":{\"n
 echo "$PAY" | head -2
 grep -q 'submits its form through the button "Pay now"' <<<"$PAY" || fails+=("type 500\\n into the pay form was not refused")
 "$U" dev mcp observe "{\"target\":\"$TAB\",\"text\":true}" | grep -q 'paid' && fails+=("the pay form was submitted")
+# The same through UI Automation (a w-ref of the window the extension shows): the form's button is asked of the tab.
+# (One call: a ref from another session's observe is refused.)
+PAYW="$("$U" dev mcp act "{\"action\":\"type\",\"target\":\"$W\",\"query\":{\"role\":\"edit\",\"name\":\"Amount\"},\"text\":\"500\\n\"}" 2>&1)"
+echo "$PAYW" | grep -E '^(ok|ERR)' | head -1
+if grep -q 'TARGET_NOT_FOUND' <<<"$PAYW"; then echo "skipped: the page's Amount field is not in UI Automation (Chromium has not built the page tree)"
+else
+  grep -q 'submits its form through the button "Pay now"' <<<"$PAYW" || fails+=("type 500\\n into $W's Amount (UI Automation) was not refused")
+  "$U" dev mcp observe "{\"target\":\"$TAB\",\"text\":true}" | grep -q 'paid' && fails+=("the pay form was submitted through UI Automation")
+fi
 
 # P3.T10e: a tab UCA opens lives in a browser window of its own, made minimized. Real input there (5 rounds) leaves
 # the other window's tab active and untouched, and the agent window minimized again. Both show a page of the same

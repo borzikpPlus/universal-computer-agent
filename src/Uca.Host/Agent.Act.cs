@@ -394,7 +394,35 @@ public sealed partial class Agent
         if (ctx.TargetIsPassword && action is "type" or "set_value") s.Secret = true;
         var risk = await Confirm(ctx, t.Label, focused?.Value, ct, TabOfWindow(t.Window)?.Url);
         _approvedOnFocus = _approved is not null && focused is not null && t.Point is null; // a point names its own target
+        // An Enter into a page field submits its form through the form's button: judged like a click on it, as in tabs
+        // (JudgeSubmit). Known only where the extension shows the window; without it the form is not visible here.
+        if (PressesEnter(action, ctx) && TabOfWindow(t.Window) is { } wtab && await SubmitOfWindowField(wtab, t, ct) is { } submit)
+            JudgeSubmit(ctx, submit, t.Label, risk == Risk.R3 ? RiskClassifier.Classify(ctx).Kind : null);
         return risk;
+    }
+
+    static bool PressesEnter(string action, ActionContext c) =>
+        action == "type" && (c.Text ?? "").Contains('\n')
+        || action == "key" && KeySyntax.Parse(c.Keys ?? "").Any(k => k.Key == "enter");
+
+    /// <summary>
+    /// The button an Enter typed through UI Automation into a browser window's page would press, asked of the extension
+    /// tab that shows it: the focused element's for keys, else the one page field of the target's name. Null: none, or
+    /// not known (a field the page holds twice, the browser's own address field, no answer).
+    /// </summary>
+    async Task<string?> SubmitOfWindowField(TabInfo tab, Target t, CancellationToken ct)
+    {
+        int tabRef = int.Parse(tab.Ref[1..]);
+        try
+        {
+            if (t.Element is null) return A.Str(await Browser.Page(tabRef, "focused", new { }, ct, BurstPageMs), "submit");
+            if (t.Element.Node.Role != "edit" || t.Element.Node.Name.Length == 0) return null;
+            var found = await Browser.Page(tabRef, "find", new { sel = new { role = "edit", name = t.Element.Node.Name }, max = 3 }, ct, BurstPageMs);
+            var ids = A.Get(found, "ids") is { ValueKind: JsonValueKind.Array } arr ? arr.EnumerateArray().Select(x => x.GetInt32()).ToList() : [];
+            if (ids.Count != 1) return null;
+            return A.Str(await Browser.Page(tabRef, "describe", new { id = ids[0] }, ct, BurstPageMs), "submit");
+        }
+        catch (UcaException) { return null; }
     }
 
     /// <summary>The context the user approved in the dialog during the current act (null: none was shown). One act runs at a time (_lease).</summary>
