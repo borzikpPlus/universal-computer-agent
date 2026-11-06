@@ -22,7 +22,7 @@ public sealed partial class Agent
     /// <summary>Called when an act/run begins (under the lease); end=true when it is over.</summary>
     void NoteUserWindow(bool end = false)
     {
-        _userWindow = end ? 0 : WindowService.Foreground();
+        _userWindow = end ? 0 : NotOwn(WindowService.Foreground());
         _actionStart = Environment.TickCount64;
     }
 
@@ -34,12 +34,15 @@ public sealed partial class Agent
     /// </summary>
     nint UserWindow()
     {
-        var tracked = (nint)Ui.Focus.UserWindow;
+        var tracked = NotOwn((nint)Ui.Focus.UserWindow);
         if (tracked != 0 && Windows.Describe(tracked) is { } w && !w.Has(WindowFlags.Minimized) && !w.Has(WindowFlags.OtherDesktop)
             && WindowService.IsVisible(tracked))
             return tracked;
-        return _userWindow != 0 && Monitor.LastClickTick <= _actionStart && Windows.Describe(_userWindow) is not null ? _userWindow : WindowService.Foreground();
+        return _userWindow != 0 && Monitor.LastClickTick <= _actionStart && Windows.Describe(_userWindow) is not null ? _userWindow : NotOwn(WindowService.Foreground());
     }
+
+    /// <summary>UCA's own windows are never the user's: 0 instead.</summary>
+    static nint NotOwn(nint h) => WindowService.IsOwn(h) ? 0 : h;
 
     /// <summary>
     /// Hands the foreground back to the user's window and keeps it there until it has stayed put for 200 ms (and at

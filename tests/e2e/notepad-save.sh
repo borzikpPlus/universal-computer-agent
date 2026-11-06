@@ -8,6 +8,7 @@ U="${1:-src/Uca.Host/bin/Release/net10.0-windows10.0.26100.0/uca.exe}"
 DIR_W="$(cygpath -w "$LOCALAPPDATA")\\Temp\\uca-e2e"
 mkdir -p "$(cygpath -u "$DIR_W")"
 FILE_W="$DIR_W\\note-$(date +%s).txt"
+BASE="$(basename "$(cygpath -u "$FILE_W")")"
 FILE_J="$(python -c 'import json,sys;print(json.dumps(sys.argv[1])[1:-1])' "$FILE_W")"
 
 "$U" dev waitidle "${IDLE_SEC:-45}" "${MAX_WAIT_MIN:-120}" || exit 1
@@ -22,7 +23,7 @@ FILE_J="$(python -c 'import json,sys;print(json.dumps(sys.argv[1])[1:-1])' "$FIL
  {"wait":{"any":[{"window":{"title~":"Save"}},{"window":{"title~":"Сохран"}}]},"timeoutMs":6000},
  {"action":"set_value","query":{"role":"edit","name/":"File name|Имя файла"},"text":"$FILE_J"},
  {"action":"key","keys":"Enter"},
- {"wait":{"window":{"process":"notepad","title~":"note-"}},"timeoutMs":6000},
+ {"wait":{"window":{"process":"notepad","title~":"$BASE"}},"timeoutMs":6000},
  {"action":"window","op":"close"}
 ],"stopOnError":true}
 EOF

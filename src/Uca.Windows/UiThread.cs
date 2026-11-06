@@ -115,7 +115,9 @@ public sealed class UiThread : IDisposable
         _tray = new NotifyIcon { ContextMenuStrip = menu, Visible = true };
         UpdateTray();
 
-        Focus.Reset(GetAncestor(GetForegroundWindow(), GA_ROOT));
+        // UCA's own windows are never the user's (the hooks skip them, so the tracker could not move on from one).
+        var fgAtStart = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        Focus.Reset(WindowService.IsOwn(fgAtStart) ? 0 : fgAtStart);
         _mouseProc = MouseHook;
         _kbdProc = KeyboardHook;
         var mod = GetModuleHandleW(null);
@@ -157,6 +159,20 @@ public sealed class UiThread : IDisposable
     sealed class HostForm(Action onDisplayChange, Action onFlash, Action<nint> onPing) : Form
     {
         public int ShellMsg = -1;
+
+        // Never the foreground: a tool window that does not activate (live 2026-11-06: restored and activated as if it
+        // were the user's window, it sat invisible in front and took their keys).
+        protected override bool ShowWithoutActivation => true;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000 | 0x80; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+                return cp;
+            }
+        }
 
         protected override void WndProc(ref Message m)
         {

@@ -389,6 +389,9 @@ public sealed class WindowService
 
     public static nint Foreground() => GetAncestor(GetForegroundWindow(), GA_ROOT);
 
+    /// <summary>A window of UCA's own process (its tray host, the confirmation dialog): never a target, never the user's.</summary>
+    public static bool IsOwn(nint h) => h != 0 && GetWindowThreadProcessId(h, out uint pid) != 0 && pid == (uint)Environment.ProcessId;
+
     public static bool IsVisible(nint h) => IsWindowVisible(h);
 
     /// <summary>
@@ -480,6 +483,8 @@ public sealed class WindowService
 
     ActivationPath ActivateCore(nint h, InputService input)
     {
+        // UCA's hidden windows must never be restored or brought up (one taken for the user's would sit invisible in front).
+        if (IsOwn(h)) return ActivationPath.Fail;
         if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
         if (IsForeground(h)) return ActivationPath.None;
         var (plain, alt) = ActivationPlan.Choose(input.OwnsLastInput, ModifierDown());
