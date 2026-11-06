@@ -21,9 +21,13 @@ public sealed class UiThread : IDisposable
     Thread? _thread;
     Form? _host;
     NotifyIcon? _tray;
-    ToolStripMenuItem? _toggleItem, _statusItem;
+    ToolStripMenuItem? _toggleItem, _statusItem, _recentItem;
     Icon? _iconActive, _iconBusy, _iconOff;
     int _busy;
+    volatile string? _current; // what the tooltip names while the agent drives input (P2.T17)
+
+    /// <summary>The last 50 actions, for the tray menu (P2.T17).</summary>
+    public RecentActions Recent { get; } = new(50);
 
     // Delegates must stay referenced while hooks are installed.
     LowLevelProc? _mouseProc, _kbdProc;
@@ -107,6 +111,10 @@ public sealed class UiThread : IDisposable
         _toggleItem = new ToolStripMenuItem("", null, (_, _) => SetDisabled(!ControlDisabled));
         menu.Items.Add(_statusItem);
         menu.Items.Add(_toggleItem);
+        _recentItem = new ToolStripMenuItem("Последние действия");
+        _recentItem.DropDownItems.Add(new ToolStripMenuItem("(пока нет)") { Enabled = false }); // keeps the submenu arrow
+        _recentItem.DropDownOpening += (_, _) => FillRecent();
+        menu.Items.Add(_recentItem);
         menu.Items.Add("Живой журнал", null, (_, _) => Process.Start(Environment.ProcessPath!, "log"));
         menu.Items.Add("Отчёт об ошибках", null, (_, _) => Process.Start(Environment.ProcessPath!, "report"));
         menu.Items.Add("Папка журнала", null, (_, _) => Process.Start(new ProcessStartInfo(_journalDir) { UseShellExecute = true }));
@@ -688,8 +696,24 @@ public sealed class UiThread : IDisposable
     /// <summary>Orange icon while the agent drives input.</summary>
     public void SetBusy(bool busy)
     {
-        Interlocked.Add(ref _busy, busy ? 1 : -1);
+        if (Interlocked.Add(ref _busy, busy ? 1 : -1) == 0) _current = null;
         Post(UpdateTray);
+    }
+
+    /// <summary>The action the tooltip names until the agent goes idle (P2.T17).</summary>
+    public void SetCurrent(string action, string? app)
+    {
+        _current = TrayText.Current(action, app);
+        Post(UpdateTray);
+    }
+
+    void FillRecent()
+    {
+        var items = _recentItem!.DropDownItems;
+        items.Clear();
+        var recent = Recent.Snapshot();
+        if (recent.Length == 0) items.Add(new ToolStripMenuItem("(пока нет)") { Enabled = false });
+        foreach (var e in recent) items.Add(new ToolStripMenuItem(TrayText.MenuLine(e)));
     }
 
     void UpdateTray()
@@ -697,8 +721,8 @@ public sealed class UiThread : IDisposable
         if (_tray is null) return;
         bool busy = Volatile.Read(ref _busy) > 0;
         _tray.Icon = ControlDisabled ? _iconOff : busy ? _iconBusy : _iconActive;
-        _tray.Text = ControlDisabled ? "UCA: управление отключено" : busy ? "UCA: агент работает" : "UCA: готов";
-        _statusItem!.Text = _tray.Text;
+        _tray.Text = TrayText.Tooltip(ControlDisabled, busy, _current);
+        _statusItem!.Text = _tray.Text.Replace("&", "&&");
         _toggleItem!.Text = ControlDisabled ? "Включить управление (Ctrl+Alt+Esc)" : "Отключить управление (Ctrl+Alt+Esc)";
     }
 

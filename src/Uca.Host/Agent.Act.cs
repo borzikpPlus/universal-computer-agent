@@ -41,7 +41,8 @@ public sealed partial class Agent
             throw new UcaException(ErrorCodes.Busy, "another UCA action is running", retryable: true);
         if (!leaseHeld) { NoteUserWindow(); _userStopped = false; }
         string label = action;
-        string? app = null;
+        string? app = null, title = null; // title: the window's or tab's, for the tray's recent actions (P2.T17)
+        string? failed = "ошибка"; // null once the action succeeded
         var risk = Risk.R1;
         nint resolved = 0; // the window the step was found to be on, for a fresh view on failure
         Ui.SetBusy(true);
@@ -63,17 +64,21 @@ public sealed partial class Agent
                 label = target ?? action;
                 s.LastActWindow = 0;
                 if (target is not null) s.LastActTab = tabRef.ScopeId; // without a target ActBrowser picks the tab (and may reuse this one)
-                if (target is not null) try { var tab = Browser.Tab(tabRef.ScopeId); app = $"{tab.Browser}:{HostOf(tab.Url)}"; } catch (UcaException) { }
+                if (target is not null) try { var tab = Browser.Tab(tabRef.ScopeId); app = $"{tab.Browser}:{HostOf(tab.Url)}"; title = tab.Title; } catch (UcaException) { }
+                Ui.SetCurrent(action, app);
                 var (bvia, bextra, brisk) = await ActBrowser(s, action, a, target is null ? null : tabRef, ct);
                 risk = brisk;
                 if (A.Obj(a, "expect") is { } bexp) { await WaitFor(s, bexp, ExpectMs(a), ct); bextra += " expect=ok"; }
                 Log(s, "act", label, sw, extra: new() { ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(), ["via"] = bvia });
+                failed = null;
                 return $"ok {action} {label} via={bvia} {sw.ElapsedMilliseconds}ms{bextra}";
             }
             var t = Resolve(s, action, a);
             resolved = t.Hwnd;
             label = t.Label;
             app = t.Window?.App;
+            title = t.Window?.Title;
+            Ui.SetCurrent(action, app);
             NoteWindow(t.Window);
             Ui.WatchElements(t.Window); // Chromium/Firefox: its element events settle the effects (P1.T19/T7)
             _snapshots.Drop(t.Hwnd); // its next observe reads it live (P2.T7)
@@ -105,10 +110,12 @@ public sealed partial class Agent
                 extra += " expect=ok";
             }
             Log(s, "act", label, sw, extra: new() { ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(), ["via"] = via });
+            failed = null;
             return $"ok {action} {label} via={via} {sw.ElapsedMilliseconds}ms{extra}";
         }
         catch (UcaException ex)
         {
+            failed = ex.Code;
             Log(s, "act", label, sw, ok: false, code: ex.Code, extra: new()
             {
                 ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(),
@@ -123,6 +130,7 @@ public sealed partial class Agent
         {
             _recheck = null;
             Input.EndAction();
+            Ui.Recent.Add(new(DateTime.Now, action, app, title, Ok: failed is null, Code: failed));
             Ui.SetBusy(false);
             if (!leaseHeld)
             {
