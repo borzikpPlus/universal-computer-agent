@@ -88,6 +88,8 @@ public static class WindowDelta
                 if (p.Title != w.Title) parts.Add($"~{w.Id} \"{Format.Clip(w.Title, 50)}\"");
             }
             if (w.Has(WindowFlags.Hung) && !(p?.Has(WindowFlags.Hung) ?? false)) parts.Add($"!{w.Id} HUNG");
+            // Reported hung before: it answers again, the agent may go on with it (P2.T6).
+            else if (!w.Has(WindowFlags.Hung) && p?.Has(WindowFlags.Hung) == true) parts.Add($"{w.Id} responding");
         }
         foreach (var (h, p) in prev)
             if (!map.Contains(h)) parts.Add($"-{p.Id}");

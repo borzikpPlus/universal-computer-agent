@@ -110,6 +110,14 @@ public class TrayWindowTests
     }
 
     [Fact]
+    public void AHungWindowAnsweringAgainIsNews()
+    {
+        var hung = Win(flags: WindowFlags.Hung);
+        Assert.Equal(["w5 responding"], Diff([hung], [Win()]));
+        Assert.Empty(Diff([hung], [hung])); // still hung: said once already
+    }
+
+    [Fact]
     public void HiddenForegroundWindowIsNoNews()
     {
         var hiding = Win(flags: WindowFlags.Hidden | WindowFlags.Foreground);
