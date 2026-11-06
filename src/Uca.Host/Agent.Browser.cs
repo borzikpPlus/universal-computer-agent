@@ -12,7 +12,45 @@ public sealed partial class Agent
     public BrowserHub Browser { get; } = new();
 
     static string TabLine(TabInfo t) =>
-        $"{t.Ref} {t.Browser} \"{Format.Clip(t.Title, 70)}\" {Format.Clip(t.Url, 90)}{(t.Active ? " active" : "")}{(t.Status == "loading" ? " loading" : "")}";
+        $"{t.Ref} {t.Browser} \"{Format.Clip(t.Title, 70)}\" {Format.Clip(t.Url, 90)}{(t.Active ? " active" : "")}{(t.Status == "loading" ? " loading" : "")}{(t.Agent ? " agent" : "")}";
+
+    /// <summary>UCA's own browser windows (P3.T10e) by browser connection and extension window id: their OS handles.</summary>
+    readonly ConcurrentDictionary<(int Conn, int Window), nint> _agentWindows = new();
+
+    /// <summary>
+    /// The OS window the extension just made for UCA's tabs: the one app window of that browser that was not there
+    /// before. Edge makes it a normal window although asked for a minimized one: minimized here too if it is not yet
+    /// (without activating anything).
+    /// </summary>
+    async Task NoteAgentWindow(TabInfo tab, HashSet<nint> before, CancellationToken ct)
+    {
+        try
+        {
+            foreach (var gone in _agentWindows.Where(kv => !WindowService.Exists(kv.Value)).Select(kv => kv.Key).ToList()) _agentWindows.TryRemove(gone, out _);
+            for (int i = 0; i < 30; i++)
+            {
+                // Made unfocused and showing the new tab: a window the user opened meanwhile has the focus or another page.
+                var fresh = Windows.List().Where(w => w.App == tab.Browser && w.Kind == "app" && !before.Contains((nint)w.Handle)
+                    && !w.Has(WindowFlags.Foreground) && (tab.Title.Length == 0 || w.Title.StartsWith(tab.Title, StringComparison.Ordinal))).ToList();
+                if (fresh.Count == 1)
+                {
+                    _agentWindows[(tab.Conn, tab.WindowId)] = (nint)fresh[0].Handle;
+                    if (!fresh[0].Has(WindowFlags.Minimized)) WindowService.Reminimize((nint)fresh[0].Handle);
+                    return;
+                }
+                if (fresh.Count > 1) return; // another window opened meanwhile: it cannot be told which is UCA's
+                await Task.Delay(50, ct);
+            }
+        }
+        catch (Exception ex) { Host.Log.Error(ex, "agent window"); } // best effort: without it, input checks the focus anyway
+    }
+
+    /// <summary>A tab of UCA's own window: as the extension says, or in a window UCA saw made for it (an extension that reloaded forgot).</summary>
+    bool IsAgentTab(TabInfo tab) => tab.Agent || _agentWindows.ContainsKey((tab.Conn, tab.WindowId));
+
+    /// <summary>The agent window UCA knows for a browser connection, if any (handed back to an extension that forgot it).</summary>
+    int? KnownAgentWindow(int conn) =>
+        _agentWindows.Where(kv => kv.Key.Conn == conn && WindowService.Exists(kv.Value)).Select(kv => (int?)kv.Key.Window).FirstOrDefault();
 
     static string? HostOf(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : null;
 
@@ -244,9 +282,16 @@ public sealed partial class Agent
         if (action == "tab" && A.Str(a, "op") == "open")
         {
             var url = A.Str(a, "url") ?? "about:blank";
-            var t = await Browser.Open(url, A.Str(a, "browser"), active: false, ct);
+            // P3.T10e: in UCA's own browser window, made minimized. The one this call makes appears during it: its
+            // handle tells it apart from the user's windows from then on, whatever its title.
+            var app = Browser.BrowserFor(A.Str(a, "browser"));
+            var before = Windows.List().Where(w => w.App == app).Select(w => (nint)w.Handle).ToHashSet();
+            var (t, created) = await Browser.Open(url, A.Str(a, "browser"), active: false, ct, agent: true, agentWindow: KnownAgentWindow);
+            // Looked for in the background: the answer does not wait for the window (a headless browser shows none).
+            if (created) _ = Task.Run(() => NoteAgentWindow(t, before, CancellationToken.None));
             s.LastActTab = int.Parse(t.Ref[1..]);
-            return ("ext", " (background tab; the user's tab stays in front)\n" + TabLine(t), Risk.R1);
+            return ("ext", (t.Agent ? " (in UCA's own browser window, minimized: the user's tabs stay as they are)\n"
+                                    : " (background tab; the user's tab stays in front)\n") + TabLine(t), Risk.R1);
         }
         var r = tabRef ?? ActiveTabRef(s);
         var tab = Browser.Tab(r.ScopeId);
@@ -467,21 +512,40 @@ public sealed partial class Agent
     }
 
     /// <summary>
+    /// Right before real input into a tab: its window is in front, its page is shown and has the keyboard focus.
     /// Chromium drops real keys and clicks to a page it counts as hidden, and a browser window wholly covered by the
-    /// user's pinned window is one (its occlusion tracking): the keys of a burst behind it never arrive. Before real
-    /// input, such a page's window comes in front for the burst's moment, as for a real click (unpinned, the user's
-    /// mouse held too), until the page says it is shown. An older extension does not say: the input goes as before.
+    /// user's pinned window is one (its occlusion tracking): such a page's window comes in front for the burst's
+    /// moment, as for a real click (unpinned, the user's mouse held too). A page without the focus means the window
+    /// brought up is not the tab's (a title shared with a window of the user's, P3.T10e) or the browser's own UI has
+    /// it: then nothing is sent. An older extension does not say whether the page is shown: only the focus counts.
     /// </summary>
     async Task ShowPageForInput(TabInfo tab, int tabRef, nint window, CancellationToken ct)
     {
-        if (A.Str(await PageInBurst(tabRef, "focused", new { }, ct), "vis") != "hidden") return;
-        BeforeMouse(window);
-        for (int i = 0; i < 15; i++)
+        bool raised = false, hidden = false, forced = false;
+        for (int i = 0; ; i++)
         {
+            var f = await PageInBurst(tabRef, "focused", new { }, ct);
+            hidden = A.Str(f, "vis") == "hidden";
+            if (!hidden && A.Bool(f, "has") && WindowService.Foreground() == window) return;
+            if (hidden && !raised) { BeforeMouse(window); raised = true; }
+            // Raised and still covered (the user's window, unpinned, went back above it): to the top of the ordinary
+            // band through a topmost toggle, which Windows allows any process.
+            else if (hidden && !forced && i >= 4 && CaptureService.Route(window, WindowService.Bounds(window)).Kind != CaptureRoute.Kind.Screen)
+            {
+                if (Pin(window)) Unpin(window);
+                forced = true;
+            }
+            // In front and still "hidden": Chromium did not look again (it recomputes on its window's own moves and on
+            // activation, not on z-order changes made from outside). A frame change, then a one-pixel move, makes it.
+            else if (hidden && raised && i is 6 or 12) WindowService.Nudge(window, i == 6 ? 0 : 1);
+            if (i >= 25) break;
             await Task.Delay(40, ct);
-            if (A.Str(await PageInBurst(tabRef, "focused", new { }, ct), "vis") != "hidden") return;
         }
-        throw new UcaException(ErrorCodes.FocusLost, $"the page of {tab.Ref} stays hidden behind other windows, where the browser drops real input; nothing was sent", retryable: true);
+        var cover = CaptureService.Route(window, WindowService.Bounds(window)).Cover;
+        throw new UcaException(ErrorCodes.FocusLost, hidden
+            ? $"the page of {tab.Ref} stays hidden{(cover != 0 && Windows.Describe(cover) is { } cw ? $" ({cw.Id} {cw.App} covers it)" : "")}, where the browser drops real input; nothing was sent"
+            : $"the page of {tab.Ref} does not have the keyboard focus in the window in front (another window, or the browser's own UI, has it); nothing was sent",
+            retryable: true);
     }
 
     /// <summary>
@@ -631,6 +695,19 @@ public sealed partial class Agent
         // A browser window on another virtual desktop is never brought in front: that would switch the user's desktop.
         // When the tab's own window is there, none: the user's one window here is not a stand-in for it.
         var all = Windows.List().Where(w => w.App == tab.Browser).ToList();
+        // UCA's own window (P3.T10e) is known by its handle: never taken for a user's window of the same title, nor
+        // theirs for it. Unknown (UCA restarted since it was made): only a single minimized one of that title.
+        // (Handles of every connection: two instances of one browser share its process name.)
+        var agent = _agentWindows.Values.ToHashSet();
+        bool Titled(WindowInfo w) => tab.Title.Length > 0 && w.Title.StartsWith(tab.Title, StringComparison.Ordinal);
+        if (IsAgentTab(tab))
+        {
+            if (_agentWindows.TryGetValue((tab.Conn, tab.WindowId), out var mine))
+                return all.FirstOrDefault(w => (nint)w.Handle == mine && !w.Has(WindowFlags.OtherDesktop));
+            var guess = all.Where(w => Titled(w) && w.Has(WindowFlags.Minimized) && !agent.Contains((nint)w.Handle)).Take(2).ToList();
+            return guess.Count == 1 && !guess[0].Has(WindowFlags.OtherDesktop) ? guess[0] : null;
+        }
+        all = all.Where(w => !agent.Contains((nint)w.Handle)).ToList();
         if (all.Any(w => w.Has(WindowFlags.OtherDesktop) && tab.Title.Length > 0 && w.Title.StartsWith(tab.Title, StringComparison.Ordinal)))
             return null;
         var wins = all.Where(w => !w.Has(WindowFlags.OtherDesktop)).ToList();

@@ -4,7 +4,7 @@ const api = globalThis.browser ?? globalThis.chrome;
 const HOST = "com.uca.bridge";
 // The bridge protocol (BridgeDoctor.Protocol in UCA): bump both whenever this extension changes. The daemon asks an
 // older one to reload itself, so a Load-unpacked install picks up the files a UCA update put in its folder.
-const BRIDGE = 9;
+const BRIDGE = 10;
 const isFirefox = typeof globalThis.browser !== "undefined" && api.runtime.getURL("").startsWith("moz-extension:");
 let port = null;
 let tabsTimer = null;
@@ -56,8 +56,34 @@ async function onHostMessage(msg) {
   }
 }
 
+// P3.T10e: tabs UCA opens live in a browser window of its own, made minimized, so the user's tabs never switch and
+// nothing shows over their work; real input there restores it for the burst's moment (UCA minimizes it again). Its
+// id lives as long as this worker, which the native port keeps alive; a window the user closed is simply made again.
+let agentWin = null;
+api.windows.onRemoved.addListener((id) => { if (id === agentWin) agentWin = null; });
+
+// One open at a time: two at once would each make a window. known: the agent window the daemon remembers (this worker
+// forgot it: the extension reloaded), taken back while it still exists.
+let agentOpening = Promise.resolve();
+function openAgentTab(url, known) {
+  const run = agentOpening.then(async () => {
+    if (agentWin === null && typeof known === "number") agentWin = known;
+    if (agentWin !== null) {
+      try { await api.windows.get(agentWin); } catch { agentWin = null; }
+    }
+    if (agentWin !== null) return { tab: await api.tabs.create({ windowId: agentWin, url, active: true }), created: false };
+    const w = await api.windows.create({ url, state: "minimized", focused: false });
+    agentWin = w.id;
+    // Edge (156) makes it a normal window all the same, unfocused but over the user's: minimized at once (UCA checks too).
+    if (w.state !== "minimized") { try { await api.windows.update(w.id, { state: "minimized" }); } catch { /* UCA minimizes it */ } }
+    return { tab: w.tabs?.[0] ?? (await api.tabs.query({ windowId: w.id }))[0], created: true };
+  });
+  agentOpening = run.catch(() => {});
+  return run;
+}
+
 const tabInfo = (t) => ({ id: t.id, win: t.windowId, title: t.title ?? "", url: t.url ?? "", active: !!t.active,
-                          status: t.status ?? "", incognito: !!t.incognito });
+                          status: t.status ?? "", incognito: !!t.incognito, agent: t.windowId === agentWin });
 
 // Tab list is pushed (debounced) so the daemon can report changes without asking.
 function pushTabs() {
@@ -225,10 +251,15 @@ async function handle(method, p) {
       return (await api.tabs.query({})).map(tabInfo);
     case "tabs.activate": {
       const t = await api.tabs.update(p.tabId, { active: true });
-      await api.windows.update(t.windowId, { focused: true });
+      // The agent window is restored by UCA itself, which minimizes it again after the burst.
+      if (t.windowId !== agentWin) await api.windows.update(t.windowId, { focused: true });
       return tabInfo(t);
     }
     case "tabs.open": {
+      if (p.agent) {
+        const { tab, created } = await openAgentTab(p.url, p.agentWindow);
+        return { ...(p.wait === false ? tabInfo(tab) : await waitLoaded(tab.id, p.timeoutMs ?? 15000)), agent: true, created };
+      }
       const t = await api.tabs.create({ url: p.url, active: p.active ?? true });
       return p.wait === false ? tabInfo(t) : waitLoaded(t.id, p.timeoutMs ?? 15000);
     }

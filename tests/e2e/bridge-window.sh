@@ -129,4 +129,25 @@ echo "$PAY" | head -2
 grep -q 'submits its form through the button "Pay now"' <<<"$PAY" || fails+=("type 500\\n into the pay form was not refused")
 "$U" dev mcp observe "{\"target\":\"$TAB\",\"text\":true}" | grep -q 'paid' && fails+=("the pay form was submitted")
 
+# P3.T10e: a tab UCA opens lives in a browser window of its own, made minimized. Real input there (5 rounds) leaves
+# the other window's tab active and untouched, and the agent window minimized again. Both show a page of the same
+# title: the agent window is told apart by its handle, not by its title.
+OPEN="$("$U" dev mcp act "{\"action\":\"tab\",\"op\":\"open\",\"url\":\"http://127.0.0.1:$PORT/tests/web-fixtures/chat.html?agent\"}")"
+echo "$OPEN" | head -3
+AT="$(grep -E '^t[0-9]+ msedge .* agent$' <<<"$OPEN" | grep -oE '^t[0-9]+' | head -1)"
+AW="$("$U" dev mcp observe '{}' | grep -E '^w[0-9]+ app +"UCA chat fixture.*" msedge min' | grep -vE "^$W " | grep -oE '^w[0-9]+' | head -1)"
+if [ -z "$AT" ] || [ -z "$AW" ]; then fails+=("the agent tab ($AT) or its minimized window ($AW) is missing")
+else
+  for i in 1 2 3 4 5; do
+    R="$("$U" dev mcp act "{\"action\":\"type\",\"target\":\"$AT\",\"query\":{\"name\":\"Message\"},\"text\":\"round $i\\n\"}")"
+    grep -qE '^ok type .*via=dom\+enter' <<<"$R" || { echo "$R" | head -2; fails+=("round $i: type into the agent tab failed"); break; }
+    DESK="$("$U" dev mcp observe '{"tabs":true}')"
+    grep -qE "^$AW .* min" <<<"$DESK" || fails+=("round $i: the agent window $AW is not minimized again")
+    grep -qE "^$TAB .* active" <<<"$DESK" || fails+=("round $i: the other window's tab $TAB is no longer active")
+  done
+  AGT="$("$U" dev mcp observe "{\"target\":\"$AT\",\"text\":true}")"
+  for i in 1 2 3 4 5; do grep -q "sent (trusted): round $i" <<<"$AGT" || fails+=("the agent tab did not get round $i"); done
+  "$U" dev mcp observe "{\"target\":\"$TAB\",\"text\":true}" | grep -q 'round' && fails+=("keys of the agent's rounds reached the other window's page")
+fi
+
 if [ ${#fails[@]} -eq 0 ]; then echo "E2E WINDOW OK"; else printf 'E2E WINDOW FAIL: %s\n' "${fails[@]}"; fi

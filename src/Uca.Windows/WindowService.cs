@@ -669,6 +669,20 @@ public sealed class WindowService
 
     public static void Raise(nint h) => BringWindowToTop(h);
 
+    /// <summary>
+    /// Makes a window's own process see it as moved without changing what the user sees: Chromium recomputes whether
+    /// its window is covered on such events, not on a change of z-order made by another process. step 0: a frame
+    /// change in place; step 1: one pixel right and back (a maximized or minimized window is left alone).
+    /// </summary>
+    public static void Nudge(nint h, int step)
+    {
+        const uint SWP_FRAMECHANGED = 0x20;
+        if (step == 0) { SetWindowPos(h, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED); return; }
+        if (IsIconic(h) || IsZoomed(h) || !GetWindowRect(h, out var r)) return;
+        SetWindowPos(h, 0, r.Left + 1, r.Top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(h, 0, r.Left, r.Top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
     static bool WaitForeground(nint h, int ms)
     {
         var sw = Stopwatch.StartNew();

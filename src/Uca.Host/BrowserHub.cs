@@ -7,7 +7,10 @@ using Uca.Core;
 
 namespace Uca.Host;
 
-public sealed record TabInfo(string Ref, int TabId, int WindowId, string Browser, string Title, string Url, bool Active, string Status);
+/// <param name="Agent">In UCA's own browser window (P3.T10e), not one of the user's, as the extension knows it.</param>
+/// <param name="Conn">The browser connection it belongs to: window ids are per connection.</param>
+public sealed record TabInfo(string Ref, int TabId, int WindowId, string Browser, string Title, string Url, bool Active, string Status,
+    bool Agent = false, int Conn = 0);
 
 /// <summary>
 /// Browser side of the daemon. Each connected browser (extension → native host → this pipe) is one connection;
@@ -22,8 +25,12 @@ public sealed class BrowserHub
     /// <summary>How bridge.json names the daemon's start, so doctor can tell a live daemon's file from a dead one's.</summary>
     public static string Stamp(DateTime start) => start.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ");
 
+    static int _connSerial;
+
     sealed class Conn(Stream pipe)
     {
+        /// <summary>Tells two connected instances of one browser apart (their window ids overlap).</summary>
+        public readonly int Serial = Interlocked.Increment(ref _connSerial);
         public readonly Stream Pipe = pipe;
         public readonly SemaphoreSlim WriteLock = new(1, 1);
         public readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> Pending = new();
@@ -278,7 +285,7 @@ public sealed class BrowserHub
             {
                 int id = A.Int(t, "id") ?? -1;
                 list.Add(new TabInfo(RefFor(c, id), id, A.Int(t, "win") ?? 0, c.Browser, A.Str(t, "title") ?? "", A.Str(t, "url") ?? "",
-                    A.Bool(t, "active"), A.Str(t, "status") ?? ""));
+                    A.Bool(t, "active"), A.Str(t, "status") ?? "", A.Bool(t, "agent"), c.Serial));
             }
         }
         return list;
@@ -308,15 +315,29 @@ public sealed class BrowserHub
     public Task<JsonElement> Page(int tabRef, string op, object args, CancellationToken ct, int timeoutMs = 15000) =>
         TabCall(tabRef, "page", new { op, args }, timeoutMs, ct);
 
-    public async Task<TabInfo> Open(string url, string? browser, bool active, CancellationToken ct)
+    /// <summary>The browser a tab would open in (the named one, else the first connected).</summary>
+    public string? BrowserFor(string? browser)
+    {
+        lock (_lock) return _conns.FirstOrDefault(x => browser is null || x.Browser == browser)?.Browser;
+    }
+
+    /// <param name="agent">In UCA's own browser window (P3.T10e; an older extension opens a background tab instead).</param>
+    /// <param name="agentWindow">Per connection, the agent window UCA knows: one the extension forgot (reloaded) is used
+    /// again instead of a second one made.</param>
+    /// <returns>The tab, and whether this call made the agent window.</returns>
+    public async Task<(TabInfo Tab, bool Created)> Open(string url, string? browser, bool active, CancellationToken ct, bool agent = false,
+        Func<int, int?>? agentWindow = null)
     {
         Conn c;
         lock (_lock)
             c = _conns.FirstOrDefault(x => browser is null || x.Browser == browser)
                 ?? throw new UcaException(ErrorCodes.TargetNotFound, "no browser with the UCA extension is connected");
-        var r = await Call(c, "tabs.open", new { url, active }, 20000, ct);
+        var r = await Call(c, "tabs.open", new { url, active, agent, agentWindow = agentWindow?.Invoke(c.Serial) }, 20000, ct);
         int id = A.Int(r, "id") ?? -1;
-        lock (_lock) return new TabInfo(RefFor(c, id), id, A.Int(r, "win") ?? 0, c.Browser, A.Str(r, "title") ?? "", A.Str(r, "url") ?? url, active, A.Str(r, "status") ?? "");
+        bool inAgent = A.Bool(r, "agent");
+        lock (_lock)
+            return (new TabInfo(RefFor(c, id), id, A.Int(r, "win") ?? 0, c.Browser, A.Str(r, "title") ?? "", A.Str(r, "url") ?? url,
+                inAgent || active, A.Str(r, "status") ?? "", inAgent, c.Serial), A.Bool(r, "created"));
     }
 }
 
