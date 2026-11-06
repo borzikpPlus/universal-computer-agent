@@ -63,6 +63,11 @@ public sealed class UiaBudget(Func<long> clock)
 
     public PollSettings Settings { get; set; } = PollSettings.Defaults;
 
+    /// <summary>Battery saver is on (P2.T16): every duty cap is halved, so polling costs the apps and the battery half.</summary>
+    public bool Saver { get; set; }
+
+    double Duty(Bucket b) => Saver ? b.Duty / 2 : b.Duty;
+
     /// <summary>Records <paramref name="ms"/> of UIA work done on the process; urgent work spends at most what is left.</summary>
     public void Charge(long pid, AppClass cls, long ms, bool urgent = false)
     {
@@ -82,7 +87,7 @@ public sealed class UiaBudget(Func<long> clock)
         {
             if (!_buckets.TryGetValue(pid, out var b)) return 0;
             Refill(pid, null);
-            return b.Level >= 0 ? 0 : (long)Math.Ceiling(-b.Level / b.Duty);
+            return b.Level >= 0 ? 0 : (long)Math.Ceiling(-b.Level / Duty(b));
         }
     }
 
@@ -100,7 +105,7 @@ public sealed class UiaBudget(Func<long> clock)
         }
         if (cls is { } c) b.Duty = Settings.DutyFor(c);
         else if (b.Duty <= 0) b.Duty = Settings.Default;
-        b.Level = Math.Min(BurstMs, b.Level + (now - b.At) * b.Duty);
+        b.Level = Math.Min(BurstMs, b.Level + (now - b.At) * Duty(b));
         b.At = now;
         return b;
     }

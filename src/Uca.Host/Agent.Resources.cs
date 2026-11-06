@@ -68,6 +68,12 @@ public sealed partial class Agent
         {
             // Every 30 s: idle windows give their UI Automation element handles back (P2.T15).
             if (++_hookTicks % 30 == 0) Uia.ReleaseIdle();
+            // Every 10 s: battery saver halves the poll budgets and turns automatic OCR off (P2.T16).
+            if (_hookTicks % 10 == 1 && WindowService.BatterySaver() is var saver && saver != Uia.Budget.Saver)
+            {
+                Uia.Budget.Saver = saver;
+                Host.Log.Write(saver ? "battery saver on: poll budgets halved, automatic OCR off" : "battery saver off");
+            }
             var (mouse, keys) = Ui.HookCalls;
             bool blind = Ui.ForegroundElevated || !WindowService.OnInputDesktop();
             if (_hookWatch.Sample(Environment.TickCount64, WindowService.LastInputTick(), mouse + keys, blind) is { } change)

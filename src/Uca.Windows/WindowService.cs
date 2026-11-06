@@ -413,6 +413,13 @@ public sealed class WindowService
 
     public static bool ButtonsSwapped() => GetSystemMetrics(SM_SWAPBUTTON) != 0;
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct SYSTEM_POWER_STATUS { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
+    [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS s);
+
+    /// <summary>Windows' battery saver (energy saver) is on.</summary>
+    public static bool BatterySaver() => GetSystemPowerStatus(out var s) && s.SystemStatusFlag == 1;
+
     [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
     static long _notifAt = long.MinValue / 2; // never queried (MinValue itself would overflow the age check)
     static int _notif = (int)UserNotification.AcceptsNotifications;

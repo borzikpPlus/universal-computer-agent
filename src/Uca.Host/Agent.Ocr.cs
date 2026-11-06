@@ -36,6 +36,8 @@ public sealed partial class Agent
     {
         // A hung app would block PrintWindow; elevated ones are refused before this.
         if (info.Has(WindowFlags.Minimized) || Windows.IsHung(hwnd)) return null;
+        // Battery saver: no automatic OCR (capture with ocr still reads on request).
+        if (Uia.Budget.Saver) return null;
         // Most windows have no blind region: decided from the tree alone, before any z-order walk or pixels.
         var plan = Coverage.Find(root, info.Bounds);
         if (plan.Regions.Count == 0) return null;
