@@ -16,10 +16,15 @@ LOG="$PROFILE.server.log"
 BPID="" SPID=""
 
 cleanup() {
+  # Closed through its DevTools endpoint first: a killed Edge leaves an identity_helper.exe nobody can end.
+  if [ -n "$BPID" ] && node tests/e2e/cdp-close.mjs "$(cygpath -w "$PROFILE")" 2>/dev/null; then
+    for _ in $(seq 30); do kill -0 "$BPID" 2>/dev/null || break; sleep 0.1; done
+  fi
   [ -n "$BPID" ] && kill "$BPID" 2>/dev/null
   [ -n "$SPID" ] && kill "$SPID" 2>/dev/null
   # Edge's helper processes of this profile, if any outlived the browser process.
-  powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { \$_.CommandLine -match '$(basename "$PROFILE")' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" 2>/dev/null
+  # (WMI Terminate: Stop-Process cannot end identity_helper.exe.)
+  powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -in @('msedge.exe','identity_helper.exe') -and \$_.CommandLine -match '$(basename "$PROFILE")' } | ForEach-Object { [void](Invoke-CimMethod -InputObject \$_ -MethodName Terminate) }" 2>/dev/null
   sleep 1
   rm -rf "$PROFILE" "$LOG"
 }
@@ -31,7 +36,10 @@ for _ in $(seq 50); do PORT="$(grep -oE 'port [0-9]+' "$LOG" | grep -oE '[0-9]+'
 [ -n "${PORT:-}" ] || { echo "E2E BRIDGE FAIL: no fixture server"; exit 1; }
 BASE="http://127.0.0.1:$PORT/tests/web-fixtures"
 
-"$EDGE" --headless=new --user-data-dir="$(cygpath -w "$PROFILE")" --no-first-run --no-default-browser-check --disable-gpu \
+# No background services; closed through DevTools at the end (cleanup).
+"$EDGE" --headless=new --remote-debugging-port=0 --user-data-dir="$(cygpath -w "$PROFILE")" --no-first-run --no-default-browser-check --disable-gpu \
+  --disable-background-networking --disable-sync --disable-component-update --no-service-autorun \
+  --disable-features=msEdgeSignInPromo,msImplicitSignin,msWebAppDomainScopedIdentity \
   --load-extension="$EXT" --disable-extensions-except="$EXT" about:blank >/dev/null 2>&1 & BPID=$!
 fails=()
 for _ in $(seq 30); do "$U" doctor 2>/dev/null | grep -q '^msedge: connected$' && break; sleep 0.5; done
