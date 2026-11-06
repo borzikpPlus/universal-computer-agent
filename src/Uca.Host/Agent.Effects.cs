@@ -11,7 +11,7 @@ namespace Uca.Host;
 /// </summary>
 public sealed partial class Agent
 {
-    const int EffectLines = 30, NewWindowLines = 40;
+    const int EffectLines = 30, NewWindowLines = 40, NewMenuLines = 20;
 
     static TreeOptions CacheOptions(WindowInfo w) => new(MaxItems: 2000, Viewport: w.Bounds, Collapse: false);
 
@@ -36,12 +36,14 @@ public sealed partial class Agent
         if (s.Seen is { } seen)
         {
             // New to this session, or shown from the tray (w5 hidden -> shown): its elements are the evidence either way.
-            foreach (var w in Windows.List().Where(w => !(seen.TryGetValue(w.Handle, out var p) && !p.Has(WindowFlags.Hidden)) && w.Kind is "dialog" or "app" && !w.Has(WindowFlags.Elevated)).Take(2))
+            // A menu or popup the action opened (a dropdown, a context menu) too: its items are what the agent picks next.
+            foreach (var w in Windows.List().Where(w => !(seen.TryGetValue(w.Handle, out var p) && !p.Has(WindowFlags.Hidden)) && w.Kind is "dialog" or "app" or "menu" or "popup" && !w.Has(WindowFlags.Elevated)).Take(2))
             {
                 var root = Uia.SnapshotSettled((nint)w.Handle, w.ClassName, w.Bounds);
                 RememberWindow(s, (nint)w.Handle, root, w);
                 sb.Append(Format.Window(w)).Append(" (new)\n");
-                if (Format.Tree(root, new TreeOptions(MaxItems: NewWindowLines, Viewport: w.Bounds)).Text is { Length: > 0 } tree)
+                int lines = w.Kind is "menu" or "popup" ? NewMenuLines : NewWindowLines;
+                if (Format.Tree(root, new TreeOptions(MaxItems: lines, Viewport: w.Bounds)).Text is { Length: > 0 } tree)
                     sb.Append(Format.Untrusted("ui", tree));
                 if ((nint)w.Handle == hwnd) hwnd = 0;
             }
