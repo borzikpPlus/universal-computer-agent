@@ -219,13 +219,41 @@ public sealed class CaptureService
     public static void ReturnPixels(byte[] px) => Pix.Give(px);
 
     /// <summary>Both engines' reads merged by <see cref="OcrMerge"/> (columns split, ru vs en per line).</summary>
-    List<OcrLine> Recognize(SoftwareBitmap sb, Rect source)
+    List<OcrLine> Recognize(SoftwareBitmap sb, Rect source) => RecognizeTimed(sb, source, parallel: false).Lines;
+
+    (List<OcrLine> Lines, double RuMs, double EnMs) RecognizeTimed(SoftwareBitmap sb, Rect source, bool parallel)
     {
-        var merged = OcrMerge.Merge(Lines(Run(_ocrRu, sb)), Lines(Run(_ocrEn, sb)));
+        OcrResult? ru, en;
+        double ruMs, enMs;
+        if (parallel)
+        {
+            var t = System.Diagnostics.Stopwatch.StartNew();
+            var a = Task.Run(() => Run(_ocrRu, sb));
+            var b = Task.Run(() => Run(_ocrEn, sb));
+            Task.WaitAll(a, b);
+            (ru, en, ruMs, enMs) = (a.Result, b.Result, t.Elapsed.TotalMilliseconds, t.Elapsed.TotalMilliseconds);
+        }
+        else
+        {
+            var t = System.Diagnostics.Stopwatch.StartNew();
+            ru = Run(_ocrRu, sb);
+            ruMs = t.Elapsed.TotalMilliseconds;
+            t.Restart();
+            en = Run(_ocrEn, sb);
+            enMs = t.Elapsed.TotalMilliseconds;
+        }
+        var merged = OcrMerge.Merge(Lines(ru), Lines(en));
         var result = new List<OcrLine>(merged.Count);
         foreach (var (text, box) in merged)
             result.Add(new OcrLine(result.Count + 1, text, new Rect(source.X + box.X, source.Y + box.Y, box.W, box.H)));
-        return result;
+        return (result, ruMs, enMs);
+    }
+
+    /// <summary>S19 (`uca bench ocr`): one recognition of a bitmap, the two engines one after the other or at once.</summary>
+    public (List<OcrLine> Lines, double RuMs, double EnMs) RecognizeBench(Bitmap bmp, Rect source, bool parallel)
+    {
+        using var sb = ToSoftwareBitmap(bmp);
+        return RecognizeTimed(sb, source, parallel);
     }
 
     static List<OcrRead> Lines(OcrResult? r)

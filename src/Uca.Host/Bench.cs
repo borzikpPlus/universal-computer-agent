@@ -18,6 +18,7 @@ static class Bench
     {
         Console.OutputEncoding = Encoding.UTF8;
         if (args.FirstOrDefault() == "gc") return Gc();
+        if (args.FirstOrDefault() == "ocr") return OcrConcurrency();
         var sb = new StringBuilder();
         var inv = CultureInfo.InvariantCulture;
         sb.Append("# UCA bench ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm")).Append('\n');
@@ -148,6 +149,56 @@ static class Bench
         }
         Console.Out.Write("goal: <= 1 MB of large-object heap per capture and per OCR\n");
         return worst <= 1 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// `uca bench ocr` (spike S19), offline: a synthetic 1920x1200 frame of mixed ru/en text, recognized 20 times with
+    /// the ru and en engines one after the other and 20 times at once. GO for running them at once when its wall time
+    /// is at most 0.65x the sequential one and the merged output is identical.
+    /// </summary>
+    static int OcrConcurrency()
+    {
+        var capture = new CaptureService();
+        using var bmp = new System.Drawing.Bitmap(1920, 1200, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        using (var font = new System.Drawing.Font("Segoe UI", 13))
+        {
+            g.Clear(System.Drawing.Color.White);
+            for (int y = 10, i = 0; y < 1160; y += 36, i++)
+                g.DrawString(i % 2 == 0 ? $"Сообщение {i}: привет, как дела? Встреча в 10:30" : $"Message {i}: Open file, Save as, Settings",
+                    font, System.Drawing.Brushes.Black, 20 + i % 3 * 300, y);
+        }
+        var src = new Rect(0, 0, bmp.Width, bmp.Height);
+        capture.RecognizeBench(bmp, src, parallel: false); // warm-up: both engines loaded
+        capture.RecognizeBench(bmp, src, parallel: true);
+        const int n = 20;
+        var results = new Dictionary<bool, (double Wall, double Cpu, double Ru, double En, string Output)>();
+        foreach (var parallel in new[] { false, true })
+        {
+            var proc = System.Diagnostics.Process.GetCurrentProcess();
+            var cpu0 = proc.TotalProcessorTime;
+            var sw = Stopwatch.StartNew();
+            double ru = 0, en = 0;
+            string output = "";
+            for (int i = 0; i < n; i++)
+            {
+                var (lines, r, e) = capture.RecognizeBench(bmp, src, parallel);
+                ru += r;
+                en += e;
+                output = string.Join("\n", lines.Select(l => $"{l.Text}@{l.Bounds}"));
+            }
+            proc.Refresh();
+            results[parallel] = (sw.Elapsed.TotalMilliseconds / n, (proc.TotalProcessorTime - cpu0).TotalMilliseconds / n, ru / n, en / n, output);
+        }
+        var (seq, par) = (results[false], results[true]);
+        bool same = seq.Output == par.Output;
+        double ratio = par.Wall / seq.Wall;
+        Console.Out.Write(string.Create(CultureInfo.InvariantCulture,
+            $"sequential: wall {seq.Wall:0} ms, CPU {seq.Cpu:0} ms (ru {seq.Ru:0} ms, en {seq.En:0} ms)\n" +
+            $"at once:    wall {par.Wall:0} ms, CPU {par.Cpu:0} ms\n" +
+            $"ratio {ratio:0.00} (GO needs <= 0.65), merged output {(same ? "identical" : "DIFFERENT")} ({seq.Output.Split('\n').Length} lines)\n" +
+            $"S19: {(ratio <= 0.65 && same ? "GO" : "NO-GO")}\n"));
+        return ratio <= 0.65 && same ? 0 : 1;
     }
 
     /// <summary>The runtime's GCAllocationTick events, summed for large-object allocations.</summary>
