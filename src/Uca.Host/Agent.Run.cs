@@ -51,7 +51,13 @@ public sealed partial class Agent
         // One plan holds UCA for everyone: it gets 10 minutes in total, however its waits and retries add up.
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(MaxPlanMs);
-        try { stopped = !await ExecSteps(s, steps, rc, "", 0, progress, limit.Token); }
+        try
+        {
+            stopped = !await ExecSteps(s, steps, rc, "", 0, progress, limit.Token);
+            // Which steps never ran, so the agent replans from there instead of guessing (P1.T8).
+            if (stopped && rc.FailedAt is { } at && int.TryParse(at.Split('.')[0], out var top) && top < steps.Count)
+                rc.Out.Append(top + 1 == steps.Count ? $"not executed: step {steps.Count}\n" : $"not executed: steps {top + 1}-{steps.Count}\n");
+        }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             rc.Out.Append($"TIMEOUT: the plan ran longer than {MaxPlanMs / 60_000} min; the rest was not run\n");
