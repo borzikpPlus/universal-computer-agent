@@ -497,16 +497,22 @@ public sealed partial class Agent
                 Quietly(() => Uia.Select(e));
                 return ("uia", "");
             case "invoke" when e is not null:
-                return (Quietly(() => Uia.Invoke(e)) ? "invoke" : "invoke(pending)", "");
+                return Invoked(t, Quietly(() => Uia.Invoke(e)));
             case "click" when e is not null && patterns && n!.Has(ElementFlags.CanInvoke)
                                 && (method == "pattern" || n.Role is "button" or "menuitem" or "link" or "split"):
-                return (Quietly(() => Uia.Invoke(e)) ? "invoke" : "invoke(pending)", "");
+                return Invoked(t, Quietly(() => Uia.Invoke(e)));
             case "click" when e is not null && patterns && n!.Has(ElementFlags.CanToggle) && n.Role is "check" or "radio":
                 Quietly(() => Uia.Toggle(e));
                 return ("toggle", " " + StateOf(t));
             case "click" when e is not null && patterns && n!.Has(ElementFlags.CanSelect) && n.Role is "tabitem" or "radio":
                 Quietly(() => Uia.Select(e));
                 return ("select", "");
+            // MSAA-only controls (no Invoke/Toggle through UI Automation): their default action is a press for these
+            // roles; for others (a file item: Open) it would not be a click.
+            case "click" when e is not null && patterns && n!.Role is "button" or "menuitem" or "link" or "split" or "check" or "radio"
+                               && !n.Has(ElementFlags.CanInvoke) && !n.Has(ElementFlags.CanToggle) && Uia.DefaultAction(e) is not null:
+                Quietly(() => Uia.DoDefaultAction(e));
+                return ("msaa", "");
             case "click" or "focus" when e is not null && patterns && IsField(n!):
                 // A text field needs no real click: Resolve remembered it; type/key with no target go there.
                 return ("field", " (type/key without target go into it in the background)");
@@ -735,6 +741,18 @@ public sealed partial class Agent
     }
 
     static string Squash(string s) => string.Join(' ', s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+
+    /// <summary>
+    /// An Invoke that did not return in time is never retried (it may have run: a second one would act twice). When the
+    /// target is now blocked by a dialog of its own, the click worked and opened it: said so, instead of "pending".
+    /// </summary>
+    (string Via, string Extra) Invoked(Target t, bool returned)
+    {
+        if (returned) return ("invoke", "");
+        if (t.Window is { } w && Windows.List().FirstOrDefault(x => x.OwnerId == w.Id && x.Kind == "dialog") is { } dlg)
+            return ("invoke", $" (clicked; dialog open: {dlg.Id} \"{Format.Fence(Format.Clip(dlg.Title, 40))}\")");
+        return ("invoke(pending)", "");
+    }
 
     string StateOf(Target t)
     {

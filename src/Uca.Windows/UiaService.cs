@@ -689,6 +689,24 @@ public sealed class UiaService
         catch (Exception uiaEx) when (IsUia(uiaEx)) { return null; }
     }
 
+    const int Pat_LegacyIAccessible = 10018;
+
+    /// <summary>The MSAA default action's verb (localized: "Press", "Нажать"), or null without one.</summary>
+    public string? DefaultAction(Entry e)
+    {
+        if (e.Node.Src == ElementSource.Ocr) return null;
+        try
+        {
+            return e.El.GetCurrentPattern(Pat_LegacyIAccessible) is IUIAutomationLegacyIAccessiblePattern p
+                && p.CurrentDefaultAction is { Length: > 0 } verb ? verb : null;
+        }
+        catch (Exception ex) when (IsUia(ex)) { return null; }
+    }
+
+    /// <summary>IAccessible::accDoDefaultAction through the MSAA bridge: a press without the mouse.</summary>
+    public void DoDefaultAction(Entry e) =>
+        Do(e, () => Pattern<IUIAutomationLegacyIAccessiblePattern>(e, Pat_LegacyIAccessible).DoDefaultAction(), "default action");
+
     public void Toggle(Entry e) => Do(e, () => Pattern<IUIAutomationTogglePattern>(e, Pat_Toggle).Toggle(), "toggle");
     public void Expand(Entry e) => Do(e, () => Pattern<IUIAutomationExpandCollapsePattern>(e, Pat_ExpandCollapse).Expand(), "expand");
     public void Collapse(Entry e) => Do(e, () => Pattern<IUIAutomationExpandCollapsePattern>(e, Pat_ExpandCollapse).Collapse(), "collapse");
