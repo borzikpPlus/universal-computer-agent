@@ -481,11 +481,34 @@ public sealed class WindowService
         return path;
     }
 
+    readonly List<nint> _restored = [];
+
+    /// <summary>Windows activation restored from minimized since the last call (a burst's wrap-up puts them back).</summary>
+    public List<nint> TakeRestored()
+    {
+        lock (_restored)
+        {
+            var l = new List<nint>(_restored);
+            _restored.Clear();
+            return l;
+        }
+    }
+
+    /// <summary>Back to the taskbar without taking the focus: a window UCA restored only to act on it.</summary>
+    public static void Reminimize(nint h)
+    {
+        if (!IsIconic(h) && IsWindowVisible(h)) ShowWindow(h, SW_SHOWMINNOACTIVE);
+    }
+
     ActivationPath ActivateCore(nint h, InputService input)
     {
         // UCA's hidden windows must never be restored or brought up (one taken for the user's would sit invisible in front).
         if (IsOwn(h)) return ActivationPath.Fail;
-        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        if (IsIconic(h))
+        {
+            ShowWindow(h, SW_RESTORE);
+            lock (_restored) if (!_restored.Contains(h)) _restored.Add(h);
+        }
         if (IsForeground(h)) return ActivationPath.None;
         var (plain, alt) = ActivationPlan.Choose(input.OwnsLastInput, ModifierDown());
         if (plain)
