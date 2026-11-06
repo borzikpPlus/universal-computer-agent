@@ -144,6 +144,9 @@ public static partial class Format
     static readonly HashSet<string> StrongInteractive =
         ["button", "check", "radio", "edit", "combo", "link", "menuitem", "split", "slider", "spinner", "tabitem"];
 
+    /// <summary>A control a user would operate (a menu item, a button, a field), or one that toggles.</summary>
+    public static bool IsInteractive(ElementNode n) => StrongInteractive.Contains(n.Role) || n.Has(ElementFlags.CanToggle);
+
     static bool IsActionable(ElementNode n)
     {
         if (Roles.Interactive.Contains(n.Role)) return true;

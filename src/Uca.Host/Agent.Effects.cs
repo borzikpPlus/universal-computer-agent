@@ -45,6 +45,10 @@ public sealed partial class Agent
                 int lines = w.Kind is "menu" or "popup" ? NewMenuLines : NewWindowLines;
                 if (Format.Tree(root, new TreeOptions(MaxItems: lines, Viewport: w.Bounds)).Text is { Length: > 0 } tree)
                     sb.Append(Format.Untrusted("ui", tree));
+                // A popup host with nothing of its own (WinUI/XAML flyouts: Notepad's menus): the items live in its
+                // owner's tree, at the popup's place. Shown as the owner's refs.
+                else if (w.Kind is "menu" or "popup" && OwnerItems(s, w) is { Length: > 0 } items)
+                    sb.Append(items);
                 if ((nint)w.Handle == hwnd) hwnd = 0;
             }
         }
@@ -57,6 +61,32 @@ public sealed partial class Agent
             if (d.Length > 0) sb.Append(info.Id).Append(" changed:\n").Append(Format.Untrusted("ui", d));
         }
         return sb.ToString();
+    }
+
+    /// <summary>The owner's interactive elements inside a popup's bounds, labelled with the owner's id; "" without.</summary>
+    string OwnerItems(Session s, WindowInfo popup)
+    {
+        if (popup.OwnerId is not { } oid) return "";
+        nint owner;
+        try { owner = Windows.HandleOf(oid); }
+        catch (UcaException) { return ""; }
+        if (Windows.Describe(owner) is not { } info || info.Has(WindowFlags.Minimized)) return "";
+        // The popup may stick out of its owner: read over both, or its edge items are cut off.
+        var b = info.Bounds;
+        int x0 = Math.Min(b.X, popup.Bounds.X), y0 = Math.Min(b.Y, popup.Bounds.Y);
+        var view = new Rect(x0, y0, Math.Max(b.Right, popup.Bounds.Right) - x0, Math.Max(b.Bottom, popup.Bounds.Bottom) - y0);
+        var root = Uia.SnapshotAuto(owner, view);
+        RememberWindow(s, owner, root, info);
+        var lines = new StringBuilder();
+        int n = 0;
+        foreach (var e in root.Descendants())
+        {
+            if (n >= NewMenuLines) break;
+            if (e.Bounds.IsEmpty || !popup.Bounds.Contains(e.Bounds) || e.Name.Length == 0 || !Format.IsInteractive(e)) continue;
+            lines.Append(Format.ElementLine(e)).Append('\n');
+            n++;
+        }
+        return n == 0 ? "" : $" items (refs of {info.Id}):\n" + Format.Untrusted("ui", lines.ToString());
     }
 
     async Task<string> TabEffects(Session s, int tab, CancellationToken ct)
