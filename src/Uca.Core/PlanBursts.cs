@@ -104,23 +104,36 @@ public static partial class PlanSteps
         "type", "set_value", "key", "scroll", "drag",
     ];
 
+    /// <summary>Keys the plan runner handles before it looks at an action: such a step is a wait, sleep, branch, loop or read.</summary>
+    static readonly string[] OtherKinds = ["wait", "sleepMs", "if", "retry", "foreach", "read", "set"];
+
     /// <summary>
-    /// An input act on a window: a literal action of those that take the real mouse or keyboard for a moment. Not a read,
-    /// a wait, a sleep, a branch or loop, a launch, a window op, focus, navigate or eval, nor a browser tab target
-    /// (tN: its DOM path can take seconds). Unknown or ${var} actions count as not joining.
+    /// An input act on a window it names by ref, or on the session's window: a literal action of those that take the real
+    /// mouse or keyboard for a moment. Its target must be found at once while the burst holds the user's input, so not a
+    /// query or window selector (a search can take seconds), a capture or OCR ref, a browser tab (its DOM path), nor a
+    /// ${var}; and not a read, wait, sleep, branch or loop, launch, window op, focus, navigate or eval.
     /// </summary>
     public static bool MayJoin(JsonElement step)
     {
         if (step.ValueKind != JsonValueKind.Object || !step.TryGetProperty("action", out var a) || a.ValueKind != JsonValueKind.String
             || !Input.Contains(a.GetString()!))
             return false;
-        return !step.TryGetProperty("target", out var t) || t.ValueKind != JsonValueKind.String || !TabOrVar().IsMatch(t.GetString()!);
+        foreach (var k in OtherKinds)
+            if (step.TryGetProperty(k, out _)) return false;
+        if (step.TryGetProperty("query", out _) || step.TryGetProperty("window", out _)) return false;
+        if (!step.TryGetProperty("target", out var t) || t.ValueKind == JsonValueKind.Null) return true;
+        return t.ValueKind == JsonValueKind.String && WindowRef().IsMatch(t.GetString()!);
     }
+
+    /// <summary>The window ref a step that may join names ("w5" of "w5.e3"), null when it names none (the session's window).</summary>
+    public static string? WindowOf(JsonElement step) =>
+        step.ValueKind == JsonValueKind.Object && step.TryGetProperty("target", out var t) && t.ValueKind == JsonValueKind.String
+        && WindowRef().Match(t.GetString()!) is { Success: true } m ? m.Groups[1].Value : null;
 
     /// <summary>A step keeps its burst open for the next one only when that one may join and the step waits for nothing itself.</summary>
     public static bool KeepsFor(JsonElement step, JsonElement? next) =>
         next is { } n && MayJoin(n) && !(step.ValueKind == JsonValueKind.Object && step.TryGetProperty("expect", out var e) && e.ValueKind != JsonValueKind.Null);
 
-    [GeneratedRegex(@"^\s*t\d|\$\{")]
-    private static partial Regex TabOrVar();
+    [GeneratedRegex(@"^(w\d+)(\.e\d+)?$")]
+    private static partial Regex WindowRef();
 }

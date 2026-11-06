@@ -136,6 +136,9 @@ public sealed partial class Agent
         finally
         {
             _recheck = null;
+            // An act that reached no burst of its own (a pattern call, a field) keeps the plan's open only for a next step
+            // that joins it there (P2.T19).
+            if (Plan.Current is not null && !KeepFor(_stepPid)) ClosePlan(null);
             (_stepWindow, _stepPid) = (0, 0);
             Input.EndAction();
             Ui.Recent.Add(new(DateTime.Now, action, app, title, Ok: failed is null, Code: failed));

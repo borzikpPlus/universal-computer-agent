@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Uca.Core;
 using Uca.Windows;
 
@@ -94,8 +95,14 @@ public sealed partial class Agent
         // Inside a burst (navigate's address bar) the shield, the pin and the give-back are the burst's: a second shield
         // would drop its held keys and end it early, a give-back would hand the user's window the burst's keys.
         if (_inBody > 0) return body();
-        // A burst a plan's last step left open is not this action's: it wraps up first (P2.T19).
-        if (Plan.Current is not null) ClosePlan(null);
+        if (Plan.Current is not null)
+        {
+            // A pattern call in the app the plan's burst is in runs inside it: a menu the step before opened stays open for
+            // it (P2.T19). Any other is not this burst's: it wraps up first, and an Esc the user pressed meanwhile stops here.
+            if (Plan.TryJoin(_stepPid, mergeable: true, keyboard: true, PlanFacts()) != PlanBursts<BurstScope>.Join.No)
+                return InBurstQuietly(body);
+            if (_userStopped) throw new UcaException(ErrorCodes.PausedByUser, "the user pressed Esc; action not started. Wait for the user or ask them.");
+        }
         EnterFocus();
         try { return QuietlyCore(body); }
         finally
@@ -166,8 +173,38 @@ public sealed partial class Agent
     PlanBursts<BurstScope>? _planBursts;
     /// <summary>P2.T19: the burst a plan keeps open across its steps in one app (see <see cref="PlanBursts{T}"/>).</summary>
     PlanBursts<BurstScope> Plan => _planBursts ??= new(CloseKept);
-    /// <summary>Set by the plan for one act step: its burst may stay open, the next step being one that may join it.</summary>
-    bool _keepForNext;
+    /// <summary>Set by the plan for one act step: the next step, one that may join its burst (P2.T19).</summary>
+    JsonElement? _keepForNext;
+    Session? _keepSession;
+
+    /// <summary>
+    /// Whether the running step's burst stays open: the next step may join it and works in the same app, its window
+    /// found from its ref (or the session's window) without any UI Automation call.
+    /// </summary>
+    bool KeepFor(int pid)
+    {
+        if (pid == 0 || _keepForNext is not { } next || _keepSession is not { } s) return false;
+        try
+        {
+            nint h = PlanSteps.WindowOf(next) is { } wref ? Windows.HandleOf(wref) : s.LastWindow != 0 ? SessionWindowOrZero(s) : 0;
+            return h != 0 && Windows.Describe(h)?.Pid == pid;
+        }
+        catch (UcaException) { return false; } // a ref that is gone: that step fails on its own, outside this burst
+    }
+
+    /// <summary>A background pattern call inside the plan's open burst: its shield, pin and give-back are the burst's.</summary>
+    T InBurstQuietly<T>(Func<T> body)
+    {
+        _inBody++;
+        Ui.PatternCallBegin();
+        try { return body(); }
+        finally
+        {
+            Ui.PatternCallEnd();
+            if (Ui.TakeUnattributed() is var n and > 0) Journal.Write(new() { ["kind"] = "unattributed", ["events"] = n, ["during"] = "pattern" });
+            _inBody--;
+        }
+    }
     /// <summary>A burst's body runs (its own or a joined step's): background actions in it are the burst's.</summary>
     int _inBody;
     /// <summary>The window and app the running act step works on (set by ActCore; 0 for browser tab actions): what a plan burst joins by.</summary>
@@ -197,7 +234,7 @@ public sealed partial class Agent
             finally { _inBody--; }
             // The agent showed this window on purpose (window activate, focus, tab activate): the one to keep from now on.
             if (keepFocus && WindowService.Foreground() is var shown and not 0) Ui.Focus.Reset(shown);
-            kept = _keepForNext && Plan.Keep(b, _stepPid, merge, b.ShieldStart);
+            kept = merge && KeepFor(_stepPid) && Plan.Keep(b, _stepPid, merge, b.ShieldStart);
             return result;
         }
         finally { if (!kept) CloseBurst(b); }
@@ -234,7 +271,7 @@ public sealed partial class Agent
         if (Ledger.Value is { } c) c.Merged++;
         Plan.Current!.Steps++;
         Input.BeginAction();
-        bool keep = _keepForNext;
+        bool keep = KeepFor(_stepPid);
         try
         {
             _inBody++;

@@ -269,13 +269,18 @@ public class PlanBurstsTests
     [InlineData("""{"action":"right_click","target":"w5.e3"}""")]
     [InlineData("""{"action":"type","text":"hi"}""")]
     [InlineData("""{"action":"key","keys":"Down Enter","target":"w5"}""")]
-    [InlineData("""{"action":"click","window":{"process":"notepad"},"query":{"role":"menuitem","name":"Файл"}}""")]
-    [InlineData("""{"action":"click","target":"c7","at":[10,20]}""")]
+    [InlineData("""{"action":"click","target":"w5","at":[10,20]}""")]
     [InlineData("""{"action":"click","target":"w5.e3","expect":{"exists":{"role":"menu"}}}""")] // it may join; it only keeps nothing open after
     public void InputActsOnAWindowMayJoin(string step) => Assert.True(PlanSteps.MayJoin(J(step)));
 
     [Theory]
     [InlineData("""{"action":"click","target":"t3.e5"}""")]  // a tab: its DOM path can take seconds
+    [InlineData("""{"action":"click","window":{"process":"notepad"},"query":{"role":"menuitem","name":"Файл"}}""")] // a search
+    [InlineData("""{"action":"click","query":{"role":"button","name":"Send"}}""")]
+    [InlineData("""{"action":"click","target":"c7","at":[10,20]}""")]   // a capture: OCR is checked first
+    [InlineData("""{"action":"click","target":"c7.o3"}""")]
+    [InlineData("""{"action":"click","target":"w3.e5","sleepMs":5000}""")] // the runner sleeps first
+    [InlineData("""{"action":"click","target":"w3.e5","wait":{"exists":{"role":"menu"}}}""")]
     [InlineData("""{"action":"type","target":" t3","text":"x"}""")]
     [InlineData("""{"action":"launch","app":"notepad"}""")]
     [InlineData("""{"action":"window","target":"w5","op":"minimize"}""")]
@@ -291,6 +296,12 @@ public class PlanBurstsTests
     [InlineData("""{"retry":2,"steps":[{"action":"click","target":"w5.e3"}]}""")]
     [InlineData("""{"set":{"a":"b"}}""")]
     public void EverythingElseMayNot(string step) => Assert.False(PlanSteps.MayJoin(J(step)));
+
+    [Theory]
+    [InlineData("""{"action":"click","target":"w5.e3"}""", "w5")]
+    [InlineData("""{"action":"key","target":"w12","keys":"Enter"}""", "w12")]
+    [InlineData("""{"action":"type","text":"x"}""", null)]
+    public void WindowOfTheNextStep(string step, string? win) => Assert.Equal(win, PlanSteps.WindowOf(J(step)));
 
     [Fact]
     public void KeepsOnlyForAJoiningNextStepAndWithoutAnExpect()

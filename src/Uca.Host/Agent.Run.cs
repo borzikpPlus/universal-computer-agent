@@ -125,14 +125,15 @@ public sealed partial class Agent
             }
             try
             {
+                var st = Substitute(steps[i], rc.Vars);
+                // An open burst ends before any step that may not join it, and once it is 2 s old or should stop (P2.T19).
+                // First: an Esc during it is known (its wrap-up says so) before the check below.
+                Plan.BeforeStep(closes: !PlanSteps.MayJoin(st), PlanFacts());
                 if (_userStopped)
                     throw new UcaException(ErrorCodes.PausedByUser, "the user pressed Esc during an earlier step; the rest of the plan was not run");
                 if (Ui.ControlDisabled)
                     throw new UcaException(ErrorCodes.Disabled, "the user disabled computer control (tray / Ctrl+Alt+Esc); ask them to re-enable");
                 if (depth == 0) rc.TopRan = true;
-                var st = Substitute(steps[i], rc.Vars);
-                // An open burst ends before any step that may not join it, and once it is 2 s old or should stop (P2.T19).
-                Plan.BeforeStep(closes: !PlanSteps.MayJoin(st), PlanFacts());
                 if (A.Obj(st, "wait") is { } cond)
                 {
                     var w0 = Stopwatch.StartNew();
@@ -197,14 +198,15 @@ public sealed partial class Agent
                 else
                 {
                     // Its burst may stay open only for a next step that joins it, and when it waits for nothing itself (P2.T19).
-                    _keepForNext = PlanSteps.KeepsFor(st, i + 1 < steps.Count ? steps[i + 1] : null);
+                    bool keeps = PlanSteps.KeepsFor(st, i + 1 < steps.Count ? steps[i + 1] : null);
+                    (_keepForNext, _keepSession) = (keeps ? steps[i + 1] : null, keeps ? s : null);
                     try
                     {
                         rc.Out.Append(no).Append(' ')
                             .Append(await ActCore(s, st, leaseHeld: true, ct, (t, risk) => Note(rc, at, raw, t.Window, (t.Picked ?? t.Element)?.Node, risk), noView: rc.InRetry))
                             .Append('\n');
                     }
-                    finally { _keepForNext = false; }
+                    finally { (_keepForNext, _keepSession) = (null, null); }
                 }
                 rc.Ok++;
             }
@@ -243,7 +245,8 @@ public sealed partial class Agent
         try { Plan.Close(); }
         catch (Exception ex)
         {
-            if (ex is not UcaException) Host.Log.Error(ex, "plan burst wrap-up");
+            if (ex is UcaException u0) Host.Log.Write($"plan burst wrap-up: {u0.Code} {u0.Message}");
+            else Host.Log.Error(ex, "plan burst wrap-up");
             report?.Append("burst wrap-up: ").Append(ex is UcaException u ? $"{u.Code}: {u.Message}" : ex.GetType().Name).Append('\n');
         }
     }
