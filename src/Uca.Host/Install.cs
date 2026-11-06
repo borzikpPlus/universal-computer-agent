@@ -17,7 +17,7 @@ static class Install
     const string HostName = "com.uca.bridge";
     const string FirefoxId = "uca@local";
 
-    static readonly string[] HostKeys =
+    internal static readonly string[] HostKeys =
     [
         @"Software\Mozilla\NativeMessagingHosts\" + HostName,
         @"Software\Google\Chrome\NativeMessagingHosts\" + HostName,
@@ -90,11 +90,14 @@ static class Install
 
         Console.WriteLine($"""
 
-            Browser extension (one-time):
+            Browser extension (one-time; optional: browsers also work without it, slower):
               Chrome/Edge/Brave: open chrome://extensions (edge://extensions), enable Developer mode,
                                  "Load unpacked" → {ext}
+                                 It stays across browser restarts and reloads itself after later UCA updates
+                                 (one loaded before this version needs one manual reload: ⟳ on its card).
               Firefox:           about:debugging#/runtime/this-firefox → "Load Temporary Add-on…" → {Path.Combine(ext, "manifest.json")}
                                  (temporary until Firefox restarts; a permanent install needs a Mozilla-signed XPI)
+              Check it any time:  uca doctor
             """);
         Pause(own);
         return ok ? 0 : 1;
@@ -164,7 +167,7 @@ static class Install
     }
 
     /// <summary>Chromium derives an unpacked extension's id from its public key: sha256 → first 16 bytes → 'a'..'p'.</summary>
-    static string ChromiumId(string manifestPath)
+    internal static string ChromiumId(string manifestPath)
     {
         using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath));
         var der = Convert.FromBase64String(doc.RootElement.GetProperty("key").GetString()!);

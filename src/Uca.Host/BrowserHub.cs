@@ -16,6 +16,11 @@ public sealed record TabInfo(string Ref, int TabId, int WindowId, string Browser
 public sealed class BrowserHub
 {
     public static readonly string PipeName = Paths.Pipe + "-br";
+    /// <summary>The extensions attached now, for `uca doctor` (P3.T10a): rewritten on every hello and disconnect.</summary>
+    public static readonly string StatusFile = Path.Combine(Paths.Data, "bridge.json");
+
+    /// <summary>How bridge.json names the daemon's start, so doctor can tell a live daemon's file from a dead one's.</summary>
+    public static string Stamp(DateTime start) => start.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ");
 
     sealed class Conn(Stream pipe)
     {
@@ -24,7 +29,31 @@ public sealed class BrowserHub
         public readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> Pending = new();
         public int NextId;
         public string Browser = "browser";
+        public string? Version;
+        /// <summary>The bridge protocol its hello named (0: an extension older than the number); -1 before its hello.</summary>
+        public int Bridge = -1;
         public List<JsonElement> Tabs = [];
+    }
+
+    readonly Dictionary<string, long> _reloadAsked = [];
+    readonly Lock _statusLock = new();
+
+    void WriteStatus()
+    {
+        object[] conns;
+        lock (_lock) conns = [.. _conns.Where(c => c.Bridge >= 0).Select(c => new { browser = c.Browser, version = c.Version, bridge = c.Bridge })];
+        try
+        {
+            using var me = System.Diagnostics.Process.GetCurrentProcess();
+            var json = JsonSerializer.Serialize(new { pid = Environment.ProcessId, started = Stamp(me.StartTime), conns });
+            lock (_statusLock)
+            {
+                var tmp = StatusFile + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, StatusFile, overwrite: true);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* a diagnostic, never the bridge's failure */ }
     }
 
     readonly Lock _lock = new();
@@ -90,7 +119,23 @@ public sealed class BrowserHub
                 {
                     case "hello":
                         c.Browser = A.Str(m, "browser") ?? "browser";
-                        Log.Write($"browser connected: {c.Browser} ext {A.Str(m, "version")}");
+                        c.Version = A.Str(m, "version");
+                        c.Bridge = Math.Max(0, A.Int(m, "bridge") ?? 0);
+                        Log.Write($"browser connected: {c.Browser} ext {c.Version} bridge {c.Bridge}");
+                        WriteStatus();
+                        // Older than this UCA: it reloads itself and comes back with the files installed since (P3.T10a).
+                        bool ask;
+                        lock (_lock)
+                        {
+                            long now = Environment.TickCount64;
+                            ask = BridgeDoctor.ShouldAskReload(c.Bridge, _reloadAsked.GetValueOrDefault(c.Browser), now);
+                            if (ask) _reloadAsked[c.Browser] = now;
+                        }
+                        if (ask)
+                        {
+                            Log.Write($"asking {c.Browser} to reload its extension (bridge {c.Bridge}, this UCA speaks {BridgeDoctor.Protocol})");
+                            _ = Write(c, new { type = "reload" });
+                        }
                         break;
                     case "tabs":
                         if (A.Get(m, "tabs") is { ValueKind: JsonValueKind.Array } tabs)
@@ -115,6 +160,7 @@ public sealed class BrowserHub
             foreach (var p in c.Pending.Values) p.TrySetException(new UcaException(ErrorCodes.TargetNotFound, "browser disconnected"));
             await pipe.DisposeAsync();
             Log.Write($"browser disconnected: {c.Browser}");
+            WriteStatus();
             Changed?.Invoke();
         }
     }

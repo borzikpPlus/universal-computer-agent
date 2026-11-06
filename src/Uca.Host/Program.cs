@@ -60,6 +60,7 @@ static class Program
                 "report" => Report.RunReport(args.Skip(1).ToArray()),
                 "journal" => Report.RunJournal(args.Skip(1).ToArray()),
                 "uninstall" => Install.Uninstall(),
+                "doctor" => Doctor.Run(),
                 _ => Usage(),
             };
         }
@@ -72,7 +73,7 @@ static class Program
 
     static int Usage()
     {
-        Console.Error.WriteLine("uca [daemon|mcp|stdio|stop|install [--rollback]|uninstall|log|report [days] [--turns] [--interference]|journal scrub|bench|dev]");
+        Console.Error.WriteLine("uca [daemon|mcp|stdio|stop|install [--rollback]|uninstall|doctor|log|report [days] [--turns] [--interference]|journal scrub|bench|dev]");
         return 2;
     }
 

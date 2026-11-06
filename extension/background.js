@@ -2,6 +2,9 @@
 // to tabs and to the on-demand content script. No network access, no storage, no telemetry.
 const api = globalThis.browser ?? globalThis.chrome;
 const HOST = "com.uca.bridge";
+// The bridge protocol (BridgeDoctor.Protocol in UCA): bump both whenever this extension changes. The daemon asks an
+// older one to reload itself, so a Load-unpacked install picks up the files a UCA update put in its folder.
+const BRIDGE = 1;
 const isFirefox = typeof globalThis.browser !== "undefined" && api.runtime.getURL("").startsWith("moz-extension:");
 let port = null;
 let tabsTimer = null;
@@ -12,7 +15,7 @@ function send(msg) {
 
 function hello() {
   send({ type: "hello", browser: isFirefox ? "firefox" : (navigator.userAgent.includes("Edg/") ? "msedge" : "chrome"),
-         version: api.runtime.getManifest().version });
+         version: api.runtime.getManifest().version, bridge: BRIDGE });
   pushTabs();
 }
 
@@ -33,6 +36,7 @@ function connect() {
 async function onHostMessage(msg) {
   if (msg.type === "ready") return hello();
   if (msg.type === "ping") return send({ type: "pong" });
+  if (msg.type === "reload") return api.runtime.reload();
   if (msg.id == null) return;
   try {
     const result = await handle(msg.method, msg.params || {});
