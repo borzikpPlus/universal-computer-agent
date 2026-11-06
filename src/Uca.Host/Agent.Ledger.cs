@@ -21,6 +21,8 @@ public sealed partial class Agent
         public (int X, int Y) Cursor;
         /// <summary>Processes whose windows this call worked on.</summary>
         public readonly HashSet<int> Pids = [];
+        /// <summary>P2.T19: bursts this call opened (each one focus flip and give-back) and steps that joined an open one.</summary>
+        public int Flips, Merged;
         /// <summary>Windows a fresh view was given for in this call (P1.T8: once each).</summary>
         public readonly HashSet<nint> Viewed = [];
     }
@@ -91,6 +93,7 @@ public sealed partial class Agent
         TakeStepLedger(e);
         c.Wait?.WriteTo(e);
         c.Wait = null;
+        if (c.Flips + c.Merged > 0) (e["flips"], e["merged"]) = (c.Flips, c.Merged);
         e["win"] = c.Win;
         e["app"] = c.App;
         if (c.StartTick == 0) return;

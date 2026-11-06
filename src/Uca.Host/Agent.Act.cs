@@ -68,7 +68,7 @@ public sealed partial class Agent
                 Ui.SetCurrent(action, app);
                 var (bvia, bextra, brisk) = await ActBrowser(s, action, a, target is null ? null : tabRef, ct);
                 risk = brisk;
-                if (A.Obj(a, "expect") is { } bexp) { await WaitFor(s, bexp, ExpectMs(a), ct); bextra += " expect=ok"; }
+                if (A.Obj(a, "expect") is { } bexp) { await WaitFor(s, bexp, ExpectMs(a), ct, firstMiss: Plan.Close); bextra += " expect=ok"; }
                 Log(s, "act", label, sw, extra: new() { ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(), ["via"] = bvia });
                 failed = null;
                 return $"ok {action} {label} via={bvia} {sw.ElapsedMilliseconds}ms{bextra}";
@@ -78,6 +78,7 @@ public sealed partial class Agent
             label = t.Label;
             app = t.Window?.App;
             title = t.Window?.Title;
+            (_stepWindow, _stepPid) = (t.Hwnd, t.Window?.Pid ?? 0); // what a plan burst joins by (P2.T19)
             Ui.SetCurrent(action, app);
             NoteWindow(t.Window);
             Ui.WatchElements(t.Window); // Chromium/Firefox: its element events settle the effects (P1.T19/T7)
@@ -106,12 +107,17 @@ public sealed partial class Agent
             if (_userStopped) extra += " (the user pressed Esc during this step: stop and ask them)";
             if (A.Obj(a, "expect") is { } exp)
             {
-                await WaitFor(s, exp, ExpectMs(a), ct);
+                await WaitFor(s, exp, ExpectMs(a), ct, firstMiss: Plan.Close); // under the lease either way
                 extra += " expect=ok";
             }
             Log(s, "act", label, sw, extra: new() { ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(), ["via"] = via });
             failed = null;
             return $"ok {action} {label} via={via} {sw.ElapsedMilliseconds}ms{extra}";
+        }
+        catch (OperationCanceledException)
+        {
+            failed = "CANCELLED";
+            throw;
         }
         catch (UcaException ex)
         {
@@ -129,6 +135,7 @@ public sealed partial class Agent
         finally
         {
             _recheck = null;
+            (_stepWindow, _stepPid) = (0, 0);
             Input.EndAction();
             Ui.Recent.Add(new(DateTime.Now, action, app, title, Ok: failed is null, Code: failed));
             Ui.SetBusy(false);
@@ -516,6 +523,7 @@ public sealed partial class Agent
                 ? "Открытый чат UCA не видит в заголовке окна и не сверит: проверьте получателя сами.\n"
                 : "Перед действием UCA сверит окно и цель ещё раз: если они сменятся, ничего не будет сделано.\n");
 
+        Plan.Close(); // a burst left open by the plan's last step would hold the click on "Разрешить" (P2.T19)
         var answer = await Ui.ConfirmAsync($"Агент хочет выполнить: {ctx.Action} {Format.Clip(ctx.Name ?? ctx.Keys ?? ctx.Launch ?? "", 40)}",
             details.ToString(), TimeSpan.FromMinutes(5), ct);
         ct.ThrowIfCancellationRequested(); // closed because the call was cancelled: not the user's "no"
@@ -618,7 +626,7 @@ public sealed partial class Agent
                     break;
                 }
                 if (body.Length == text.Length) return ("value", ValueSuffix(e));
-                await Foreground(() => { FocusForTyping(t); Input.Keys(KeySyntax.Parse("Enter")); return 0; }, ct, keyboard: true);
+                await Foreground(() => { FocusForTyping(t); Input.Keys(KeySyntax.Parse("Enter")); return 0; }, ct, keyboard: true, merge: true);
                 return ("value+enter", ValueSuffix(e));
             }
             case "scroll" when e is not null && (A.Int(a, "dy") ?? 0) == 0 && (A.Int(a, "dx") ?? 0) == 0:
@@ -691,7 +699,7 @@ public sealed partial class Agent
                     if (action == "hover") Input.Move(p.X, p.Y);
                     else Input.Click(p.X, p.Y, action == "right_click" ? "right" : "left", action == "double_click" ? 2 : 1, t.Hwnd);
                     return ("mouse", "");
-                }, ct);
+                }, ct, merge: true);
             case "type":
             {
                 var text = A.Str(a, "text") ?? throw new UcaException(ErrorCodes.BadArgs, "type needs text");
@@ -701,7 +709,7 @@ public sealed partial class Agent
                     GuardFocus(s, t, action, null, text, approved);
                     if (A.Bool(a, "clear")) Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
                     return (EnterText(s, t, text, a, approved), ValueSuffix(e));
-                }, ct, shieldMs: 4000, keyboard: true);
+                }, ct, shieldMs: 4000, keyboard: true, merge: true);
             }
             case "set_value":
             {
@@ -712,7 +720,7 @@ public sealed partial class Agent
                     GuardFocus(s, t, action, null, text, approved);
                     Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
                     return (EnterText(s, t, text, a, approved), ValueSuffix(e));
-                }, ct, shieldMs: 4000, keyboard: true);
+                }, ct, shieldMs: 4000, keyboard: true, merge: true);
             }
             case "key":
             {
@@ -725,7 +733,7 @@ public sealed partial class Agent
                     GuardFocus(s, t, action, keys, null, approved);
                     KeysGuarded(s, t, chords, approved);
                     return ("keys", "");
-                }, ct, keyboard: true);
+                }, ct, keyboard: true, merge: true);
             }
             case "scroll":
             {
@@ -738,7 +746,7 @@ public sealed partial class Agent
                     var p = t.Point is not null || e is not null ? PointOf(t) : t.Window!.Bounds.Center;
                     Input.Wheel(p.X, p.Y, dy == 0 && dx == 0 ? 3 : dy, dx, t.Hwnd);
                     return ("wheel", "");
-                }, ct);
+                }, ct, merge: true);
             }
             case "drag":
                 return await Foreground(() =>
@@ -748,7 +756,7 @@ public sealed partial class Agent
                     Windows.Activate(t.Hwnd, Input);
                     Input.Drag(from.X, from.Y, to.X, to.Y, t.Hwnd);
                     return ("mouse", "");
-                }, ct);
+                }, ct, merge: true);
         }
         throw new UcaException(ErrorCodes.BadArgs, $"{action} needs an element target");
     }
@@ -1049,17 +1057,23 @@ public sealed partial class Agent
         return Format.Evidence(matched, windows) + Format.TabEvidence(hits);
     }, ex => Host.Log.Error(ex, "wait evidence"));
 
-    async Task WaitFor(Session s, JsonElement cond, int timeoutMs, CancellationToken ct, List<Hit>? hits = null, HostConditions? src = null)
+    /// <param name="firstMiss">Called once when the condition does not hold at once (and before a stable wait): a plan's
+    /// waits end the burst its last step left open there, so the user's input is never held while UCA waits (P2.T19).
+    /// Only the lease holder passes it: a wait without the lease must never touch a plan's burst.</param>
+    async Task WaitFor(Session s, JsonElement cond, int timeoutMs, CancellationToken ct, List<Hit>? hits = null, HostConditions? src = null,
+        Action? firstMiss = null)
     {
         var stats = new WaitStats();
-        try { await WaitForCore(s, cond, timeoutMs, stats, ct, hits, src); }
+        try { await WaitForCore(s, cond, timeoutMs, stats, ct, hits, src, firstMiss); }
         finally { NoteWait(stats); }
     }
 
-    async Task WaitForCore(Session s, JsonElement cond, int timeoutMs, WaitStats stats, CancellationToken ct, List<Hit>? hits, HostConditions? src)
+    async Task WaitForCore(Session s, JsonElement cond, int timeoutMs, WaitStats stats, CancellationToken ct, List<Hit>? hits, HostConditions? src,
+        Action? firstMiss)
     {
         if (A.Int(cond, "stable") is int quiet)
         {
+            firstMiss?.Invoke();
             stats.End("stable");
             await State.WaitQuietAsync(quiet, timeoutMs, ct);
             return;
@@ -1103,6 +1117,10 @@ public sealed partial class Agent
             long now = Environment.TickCount64, checkMs = now - checkedAt;
             stats.NoteCheck(checkMs);
             if (met) return;
+            // Not met at once: a burst the plan left open ends before waiting. Met at once, it stays: a menu the step
+            // before opened is still there for the next one (P2.T19).
+            firstMiss?.Invoke();
+            firstMiss = null;
             if (now >= deadline)
             {
                 stats.End("timeout");

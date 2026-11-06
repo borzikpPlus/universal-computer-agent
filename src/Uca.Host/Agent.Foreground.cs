@@ -151,9 +151,63 @@ public sealed partial class Agent
 
     void Quietly(Action body) => Quietly(() => { body(); return 0; });
 
+    /// <summary>What an open burst wraps up at its end (<see cref="CloseBurst"/>): the window and state it gives back.</summary>
+    sealed class BurstScope
+    {
+        public nint PrevFg;
+        public long TrackedBefore, ShieldStart;
+        public bool Restore;
+    }
+
+    PlanBursts<BurstScope>? _planBursts;
+    /// <summary>P2.T19: the burst a plan keeps open across its steps in one app (see <see cref="PlanBursts{T}"/>).</summary>
+    PlanBursts<BurstScope> Plan => _planBursts ??= new(CloseBurst);
+    /// <summary>The window and app the running act step works on (set by ActCore; 0 for browser tab actions): what a plan burst joins by.</summary>
+    nint _stepWindow;
+    int _stepPid;
+
+    /// <summary>What the plan burst's decisions need now. The heartbeat (only with a burst open) also extends its shield.</summary>
+    PlanBursts<BurstScope>.Facts PlanFacts() => new(Environment.TickCount64, Plan.Current is null ? 0 : Ui.ShieldHeartbeat(),
+        UserChose: Plan.Current is { } b && Ui.Focus.UserWindow != b.TrackedBefore,
+        Stop: Ui.ControlDisabled || _userStopped || _recheck is not null, Pinned: _pinned != 0);
+
     /// <param name="peek">A read-only look at a covered window (journaled as a peek, not an action).</param>
+    /// <param name="merge">Input on the step's window that may share a burst with the plan's next steps there (P2.T19).</param>
     async Task<T> ForegroundAsync<T>(Func<Task<T>> body, CancellationToken ct, bool keepFocus = false, int shieldMs = 3000, int waitIdleMs = 90_000,
-        bool keyboard = false, bool peek = false)
+        bool keyboard = false, bool peek = false, bool merge = false)
+    {
+        merge = merge && !keepFocus && !peek;
+        if (Plan.TryJoin(_stepPid, merge, keyboard, PlanFacts()) is var join and not PlanBursts<BurstScope>.Join.No)
+            return await InPlanBurst(join, body);
+        var b = await OpenBurst(ct, keepFocus, shieldMs, waitIdleMs, keyboard, peek);
+        bool kept = false;
+        try
+        {
+            var result = await body();
+            // The agent showed this window on purpose (window activate, focus, tab activate): the one to keep from now on.
+            if (keepFocus && WindowService.Foreground() is var shown and not 0) Ui.Focus.Reset(shown);
+            kept = Plan.Keep(b, _stepPid, merge, b.ShieldStart);
+            return result;
+        }
+        finally { if (!kept) CloseBurst(b); }
+    }
+
+    /// <summary>A plan step inside the burst an earlier step left open: no idle wait, no new shield, no give-back now.</summary>
+    async Task<T> InPlanBurst<T>(PlanBursts<BurstScope>.Join join, Func<Task<T>> body)
+    {
+        if (join == PlanBursts<BurstScope>.Join.WithMouse) BeforeMouse(_stepWindow);
+        Dist().Raise(_pinned != 0 ? BurstTier.Keys : BurstTier.Front); // bursts stays 0: this step opened none
+        if (Ledger.Value is { } c) c.Merged++;
+        Input.BeginAction();
+        try { return await body(); }
+        catch
+        {
+            Plan.Close(); // a failed step ends the burst: the next one starts from a fresh look
+            throw;
+        }
+    }
+
+    async Task<BurstScope> OpenBurst(CancellationToken ct, bool keepFocus, int shieldMs, int waitIdleMs, bool keyboard, bool peek)
     {
         var dist = Dist();
         long idleStart = Environment.TickCount64;
@@ -165,9 +219,7 @@ public sealed partial class Agent
             while (!await EnterFocusAsync(ct));
         }
         finally { dist.IdleWaitMs += Environment.TickCount64 - idleStart; }
-        bool restore = !keepFocus; // the user may be watching without touching anything: always give their window back
-        nint prevFg;
-        long trackedBefore, shieldStart;
+        var b = new BurstScope { Restore = !keepFocus }; // the user may be watching without touching anything: always give their window back
         try
         {
             // The wait above can take a while: the user may have switched control off (Ctrl+Alt+Esc) or pressed Esc meanwhile.
@@ -177,10 +229,10 @@ public sealed partial class Agent
             // An approved act is re-checked here, after the idle wait and right before any input: the check ActCore made
             // before Perform is up to 90 s old by now (keep this order: _recheck).
             if (_recheck is { } recheck) await recheck();
-            prevFg = UserWindow();
-            trackedBefore = Ui.Focus.UserWindow;
+            b.PrevFg = UserWindow();
+            b.TrackedBefore = Ui.Focus.UserWindow;
             _cursorBack = InputService.Cursor();
-            shieldStart = Environment.TickCount64;
+            b.ShieldStart = Environment.TickCount64;
             // A keyboard burst leaves the cursor live (nothing of ours moves it), unless focus follows the mouse.
             // Esc in a burst stops UCA only: swallowed, so it reaches neither the target nor the user's window.
             _burstMode = ShieldState.ForBurst(keyboard, WindowService.ActiveWindowTracking());
@@ -198,61 +250,66 @@ public sealed partial class Agent
         try
         {
             Input.BeginAction();
-            _pinned = keyboard && restore && prevFg != 0 && Pin(prevFg) ? prevFg : 0;
+            _pinned = keyboard && b.Restore && b.PrevFg != 0 && Pin(b.PrevFg) ? b.PrevFg : 0;
             // Pinned, the target takes focus behind the user's window; unpinned, the user sees it come to the front.
             dist.BeginBurst(peek ? BurstTier.Peek : _pinned != 0 ? BurstTier.Keys : BurstTier.Front);
-            var result = await body();
-            // The agent showed this window on purpose (window activate, focus, tab activate): the one to keep from now on.
-            if (keepFocus && WindowService.Foreground() is var shown and not 0) Ui.Focus.Reset(shown);
-            return result;
+            if (Ledger.Value is { } c) c.Flips++;
+        }
+        catch
+        {
+            CloseBurst(b);
+            throw;
+        }
+        return b;
+    }
+
+    /// <summary>A burst's wrap-up: the user's window, stack and cursor back, then their held input replayed into it.</summary>
+    void CloseBurst(BurstScope b)
+    {
+        try
+        {
+            Ui.ShieldHeartbeat(); // the wrap-up below still needs the user's input held (within the cap)
+            // Restored only if the user picked a window themselves meanwhile: a click or switch gesture that the
+            // tracker adopted. A live click inside their own pinned window does not count, nor do keys of theirs
+            // that went through live: those belong in their window, so it is given back.
+            bool userChose = Ui.Focus.UserWindow != b.TrackedBefore;
+            if (b.Restore && b.PrevFg != 0 && !userChose) GiveBack(b.PrevFg, 350);
         }
         finally
         {
-            try
+            if (_pinned != 0) Unpin(_pinned); // after its focus is back, so it never drops below the target
+            _pinned = 0;
+            // A minimized window UCA restored only to type or click in goes back to the taskbar: never left open on
+            // the user's screen. Not when the agent showed it on purpose, nor the window the user is in now.
+            // Restored from minimized to act on: minimized again once the whole act or plan is done (after its effects
+            // were read, and not between the steps of a plan). Shown on purpose (keepFocus): left open.
+            var restored = Windows.TakeRestored();
+            lock (_toMinimize)
             {
-                Ui.ShieldHeartbeat(); // the wrap-up below still needs the user's input held (within the cap)
-                // Restored only if the user picked a window themselves meanwhile: a click or switch gesture that the
-                // tracker adopted. A live click inside their own pinned window does not count, nor do keys of theirs
-                // that went through live: those belong in their window, so it is given back.
-                bool userChose = Ui.Focus.UserWindow != trackedBefore;
-                if (restore && prevFg != 0 && !userChose) GiveBack(prevFg, 350);
+                foreach (var h in restored)
+                    if (b.Restore) _toMinimize.Add(h);
+                    else _toMinimize.Remove(h);
+                // Shown on purpose: also when an earlier step of the plan restored it.
+                if (!b.Restore) _toMinimize.Remove(WindowService.Foreground());
             }
+            // A window brought up to act on goes back under the window it was under: the user's stack stays as it was
+            // (also when there was no window of theirs to pin, the desktop in front). Never their window, nor the one
+            // in front now.
+            foreach (var (h, below) in Windows.TakeRaised())
+                if (b.Restore && h != b.PrevFg && !WindowService.IsFrontOrOwnsFront(h)) WindowService.PutBack(h, below);
+            // Their own cursor (moved live in a keyboard burst, or after the shield expired) stays where they put it.
+            if (!Ui.ShieldUserMovedMouse)
+            {
+                InputService.SetCursor(_cursorBack);
+                Dist().NoteCursor(InputService.Cursor() == _cursorBack);
+            }
+            try { EndShield(b.PrevFg, _burstMode, b.ShieldStart); }
             finally
             {
-                if (_pinned != 0) Unpin(_pinned); // after its focus is back, so it never drops below the target
-                _pinned = 0;
-                // A minimized window UCA restored only to type or click in goes back to the taskbar: never left open on
-                // the user's screen. Not when the agent showed it on purpose, nor the window the user is in now.
-                // Restored from minimized to act on: minimized again once the whole act or plan is done (after its effects
-                // were read, and not between the steps of a plan). Shown on purpose (keepFocus): left open.
-                var restored = Windows.TakeRestored();
-                lock (_toMinimize)
-                {
-                    foreach (var h in restored)
-                        if (restore) _toMinimize.Add(h);
-                        else _toMinimize.Remove(h);
-                    // Shown on purpose: also when an earlier step of the plan restored it.
-                    if (!restore) _toMinimize.Remove(WindowService.Foreground());
-                }
-                // A window brought up to act on goes back under the window it was under: the user's stack stays as it was
-                // (also when there was no window of theirs to pin, the desktop in front). Never their window, nor the one
-                // in front now.
-                foreach (var (h, below) in Windows.TakeRaised())
-                    if (restore && h != prevFg && !WindowService.IsFrontOrOwnsFront(h)) WindowService.PutBack(h, below);
-                // Their own cursor (moved live in a keyboard burst, or after the shield expired) stays where they put it.
-                if (!Ui.ShieldUserMovedMouse)
-                {
-                    InputService.SetCursor(_cursorBack);
-                    dist.NoteCursor(InputService.Cursor() == _cursorBack);
-                }
-                try { EndShield(prevFg, _burstMode, shieldStart); }
-                finally
-                {
-                    Interlocked.Decrement(ref _inBurst);
-                    Ui.Focus.BurstEnd();
-                    ExitFocus();
-                    Ui.RecheckSteal();
-                }
+                Interlocked.Decrement(ref _inBurst);
+                Ui.Focus.BurstEnd();
+                ExitFocus();
+                Ui.RecheckSteal();
             }
         }
     }
@@ -371,8 +428,8 @@ public sealed partial class Agent
     }
 
     Task<T> Foreground<T>(Func<T> body, CancellationToken ct, bool keepFocus = false, int shieldMs = 3000, int waitIdleMs = 90_000,
-        bool keyboard = false, bool peek = false) =>
-        ForegroundAsync(() => Task.FromResult(body()), ct, keepFocus, shieldMs, waitIdleMs, keyboard, peek);
+        bool keyboard = false, bool peek = false, bool merge = false) =>
+        ForegroundAsync(() => Task.FromResult(body()), ct, keepFocus, shieldMs, waitIdleMs, keyboard, peek, merge);
 
     /// <summary>Real mouse input inside a keyboard burst: the target must really be in front under the cursor.</summary>
     void BeforeMouse(nint hwnd)

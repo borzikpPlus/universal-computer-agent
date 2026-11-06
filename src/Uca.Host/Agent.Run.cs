@@ -60,6 +60,7 @@ public sealed partial class Agent
         bool stopped = false;
         NoteUserWindow();
         _userStopped = false;
+        Plan.Planning = true; // steps in one app share a burst (P2.T19)
         // One plan holds UCA for everyone: it gets 10 minutes in total, however its waits and retries add up.
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(MaxPlanMs);
@@ -80,8 +81,13 @@ public sealed partial class Agent
         catch (OperationCanceledException) { rc.Out.Append("CANCELLED\n"); stopped = true; }
         finally
         {
-            NoteUserWindow(end: true);
-            _lease.Release();
+            try { Plan.Close(); } // the plan's last burst wraps up before its effects are read
+            finally
+            {
+                Plan.Planning = false;
+                NoteUserWindow(end: true);
+                _lease.Release();
+            }
         }
 
         // A plan that typed into a password field is not kept: "workflow save fromLastRun" would store the password.
@@ -125,10 +131,12 @@ public sealed partial class Agent
                     throw new UcaException(ErrorCodes.Disabled, "the user disabled computer control (tray / Ctrl+Alt+Esc); ask them to re-enable");
                 if (depth == 0) rc.TopRan = true;
                 var st = Substitute(steps[i], rc.Vars);
+                // An open burst ends before a sleep, and once it is 2 s old or should stop (P2.T19).
+                Plan.BeforeStep(sleeps: A.Get(st, "sleepMs") is not null, PlanFacts());
                 if (A.Obj(st, "wait") is { } cond)
                 {
                     var w0 = Stopwatch.StartNew();
-                    await WaitFor(s, cond, Math.Clamp(A.Int(st, "timeoutMs") ?? 5000, 0, MaxWaitMs), ct);
+                    await WaitFor(s, cond, Math.Clamp(A.Int(st, "timeoutMs") ?? 5000, 0, MaxWaitMs), ct, firstMiss: Plan.Close);
                     rc.Out.Append(no).Append(" ok wait ").Append(w0.ElapsedMilliseconds).Append("ms\n");
                 }
                 else if (A.Int(st, "sleepMs") is int ms)
@@ -193,6 +201,7 @@ public sealed partial class Agent
             }
             catch (UcaException ex)
             {
+                Plan.Close(); // a failed step ends the burst (P2.T19)
                 rc.Out.Append(no).Append(" ERR ").Append(ex.Code).Append(": ").Append(ex.Message).Append('\n');
                 if (ex.Context is not null) rc.Out.Append("  ctx: ").Append(ex.Context).Append('\n');
                 if (ex.View is not null) rc.Out.Append(ex.View);
@@ -205,6 +214,7 @@ public sealed partial class Agent
                 // A bug or bad input deep inside: keep the report of what already ran (a sent message must not be
                 // re-sent because the result said only "INTERNAL"), then stop.
                 Host.Log.Error(ex, $"run step {no}");
+                Plan.Close();
                 rc.Out.Append(no).Append(" ERR ").Append(ErrorCodes.Internal).Append(": ").Append(ex.GetType().Name).Append(": ").Append(ex.Message).Append('\n');
                 rc.FailedAt ??= no;
                 rc.Halt = true;
@@ -256,7 +266,7 @@ public sealed partial class Agent
     async Task<bool> Holds(Session s, JsonElement cond, int waitMs, CancellationToken ct)
     {
         if (waitMs <= 0) return Eval(s, cond);
-        try { await WaitFor(s, cond, waitMs, ct); return true; }
+        try { await WaitFor(s, cond, waitMs, ct, firstMiss: Plan.Close); return true; }
         catch (UcaException e) when (e.Code == ErrorCodes.Timeout) { return false; }
     }
 
