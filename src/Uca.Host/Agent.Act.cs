@@ -572,7 +572,7 @@ public sealed partial class Agent
                 });
                 if (win is null) return ("shell", " (started; no window yet)");
                 // The new window becomes the session's working window: later keys/text without a target go there.
-                s.LastWindow = (nint)win.Handle;
+                SetSessionWindow(s, (nint)win.Handle);
                 var note = WindowService.Foreground() != (nint)win.Handle ? " (opened behind the user's window; window op activate to show it)" : "";
                 return ("shell", note + "\n" + Format.Window(Windows.Describe((nint)win.Handle) ?? win));
             }
@@ -989,7 +989,7 @@ public sealed partial class Agent
                     if (Window(wsel) is not { } w) return [];
                     hwnd = (nint)w.Handle;
                 }
-                else hwnd = ag.SessionWindow(s);
+                else if ((hwnd = ag.SessionWindowOrZero(s)) == 0) return [];
                 TrayWindows.RefuseRead(ag.Windows.Describe(hwnd)); // a hidden Electron/Qt tree is not trusted: no match
                 t_read?.Add(hwnd);
                 // Lean first (P1.T6: few properties, FindFirst when the provider alone decides): most checks find

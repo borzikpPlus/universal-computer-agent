@@ -19,6 +19,8 @@ public sealed class Session
     public Dictionary<long, WindowInfo>? Seen;
     public long SeenFg;
     public nint LastWindow;
+    /// <summary>The window LastWindow belongs to (a dialog's owner): what untargeted calls mean once the dialog closed.</summary>
+    public nint LastOwner;
     public Dictionary<string, TabInfo>? SeenTabs;
     /// <summary>Guards the Seen/SeenFg/SeenTabs swap: two parallel calls must not both report the same news.</summary>
     public readonly Lock DeltaLock = new();
@@ -301,14 +303,36 @@ public sealed partial class Agent : IDisposable
     /// The window that an action, query or condition without a target means: the one this session works with, never
     /// whatever has the focus (UCA keeps the user's own window in front). When that window is blocked by a modal
     /// dialog it opened (Save As after Ctrl+S), the dialog: input to the blocked window goes nowhere. Only a session
-    /// that has not worked with any window yet falls back to the foreground window.
+    /// that has not worked with any window yet falls back to the foreground window. Once that window is gone, the one it
+    /// belonged to (a closed dialog's owner); with neither, TARGET_NOT_FOUND: an untargeted close must never hit the
+    /// user's own window.
     /// </summary>
-    nint SessionWindow(Session s)
+    nint SessionWindow(Session s) => SessionWindowOrZero(s) is var h and not 0 ? h
+        : throw new UcaException(ErrorCodes.TargetNotFound, "the window this session worked with is gone; name a target (observe lists the windows)");
+
+    /// <summary><see cref="SessionWindow"/>, 0 instead of the error (a condition with no window to check matches nothing).</summary>
+    nint SessionWindowOrZero(Session s)
     {
-        if (s.LastWindow == 0 || Windows.Describe(s.LastWindow) is not { } w) return WindowService.Foreground();
+        if (s.LastWindow == 0) return WindowService.Foreground();
+        if (Windows.Describe(s.LastWindow) is not { } w)
+        {
+            if (s.LastOwner == 0 || Windows.Describe(s.LastOwner) is not { } owner) return 0;
+            (s.LastWindow, s.LastOwner, w) = (s.LastOwner, 0, owner);
+        }
         if (!w.Has(WindowFlags.Disabled)) return s.LastWindow;
         var dialog = Windows.List().FirstOrDefault(x => x.OwnerId == w.Id && x.Kind == "dialog"); // z-order: newest first
         return dialog is null ? s.LastWindow : (nint)dialog.Handle;
+    }
+
+    /// <summary>Makes <paramref name="hwnd"/> the session's window, remembering the window it belongs to.</summary>
+    void SetSessionWindow(Session s, nint hwnd)
+    {
+        nint owner = 0;
+        if (hwnd != s.LastWindow && Windows.Describe(hwnd)?.OwnerId is { } oid)
+            try { owner = Windows.HandleOf(oid); }
+            catch (UcaException) { } // the owner is gone already
+        if (hwnd != s.LastWindow) s.LastOwner = owner;
+        s.LastWindow = hwnd;
     }
     /// <param name="ocr">OCR counts to journal with it (never OCR text).</param>
     static Dictionary<string, object?> ObserveStats(string strategy, long snapshotMs, int? nodes, Dictionary<string, object?>? ocr = null)
@@ -341,7 +365,7 @@ public sealed partial class Agent : IDisposable
         if (elem is int stale && !s.RefWindows.ContainsKey(hwnd))
             throw new UcaException(ErrorCodes.StaleRef,
                 $"e{stale} of {Windows.IdOf(hwnd)} was not shown in this session (after a UCA restart element numbers start over and may name other elements); observe {Windows.IdOf(hwnd)} again");
-        s.LastWindow = hwnd;
+        SetSessionWindow(s, hwnd);
         return (hwnd, elem);
     }
 
