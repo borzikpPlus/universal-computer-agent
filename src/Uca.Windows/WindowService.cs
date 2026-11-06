@@ -381,6 +381,9 @@ public sealed class WindowService
         return GetLastInputInfo(ref info) ? (uint)Environment.TickCount - info.dwTime : 0;
     }
 
+    /// <summary>The system's last input (any process, any origin) on the TickCount64 timeline.</summary>
+    public static long LastInputTick() => Environment.TickCount64 - IdleMs();
+
     public static nint Foreground() => GetAncestor(GetForegroundWindow(), GA_ROOT);
 
     public static bool IsVisible(nint h) => IsWindowVisible(h);

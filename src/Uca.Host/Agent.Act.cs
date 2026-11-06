@@ -562,7 +562,8 @@ public sealed partial class Agent
                 bool tookFocus = false;
                 var win = await Foreground(() =>
                 {
-                    idleMs = Environment.TickCount64 - Monitor.LastInputTick;
+                    // No input since the daemon started: the hooks' tick is a placeholder, the system knows better.
+                    idleMs = Monitor.LastInputTick < 0 ? WindowService.IdleMs() : Environment.TickCount64 - Monitor.LastInputTick;
                     var sw = Stopwatch.StartNew();
                     // The wait keeps the shield up, but stops while enough of it is left to give the user's window back.
                     var w = Windows.Launch(plan, A.Int(a, "timeoutMs") ?? 15000, () => Input.Beat() > ShieldState.WrapUpMs);

@@ -50,6 +50,29 @@ public sealed partial class Agent
         if (fixture) Host.Log.Write("hook latency: fixture mode (end-to-end probes every 2 s)");
         Uia.Touching = ProbeFirstContact;
         _sampleTimer = new System.Threading.Timer(_ => SampleTick(), null, ResourceSampler.MinuteMs, ResourceSampler.MinuteMs);
+        _hookTimer = new System.Threading.Timer(_ => HookTick(), null, 1000, 1000);
+    }
+
+    readonly HookWatch _hookWatch = new();
+    System.Threading.Timer? _hookTimer;
+
+    /// <summary>
+    /// 1 Hz: input the system took that the hooks did not see, sample after sample, means a hook is gone (stage 1 of
+    /// P2.T4: journaled only, nothing refused or reinstalled yet).
+    /// </summary>
+    void HookTick()
+    {
+        try
+        {
+            var (mouse, keys) = Ui.HookCalls;
+            bool blind = Ui.ForegroundElevated || !WindowService.OnInputDesktop();
+            if (_hookWatch.Sample(Environment.TickCount64, WindowService.LastInputTick(), mouse + keys, blind) is { } change)
+            {
+                Journal.Write(new() { ["kind"] = "hooks", ["state"] = change, ["mouse"] = mouse, ["kbd"] = keys });
+                Host.Log.Write($"hooks {change}: input the system saw did not reach UCA's hooks" + (change == "recovered" ? " (they see it again)" : ""));
+            }
+        }
+        catch (Exception ex) { Host.Log.Error(ex, "hook watch"); }
     }
 
     void StopSampler()
@@ -57,6 +80,7 @@ public sealed partial class Agent
         Uia.Touching = null;
         _samplerStop.Cancel();
         _sampleTimer?.Dispose();
+        _hookTimer?.Dispose();
         _gcListener?.Dispose();
     }
 

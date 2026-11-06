@@ -317,7 +317,10 @@ public sealed class UiThread : IDisposable
     /// <summary>Process owner of a window is elevated (set by the host; asked when the foreground changes).</summary>
     public Func<uint, bool>? IsElevatedPid { get; set; }
     int _patternCalls, _unattributed;
-    bool _fgElevated;
+    volatile bool _fgElevated;
+
+    /// <summary>An elevated window is in front: the hooks do not see the input going to it.</summary>
+    public bool ForegroundElevated => _fgElevated;
 
     /// <summary>
     /// UCA's own UI Automation pattern call runs: in-process UIA/MSAA proxies may inject unmarked input meanwhile, which
