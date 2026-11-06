@@ -781,6 +781,14 @@ public sealed partial class Agent
         // Ranked among what this window's refs already stand for (the last reads): no second search of the app, which
         // on a big tree or a Qt UI thread costs as much as the first.
         var near = NearMatch.Rank(wanted, Uia.KnownNodes(hwnd, query.Role, within));
+        // Nothing close among what was read lately (none read since a restart): one bounded read, the one observe would
+        // take next anyway (never a full Qt walk), then ranked again.
+        if (near.Count == 0 && !info.Has(WindowFlags.Minimized))
+        {
+            try { Uia.SnapshotAuto(hwnd, info.Bounds); }
+            catch (UcaException) { return; }
+            near = NearMatch.Rank(wanted, Uia.KnownNodes(hwnd, query.Role, within));
+        }
         if (near.Count == 0) return;
         throw new UcaException(ErrorCodes.TargetNotFound, $"{query} not found in {info.Id}; closest names it has (check one is meant before acting)", retryable: true)
         {
