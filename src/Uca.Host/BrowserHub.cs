@@ -36,6 +36,17 @@ public sealed class BrowserHub
     }
 
     readonly Dictionary<string, long> _reloadAsked = [];
+    TaskCompletionSource _dom = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes on the next DOM change a watched tab reports (P3.T10b): waits on tabs check again then.</summary>
+    public Task NextDom { get { lock (_lock) return _dom.Task; } }
+
+    void SignalDom()
+    {
+        TaskCompletionSource old;
+        lock (_lock) (old, _dom) = (_dom, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        old.TrySetResult();
+    }
     readonly Lock _statusLock = new();
 
     void WriteStatus()
@@ -136,6 +147,9 @@ public sealed class BrowserHub
                             Log.Write($"asking {c.Browser} to reload its extension (bridge {c.Bridge}, this UCA speaks {BridgeDoctor.Protocol})");
                             _ = Write(c, new { type = "reload" });
                         }
+                        break;
+                    case "dom":
+                        SignalDom();
                         break;
                     case "tabs":
                         if (A.Get(m, "tabs") is { ValueKind: JsonValueKind.Array } tabs)

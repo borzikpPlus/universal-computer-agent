@@ -4,7 +4,7 @@ const api = globalThis.browser ?? globalThis.chrome;
 const HOST = "com.uca.bridge";
 // The bridge protocol (BridgeDoctor.Protocol in UCA): bump both whenever this extension changes. The daemon asks an
 // older one to reload itself, so a Load-unpacked install picks up the files a UCA update put in its folder.
-const BRIDGE = 2;
+const BRIDGE = 3;
 const isFirefox = typeof globalThis.browser !== "undefined" && api.runtime.getURL("").startsWith("moz-extension:");
 let port = null;
 let tabsTimer = null;
@@ -73,6 +73,8 @@ api.tabs.onActivated.addListener(pushTabs);
 // Titles too: the daemon finds a tab's OS window by its title, and "Inbox (3)" changes without a navigation.
 api.tabs.onUpdated.addListener((_, change) => { if (change.url || change.title || change.status === "complete") pushTabs(); });
 api.windows.onFocusChanged.addListener(pushTabs);
+// A watched page changed (content.js, P3.T10b): the daemon's waits on that tab check again now.
+api.runtime.onMessage.addListener((msg, sender) => { if (msg?.uca_dom && sender.tab) send({ type: "dom", tabId: sender.tab.id }); });
 
 async function waitLoaded(tabId, timeoutMs) {
   const end = Date.now() + timeoutMs;

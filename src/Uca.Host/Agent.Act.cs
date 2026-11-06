@@ -1064,12 +1064,20 @@ public sealed partial class Agent
         Action? firstMiss = null)
     {
         var stats = new WaitStats();
-        try { await WaitForCore(s, cond, timeoutMs, stats, ct, hits, src, firstMiss); }
-        finally { NoteWait(stats); }
+        var hc = src ?? new HostConditions(this, s, ct);
+        var watched = new Dictionary<int, string>(); // tab -> the document its DOM watch was turned on in (P3.T10b)
+        try { await WaitForCore(s, cond, timeoutMs, stats, ct, hits, hc, watched, firstMiss); }
+        finally
+        {
+            NoteWait(stats);
+            // Only the document it was asked on: a page that navigated meanwhile has no count of this wait's.
+            foreach (var (tab, doc) in watched)
+                if (hc.Docs.GetValueOrDefault(tab) == doc) _ = PageWatch(tab, on: false);
+        }
     }
 
-    async Task WaitForCore(Session s, JsonElement cond, int timeoutMs, WaitStats stats, CancellationToken ct, List<Hit>? hits, HostConditions? src,
-        Action? firstMiss)
+    async Task WaitForCore(Session s, JsonElement cond, int timeoutMs, WaitStats stats, CancellationToken ct, List<Hit>? hits, HostConditions hc,
+        Dictionary<int, string> watched, Action? firstMiss)
     {
         if (A.Int(cond, "stable") is int quiet)
         {
@@ -1079,9 +1087,12 @@ public sealed partial class Agent
             return;
         }
         // One watch for the whole wait: new:true and changed compare against what its first check saw.
-        var watch = new ConditionWatch(src ?? new HostConditions(this, s, ct));
+        var watch = new ConditionWatch(hc);
         var start = Environment.TickCount64;
         var deadline = start + timeoutMs;
+        // P3.T10b: the tabs it reads report their DOM changes while it waits, so it checks again at once, not at its
+        // next poll. Asked again once the tab shows another document (a navigation starts the page's count over).
+        var tabs = TabsIn(cond);
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -1117,6 +1128,10 @@ public sealed partial class Agent
             long now = Environment.TickCount64, checkMs = now - checkedAt;
             stats.NoteCheck(checkMs);
             if (met) return;
+            foreach (var tab in tabs)
+                if (hc.Docs.TryGetValue(tab, out var doc) && watched.GetValueOrDefault(tab) != doc
+                    && await PageWatch(tab, on: true) is { } on)
+                    watched[tab] = on;
             // Not met at once: a burst the plan left open ends before waiting. Met at once, it stays: a menu the step
             // before opened is still there for the next one (P2.T19).
             firstMiss?.Invoke();
@@ -1133,11 +1148,33 @@ public sealed partial class Agent
             // have spent the budget meanwhile, or the user kept typing.
             var poll = PollPlan.IntervalMs(now - start);
             var change = State.NextChange;
-            stats.NoteWake(byEvent: await Task.WhenAny(change, Task.Delay(poll, ct)) == change);
+            var dom = watched.Count > 0 ? Browser.NextDom : change;
+            var woke = await Task.WhenAny(change, dom, Task.Delay(poll, ct));
+            stats.NoteWake(byEvent: woke == change || woke == dom);
             long rest;
             while ((rest = Math.Min(Uia.PollDelayMs(read, checkedAt, Monitor.LastKeyTick), deadline - Environment.TickCount64)) > 0)
                 await Task.Delay((int)rest, ct);
         }
+    }
+
+    /// <summary>The tabs a condition reads (tN and tN.eM refs in any of its leaves); a malformed one is the evaluation's to report.</summary>
+    static List<int> TabsIn(JsonElement cond)
+    {
+        var tabs = new List<int>();
+        try
+        {
+            foreach (var (leaf, _) in Conditions.Leaves(cond))
+                if (ConditionSpec.Parse(leaf).Scope is { IsTab: true, Ref: { } r } && !tabs.Contains(r.ScopeId)) tabs.Add(r.ScopeId);
+        }
+        catch (UcaException) { }
+        return tabs;
+    }
+
+    /// <summary>Turns a tab page's DOM watch on or off; the document it answered from, null when the page did not answer.</summary>
+    async Task<string?> PageWatch(int tab, bool on)
+    {
+        try { return A.Str(await Browser.Page(tab, "watch", new { on }, CancellationToken.None, timeoutMs: 2000), "doc"); }
+        catch (UcaException) { return null; } // a closed or navigating tab: the wait polls as before
     }
 
     /// <summary>How long a wait stays frozen on a locked or secure desktop before it gives up.</summary>

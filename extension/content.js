@@ -333,9 +333,46 @@
     throw new Error(`BAD_ARGS action ${action} not supported on web elements`);
   }
 
+  // ---- watch (P3.T10b): DOM changes wake the daemon's waits on this tab instead of its next poll ----------------------
+  // Only while a wait asks for it: a count, so overlapping waits share one observer, and gone after 5 min without being
+  // asked again (a daemon that died mid-wait leaves nothing running). At most one signal per 150 ms, never postponed by
+  // further changes, so a page that keeps changing still wakes the wait within 150 ms. Shadow roots and frames are not
+  // observed: the daemon's own polling still covers them.
+  const WatchSignalMs = 150, WatchExpiryMs = 310_000;
+  let observer = null, watchers = 0, signalTimer = null, expiry = null;
+
+  function notifyDom() {
+    if (globalThis.__ucaOnDom) return globalThis.__ucaOnDom(); // tests
+    try { api?.runtime?.sendMessage?.({ uca_dom: true })?.catch?.(() => {}); } catch { /* extension reloaded */ }
+  }
+
+  function signal() {
+    if (signalTimer) return;
+    signalTimer = setTimeout(() => { signalTimer = null; notifyDom(); }, WatchSignalMs);
+  }
+
+  function watch({ on = true, reset = false }) {
+    watchers = reset ? 0 : Math.max(0, watchers + (on ? 1 : -1));
+    clearTimeout(expiry);
+    if (watchers > 0) {
+      if (!observer) {
+        observer = new MutationObserver(signal);
+        observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+      }
+      expiry = setTimeout(() => watch({ reset: true }), WatchExpiryMs);
+    } else if (observer) {
+      observer.disconnect();
+      observer = null;
+      clearTimeout(signalTimer);
+      signalTimer = null;
+    }
+    return { watching: watchers };
+  }
+
   function handle(op, a) {
     switch (op) {
       case "ping": return "pong";
+      case "watch": return watch(a);
       case "snapshot": return snapshot(a);
       case "find": return find(a);
       case "act": return act(a);

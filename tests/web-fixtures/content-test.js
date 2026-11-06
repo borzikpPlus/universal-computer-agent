@@ -28,5 +28,27 @@ async () => {
   check(document.getElementById('divbtn').dataset.clicked === 'yes', 'div button');
   check(/on$/.test(u('find', { sel: { role: 'check' } }).text), 'checkbox on');
   check(/STALE_REF/.test(u('act', { id: 9999, action: 'click' }).error), 'stale ref error');
+  // P3.T10b watch: changes signal within 150 ms (several coalesce into one), nothing once unwatched, counted per wait.
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const signals = [];
+  globalThis.__ucaOnDom = () => signals.push(performance.now());
+  const mutate = () => document.body.appendChild(document.createElement('span'));
+  mutate(); await sleep(250);
+  check(signals.length === 0, 'no signal without a watch');
+  check(u('watch', { on: true }).watching === 1, 'watch on');
+  const t0 = performance.now();
+  mutate(); mutate(); document.getElementById('status').setAttribute('data-x', '1');
+  await sleep(300);
+  check(signals.length === 1, `changes coalesce into one signal (got ${signals.length})`);
+  check(signals.length > 0 && signals[0] - t0 <= 200, `signal within 200 ms (took ${Math.round((signals[0] ?? 1e9) - t0)} ms)`);
+  u('watch', { on: true });
+  check(u('watch', { on: false }).watching === 1, 'a second wait keeps it on');
+  mutate(); await sleep(250);
+  check(signals.length === 2, 'still signals while one wait remains');
+  check(u('watch', { on: false }).watching === 0, 'last wait off');
+  mutate(); await sleep(250);
+  check(signals.length === 2, 'no signal once unwatched');
+  check(u('watch', { on: false }).watching === 0, 'never below zero');
+  delete globalThis.__ucaOnDom;
   return fails.length ? { FAIL: fails } : 'OK';
 }
