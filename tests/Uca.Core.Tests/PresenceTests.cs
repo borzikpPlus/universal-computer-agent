@@ -622,6 +622,32 @@ public class UserFocusSwitchTests
     }
 
     [Fact]
+    public void ADialogOfTheTargetIsAStealEvenRightAfterTheUsersEnter()
+    {
+        var t = AfterBurst();
+        _now += 300;
+        t.OnKey(0x0D, true); // Enter in their own chat, another process
+        t.OnKey(0x0D, false);
+        _now += 100;
+        Assert.False(t.Stolen(Target, TargetPid));
+        Assert.True(t.Stolen(Target, TargetPid, ownDialog: true));
+    }
+
+    [Fact]
+    public void ModifiersLostOnTheSecureDesktopDoNotTurnTypingIntoCommands()
+    {
+        var t = AfterBurst();
+        t.OnKey(0x5B, true); // Win+L: the release happens on the lock screen
+        t.OnKey(0x4C, true);
+        t.ResetModifiers();  // EVENT_SYSTEM_DESKTOPSWITCH
+        _now += UserFocusTracker.TimingMs + 1;
+        t.NoteActed(TargetPid);
+        t.OnKey(0x41, true); // plain typing after unlock
+        _now += 100;
+        Assert.True(t.Stolen(Target, TargetPid));
+    }
+
+    [Fact]
     public void AClickJustBeforeIsTheirsAndALoneModifierIsNot()
     {
         var t = AfterBurst();

@@ -175,14 +175,25 @@ public sealed class UserFocusTracker(Func<long>? clock = null)
     /// (a hotkey, Enter on a link: theirs, however UCA-like it looks). Plain typing does not count: those are the keys
     /// that must not land in a window that came up by itself.
     /// </summary>
-    public bool Stolen(long hwnd, int pid)
+    /// <param name="ownDialog">A dialog owned by a window of its own process while the user works in another process
+    /// (Save As of the target): no click or key in their own window opens it, so their input before it does not count.</param>
+    public bool Stolen(long hwnd, int pid, bool ownDialog = false)
     {
         lock (_lock)
         {
             long now = _clock();
             return hwnd != 0 && _user != 0 && hwnd != _user && _burstDepth == 0 && ActedRecently(pid, now)
-                && now - _commandTick > TimingMs;
+                && (ownDialog || now - _commandTick > TimingMs);
         }
+    }
+
+    /// <summary>
+    /// The desktop switched (lock, UAC, Ctrl+Alt+Del): modifier releases made there never reach the hooks, so held
+    /// Alt/Ctrl/Win flags would make every key afterwards look like a command or a switch.
+    /// </summary>
+    public void ResetModifiers()
+    {
+        lock (_lock) _alt = _ctrl = _altTab = _win = _winCombo = false;
     }
 
     /// <summary>A key press that can open or switch a window: Enter, an F-key, any key in a Ctrl, Alt or Win chord.</summary>

@@ -262,13 +262,34 @@ public sealed class UiThread : IDisposable
 
     void GuardFocus(nint root, int pid)
     {
-        if (ControlDisabled || FocusStolen is not { } stolen || !Focus.Stolen(root, pid)) return;
+        if (ControlDisabled || FocusStolen is not { } stolen) return;
         var user = (nint)Focus.UserWindow;
-        // A dialog of the user's own window is theirs to see; a hidden or minimized window cannot take the focus back.
-        if (!IsWindowVisible(user) || IsIconic(user) || OwnedBy(root, user)) return;
+        if (user == 0 || user == root) return;
+        // A dialog of the user's own window is theirs to see; a hidden, minimized or hung window cannot take the focus back.
+        if (!IsWindowVisible(user) || IsIconic(user) || IsHungAppWindow(user) || OwnedBy(root, user)) return;
+        GetWindowThreadProcessId(user, out uint userPid);
+        bool ownDialog = false;
+        if (GetWindow(root, GW_OWNER) is var owner and not 0)
+        {
+            GetWindowThreadProcessId(owner, out uint ownerPid);
+            ownDialog = ownerPid == (uint)pid && userPid != (uint)pid;
+        }
+        if (!Focus.Stolen(root, pid, ownDialog)) return;
         if (!_shield.TryBeginGuard(GuardLeaseMs, out int gen)) return; // a burst or background action holds its own
         stolen(root, user, gen);
     }
+
+    /// <summary>
+    /// A burst or background action ended: a steal during its wrap-up (after its give-back, before it ended) raised its
+    /// foreground event while the guard had to stay out, and no other will come. Judged again on the UI thread.
+    /// </summary>
+    public void RecheckSteal() => Post(() =>
+    {
+        var fg = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        if (fg == 0 || fg == (nint)Focus.UserWindow) return;
+        GetWindowThreadProcessId(fg, out uint pid);
+        GuardFocus(fg, (int)pid);
+    });
 
     static bool OwnedBy(nint w, nint owner)
     {
@@ -414,6 +435,8 @@ public sealed class UiThread : IDisposable
             switch (_shield.OnKey(ShieldOrigin(origin, activity), (uint)m, s->vkCode, s->scanCode, s->flags))
             {
                 case ShieldDecision.Hold or ShieldDecision.Swallow:
+                    // Keys the focus guard holds are the user typing: a burst must still wait for them to pause.
+                    if (activity == InputActivity.User && down && _shield.FocusGuardOpen) _monitor.MarkKey();
                     return 1;
                 case ShieldDecision.Abort:
                     _monitor.MarkInput();
@@ -442,6 +465,7 @@ public sealed class UiThread : IDisposable
         {
             // Lock, UAC, Ctrl+Alt+Del: releases made there never reach the hooks.
             Held.Reset();
+            Focus.ResetModifiers();
             return;
         }
         if (ev == EVENT_SYSTEM_FOREGROUND && hwnd != 0) OnForeground(GetAncestor(hwnd, GA_ROOT));
@@ -459,7 +483,11 @@ public sealed class UiThread : IDisposable
         GetWindowThreadProcessId(root, out uint pid);
         bool elevated = IsElevatedPid?.Invoke(pid) == true;
         // Input to an elevated window is invisible to the hooks: back from one, what they saw held means nothing.
-        if (_fgElevated && !elevated) Held.Reset();
+        if (_fgElevated && !elevated)
+        {
+            Held.Reset();
+            Focus.ResetModifiers();
+        }
         _fgElevated = elevated;
         if (Focus.OnForeground(root, (int)pid) == FocusAdoption.NotAdopted) GuardFocus(root, (int)pid);
     }

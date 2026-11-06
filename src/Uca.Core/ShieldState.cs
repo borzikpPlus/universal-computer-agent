@@ -131,7 +131,7 @@ public sealed class ShieldState(Func<long>? clock = null)
     long _escAt;
     bool _aborted, _open, _clicked, _movedMouse;
     // The open shield is the focus guard's (TryBeginGuard); _gen counts every Begin.
-    bool _focusGuard;
+    volatile bool _focusGuard;
     int _dropped, _gen;
 
     bool Shielding => _clock() < Volatile.Read(ref _until);
@@ -201,6 +201,9 @@ public sealed class ShieldState(Func<long>? clock = null)
             return true;
         }
     }
+
+    /// <summary>The open shield is the focus guard's (hook thread: its held keys still count as the user's activity).</summary>
+    public bool FocusGuardOpen => _focusGuard;
 
     /// <summary>The shield begun as <paramref name="gen"/> is still open and nobody took it over.</summary>
     public bool IsCurrent(int gen)
@@ -352,13 +355,14 @@ public sealed class ShieldState(Func<long>? clock = null)
         // heartbeat), when it would otherwise reach the agent's target that has the focus.
         bool burstEsc = vk == VkEsc && down && !wasDown && _kind == ShieldKind.Burst && Volatile.Read(ref _open);
         if (!Shielding && !burstEsc) return ShieldDecision.Pass;
-        if (vk == VkEsc) // the user wants their machine back now
+        bool killSwitch = vk == VkEsc && down && (_keyDown[0x11] || _keyDown[0xA2] || _keyDown[0xA3]) && (_keyDown[0x12] || _keyDown[0xA4] || _keyDown[0xA5]);
+        // The focus guard's Esc is a key like any other: the stealer is still in front, it belongs in the user's window.
+        if (vk == VkEsc && (!_focusGuard || killSwitch)) // the user wants their machine back now
         {
             Volatile.Write(ref _until, 0);
             lock (_lock) _aborted = true;
             // Ctrl and Alt were held back, so the system never sees the kill-switch hotkey: the caller honours it.
-            if (down && (_keyDown[0x11] || _keyDown[0xA2] || _keyDown[0xA3]) && (_keyDown[0x12] || _keyDown[0xA4] || _keyDown[0xA5]))
-                return ShieldDecision.KillSwitch;
+            if (killSwitch) return ShieldDecision.KillSwitch;
             if (_kind == ShieldKind.Guard) return ShieldDecision.Abort;
             // A burst. The release of a press made before it goes through: the system saw that press, an up does
             // nothing. A fresh press is swallowed whole; a repeat of an earlier (live) press only this once, so its

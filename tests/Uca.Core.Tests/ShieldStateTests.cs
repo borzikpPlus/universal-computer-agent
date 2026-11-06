@@ -97,6 +97,24 @@ public class ShieldStateTests
     }
 
     [Fact]
+    public void TheGuardHoldsEscLikeAnyKeyButNotTheKillSwitch()
+    {
+        var r = new ShieldRig();
+        Assert.True(r.S.TryBeginGuard(2000, out int gen));
+        Assert.Equal(Hold, r.Key(Esc, true));  // the stealer is in front: it would cancel the agent's dialog
+        Assert.Equal(Hold, r.Key(Esc, false));
+        Assert.Equal(Hold, r.Key(A, true));    // and the hold goes on
+        var end = r.S.EndIf(gen);
+        Assert.Equal([(KeyDown, Esc), (KeyUp, Esc), (KeyDown, A)], Keys(end!.Value.Held));
+        Assert.False(end.Value.Aborted);
+
+        Assert.True(r.S.TryBeginGuard(2000, out _));
+        r.Key(Ctrl, true);
+        r.Key(Alt, true);
+        Assert.Equal(ShieldDecision.KillSwitch, r.Key(Esc, true));
+    }
+
+    [Fact]
     public void AnExpiredGuardHandsNothingStaleToTheNextShield()
     {
         var r = new ShieldRig();
