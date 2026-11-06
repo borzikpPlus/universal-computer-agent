@@ -10,7 +10,7 @@ namespace Uca.Host;
 /// <summary>
 /// `uca install`: copies the build to %LOCALAPPDATA%\UCA\bin (so rebuilding never fights a running daemon),
 /// registers the native messaging host for Firefox/Chrome/Edge/Brave (HKCU only) and the MCP server in
-/// Claude Code (user scope). `uca uninstall` reverses the registrations. Idempotent.
+/// Claude Code (user scope), and writes the uca-apps skill (P3.T12). `uca uninstall` reverses the registrations. Idempotent.
 /// </summary>
 static class Install
 {
@@ -86,6 +86,7 @@ static class Install
         var (ok, output) = Claude($"mcp add -s user uca -- \"{exe}\" mcp");
         Console.WriteLine(ok ? "Claude Code: MCP server 'uca' added (user scope); restart Claude Code sessions to load it"
                              : "Claude Code registration failed: " + output.Trim());
+        Console.WriteLine(WriteSkill());
 
         Console.WriteLine($"""
 
@@ -107,9 +108,48 @@ static class Install
         Program.Stop();
         foreach (var key in HostKeys) Registry.CurrentUser.DeleteSubKeyTree(key, throwOnMissingSubKey: false);
         Claude("mcp remove uca -s user", quiet: true);
+        RemoveSkill();
         Console.WriteLine($"registrations removed; files kept in {Paths.Data}");
         Pause(own);
         return 0;
+    }
+
+    /// <summary>Where Claude Code looks for user skills: ~/.claude/skills, or under CLAUDE_CONFIG_DIR when that is set.</summary>
+    static string SkillFile() =>
+        Path.Combine(Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") is { Length: > 0 } dir ? dir
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude"),
+            "skills", AppsSkill.Name, "SKILL.md");
+
+    /// <summary>P3.T12: the uca-apps skill, rewritten on every install unless the user edited it (no marker line).</summary>
+    static string WriteSkill()
+    {
+        var file = SkillFile();
+        try
+        {
+            if (!AppsSkill.ShouldWrite(File.Exists(file) ? File.ReadAllText(file) : null))
+                return $"skill {AppsSkill.Name}: {file} has your own edits, kept";
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            File.WriteAllText(file, AppsSkill.Render(typeof(Install).Assembly.GetName().Version?.ToString(3) ?? "0.1.0"));
+            return $"skill {AppsSkill.Name} written to {file}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return $"skill {AppsSkill.Name} not written: {ex.Message}";
+        }
+    }
+
+    /// <summary>Removes the generated skill (an edited one stays) and its folder when nothing else is in it.</summary>
+    static void RemoveSkill()
+    {
+        var file = SkillFile();
+        try
+        {
+            if (!File.Exists(file) || !AppsSkill.ShouldWrite(File.ReadAllText(file))) return;
+            File.Delete(file);
+            var dir = Path.GetDirectoryName(file)!;
+            if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     /// <summary>A console window opened just for this command would vanish with the output still unread.</summary>
