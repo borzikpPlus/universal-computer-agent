@@ -1076,7 +1076,7 @@ public sealed partial class Agent
             NoteWait(stats);
             // Only the document it was asked on: a page that navigated meanwhile has no count of this wait's.
             foreach (var (tab, doc) in watched)
-                if (hc.Docs.GetValueOrDefault(tab) == doc) _ = PageWatch(tab, on: false);
+                _ = PageWatch(tab, on: false, doc); // the page ignores an "off" meant for a document it no longer shows
         }
     }
 
@@ -1119,6 +1119,9 @@ public sealed partial class Agent
                 deadline += Environment.TickCount64 - lockedAt;
             }
             var checkedAt = Environment.TickCount64;
+            // Before the check: a change that happens while it runs still wakes the next wait at once.
+            var change = State.NextChange;
+            var domNext = Browser.NextDom;
             hits?.Clear();
             // Each check is UI Automation work that can block on a busy app: never on the caller's thread. The thread
             // that runs it records which windows it read (their budget paces the next check) and charges it as polling.
@@ -1156,8 +1159,7 @@ public sealed partial class Agent
             // Only watched tabs to check: their pages say when they change, polling is the safety net (shadow roots and
             // frames are not observed), not the clock that finds the change.
             if (tabsOnly && watched.Count == tabs.Count) poll = Math.Max(poll, PollPlan.WatchedTabMs);
-            var change = State.NextChange;
-            var dom = watched.Count > 0 ? Browser.NextDom : change;
+            var dom = watched.Count > 0 ? domNext : change;
             var woke = await Task.WhenAny(change, dom, Task.Delay(poll, ct));
             stats.NoteWake(byEvent: woke == change || woke == dom, dom: woke == dom && dom != change);
             long rest;
@@ -1185,9 +1187,9 @@ public sealed partial class Agent
     }
 
     /// <summary>Turns a tab page's DOM watch on or off; the document it answered from, null when the page did not answer.</summary>
-    async Task<string?> PageWatch(int tab, bool on)
+    async Task<string?> PageWatch(int tab, bool on, string? doc = null)
     {
-        try { return A.Str(await Browser.Page(tab, "watch", new { on }, CancellationToken.None, timeoutMs: 2000), "doc"); }
+        try { return A.Str(await Browser.Page(tab, "watch", new { on, doc }, CancellationToken.None, timeoutMs: 2000), "doc"); }
         catch (UcaException) { return null; } // a closed or navigating tab: the wait polls as before
     }
 

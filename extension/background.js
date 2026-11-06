@@ -4,7 +4,7 @@ const api = globalThis.browser ?? globalThis.chrome;
 const HOST = "com.uca.bridge";
 // The bridge protocol (BridgeDoctor.Protocol in UCA): bump both whenever this extension changes. The daemon asks an
 // older one to reload itself, so a Load-unpacked install picks up the files a UCA update put in its folder.
-const BRIDGE = 5;
+const BRIDGE = 6;
 const isFirefox = typeof globalThis.browser !== "undefined" && api.runtime.getURL("").startsWith("moz-extension:");
 let port = null;
 let tabsTimer = null;
@@ -101,36 +101,62 @@ async function ensureContent(tabId) {
 // `frame "host" (not readable)` line for it. Its document is remembered per read: an id of a frame that loaded another
 // document since is refused (STALE_REF), like a page that navigated.
 const FRAME_ID_SPAN = 1_000_000;
-const frames = new Map(); // tabId -> { slots: Map(frameId -> slot), byslot: Map(slot -> {frameId, url, doc}), top }
+// Ids stay within Int32 (the daemon's refs): at most this many frame scripts per tab, the rest stay "not readable".
+const MAX_FRAME_SLOTS = 2000;
+// A frame that does not answer (still loading, busy, hostile) is skipped, never waited for by the whole tab.
+const FRAME_MS = 1500;
+const frames = new Map(); // tabId -> { next, byslot: Map(slot -> {frameId, url, doc, depth}), top }
 api.tabs.onRemoved.addListener((id) => frames.delete(id));
 
 function frameState(tabId) {
   let f = frames.get(tabId);
-  if (!f) frames.set(tabId, f = { slots: new Map(), byslot: new Map(), top: null });
+  if (!f) frames.set(tabId, f = { next: 0, byslot: new Map(), top: null });
   return f;
 }
+
+const within = (p, ms) => Promise.race([p, new Promise((_, j) => setTimeout(() => j(new Error("TIMEOUT frame did not answer")), ms))]);
 
 async function opaqueFrames(tabId) {
   let res;
   try {
-    res = await api.scripting.executeScript({ target: { tabId, allFrames: true }, func: () => [location.origin, location.href, !!globalThis.__ucaContent] });
+    res = await within(api.scripting.executeScript({ target: { tabId, allFrames: true }, injectImmediately: true,
+      func: () => {
+        const alive = Object.hasOwn(globalThis, "__ucaAlive") && globalThis.__ucaAlive();
+        const base = alive && Object.hasOwn(globalThis, "__ucaIdBase") ? Number(globalThis.__ucaIdBase) || 0 : null;
+        return [location.origin, location.href, base, location.ancestorOrigins?.length ?? 1];
+      } }), FRAME_MS);
   } catch { return []; }
   const top = res.find((r) => r.frameId === 0)?.result?.[0];
   const f = frameState(tabId);
+  // Slots already handed out live on in the frames' scripts (also after this worker restarted): new ones come after.
+  for (const r of res) if (Array.isArray(r.result) && r.result[2] != null) f.next = Math.max(f.next, Math.floor(r.result[2] / FRAME_ID_SPAN));
   const out = [];
   for (const r of res) {
     if (r.frameId === 0 || !Array.isArray(r.result) || (r.result[0] === top && top !== "null")) continue;
-    let slot = f.slots.get(r.frameId);
-    if (slot == null) f.slots.set(r.frameId, slot = f.slots.size + 1);
-    if (!r.result[2]) {
+    let slot = r.result[2] != null ? Math.floor(r.result[2] / FRAME_ID_SPAN) : null;
+    if (slot === 0) continue; // a live script without a frame base is not one of these: never numbered over
+    if (slot == null) {
+      // A new slot for every new document: an id from the frame's previous document can never name one of this one.
+      if (f.next >= MAX_FRAME_SLOTS) continue;
+      slot = ++f.next;
       try {
-        await api.scripting.executeScript({ target: { tabId, frameIds: [r.frameId] }, func: (b) => { globalThis.__ucaIdBase = b; }, args: [slot * FRAME_ID_SPAN] });
-        await api.scripting.executeScript({ target: { tabId, frameIds: [r.frameId] }, files: ["content.js"] });
-      } catch { continue; } // a frame that went away or refuses scripts stays "not readable"
+        const target = { tabId, frameIds: [r.frameId] };
+        await within(api.scripting.executeScript({ target, injectImmediately: true, func: (b) => { globalThis.__ucaIdBase = b; }, args: [slot * FRAME_ID_SPAN] }), FRAME_MS);
+        await within(api.scripting.executeScript({ target, injectImmediately: true, files: ["content.js"] }), FRAME_MS);
+      } catch { continue; } // a frame that went away, refuses scripts or does not answer stays "not readable"
     }
-    out.push({ frameId: r.frameId, slot, url: r.result[1] });
+    out.push({ frameId: r.frameId, slot, url: r.result[1], depth: r.result[3] });
   }
   return out;
+}
+
+async function frameAsk(tabId, fr, op, args) {
+  const f = frameState(tabId);
+  let r;
+  try { r = await within(api.tabs.sendMessage(tabId, { uca: op, args }, { frameId: fr.frameId }), FRAME_MS); } catch { return null; }
+  if (!r || r.error) return null;
+  f.byslot.set(fr.slot, { frameId: fr.frameId, url: fr.url, doc: r.doc, depth: fr.depth });
+  return r;
 }
 
 const hostOf = (url) => { try { return new URL(url).host; } catch { return ""; } };
@@ -141,10 +167,8 @@ async function withFrames(tabId, op, args, top) {
   let text = top.text ?? "", total = top.total ?? 0, count = top.count ?? 0;
   const ids = [...(top.ids ?? [])];
   for (const fr of await opaqueFrames(tabId)) {
-    let r;
-    try { r = await api.tabs.sendMessage(tabId, { uca: op, args }, { frameId: fr.frameId }); } catch { continue; }
-    if (!r || r.error) continue;
-    f.byslot.set(fr.slot, { frameId: fr.frameId, url: fr.url, doc: r.doc });
+    const r = await frameAsk(tabId, fr, op, args);
+    if (!r) continue;
     if (op === "find") {
       if (r.text) text += (text ? "\n" : "") + r.text;
       count += r.count ?? 0;
@@ -155,7 +179,8 @@ async function withFrames(tabId, op, args, top) {
     const body = (r.text ?? "").split("\n").filter((l) => l).map((l) => " " + l).join("\n");
     const section = `frame "${host}":` + (body ? "\n" + body : " (empty)");
     const marker = `frame "${host}" (not readable)`;
-    text = text.includes(marker) ? text.replace(marker, section) : text + (text ? "\n" : "") + section;
+    // A function, not a string: "$'" in a name the frame controls must not pull other lines into its section.
+    text = text.includes(marker) ? text.replace(marker, () => section) : text + (text ? "\n" : "") + section;
     total += r.total ?? 0;
   }
   return op === "find" ? { ...top, text, count, ids } : { ...top, text, total };
@@ -166,17 +191,32 @@ async function frameCall(tabId, op, args) {
   const fr = f.byslot.get(Math.floor(args.id / FRAME_ID_SPAN));
   if (!fr) throw new Error(`STALE_REF e${args.id}: its frame is gone; observe the tab again`);
   let r;
-  try { r = await api.tabs.sendMessage(tabId, { uca: op, args }, { frameId: fr.frameId }); }
-  catch { throw new Error(`STALE_REF e${args.id}: its frame is gone; observe the tab again`); }
+  try { r = await within(api.tabs.sendMessage(tabId, { uca: op, args }, { frameId: fr.frameId }), FRAME_MS * 2); }
+  catch { throw new Error(`STALE_REF e${args.id}: its frame is gone or does not answer; observe the tab again`); }
   if (r && r.error) throw new Error(r.error);
   if (r && r.doc !== fr.doc) throw new Error(`STALE_REF e${args.id}: its frame shows another document now; observe the tab again`);
   if (r && op === "act" && args.action === "rect") {
+    // A frame inside another frame of another origin: where it sits is that frame's secret. The DOM click still works.
+    if ((fr.depth ?? 1) > 1) throw new Error(`NOT_INTERACTABLE e${args.id} is in a nested frame of another origin: a real click there is not supported; click without method:"input"`);
     // Frame-relative: moved by where the frame sits in the top document, measured in its viewport.
     const at = await api.tabs.sendMessage(tabId, { uca: "frameRect", args: { url: fr.url } }, { frameId: 0 });
     if (!at || at.error) throw new Error(`NOT_INTERACTABLE e${args.id}: its frame was not found on the page`);
     Object.assign(r, { x: r.x + at.x, y: r.y + at.y, vw: at.vw, vh: at.vh });
   }
   return r && typeof r === "object" ? { ...r, doc: f.top ?? r.doc } : r;
+}
+
+// What a key press would hit, also inside a frame of another origin: the frame whose document has the focus answers.
+// One that cannot be asked stays role "frame" (the daemon then asks the user before an Enter or Space goes there).
+async function focusedIn(tabId) {
+  const top = await api.tabs.sendMessage(tabId, { uca: "focused", args: {} }, { frameId: 0 });
+  if (!top || top.error || !top.opaque) return top;
+  const f = frameState(tabId);
+  for (const fr of await opaqueFrames(tabId)) {
+    const r = await frameAsk(tabId, fr, "focused", {});
+    if (r && r.has && r.role && r.role !== "frame") return { ...r, doc: f.top ?? top.doc, frame: hostOf(fr.url) };
+  }
+  return { role: "frame", name: top.name, unreadable: true, doc: top.doc };
 }
 
 async function handle(method, p) {
@@ -210,6 +250,7 @@ async function handle(method, p) {
     case "page": {
       await ensureContent(p.tabId);
       const args = p.args ?? {};
+      if (p.op === "focused") return focusedIn(p.tabId);
       // An element of a frame the top document cannot read lives in that frame's own script (P3.T10d).
       if (typeof args.id === "number" && args.id >= FRAME_ID_SPAN) return frameCall(p.tabId, p.op, args);
       const r = await api.tabs.sendMessage(p.tabId, { uca: p.op, args }, { frameId: 0 });

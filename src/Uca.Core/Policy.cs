@@ -203,6 +203,10 @@ public static partial class RiskClassifier
                         ? Ask(Kinds.Overwrite, $"Ctrl+S overwrites the existing file \"{file}\"")
                         : Ok(Risk.R2, "saves a new document (Save As dialog)");
             }
+            // The focus is inside a frame of another origin the bridge could not read (a payment form): what Enter or
+            // Space would press there is unknown, so the user decides.
+            if (c.Role == "frame" && chords.Any(k => k.Key is "enter" or "space"))
+                return Ask(Kinds.Unknown, "Enter/Space goes into a frame of another origin that UCA cannot read");
             // Enter or Space on a focused button presses it (a key never clicks a screen point, so ByPoint is moot). Only
             // pressable elements: a page or a file item named "How to reset…" is not a button.
             if (!c.ByPoint && Pressable(c.Role) && chords.Any(k => k.Key is "enter" or "space") && ByLabel(c, messenger, system, "click") is { } pressed)

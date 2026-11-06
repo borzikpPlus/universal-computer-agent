@@ -1,14 +1,17 @@
 // UCA content script, injected on demand. Produces the same compact element lines as the desktop side
 // ("e12 button \"Send\" disabled") and performs DOM-level actions. Element ids are stable while the node lives.
 (() => {
-  if (globalThis.__ucaContent) return;
-  globalThis.__ucaContent = true;
   const api = globalThis.browser ?? globalThis.chrome;
+  // Own properties only: a page element with id="__ucaAlive" is a named property of window, not this script's. A script
+  // left from before an extension reload is dead (its runtime is gone): this one takes over then.
+  if (Object.hasOwn(globalThis, "__ucaAlive") && globalThis.__ucaAlive()) return;
+  globalThis.__ucaAlive = () => { try { return !!api?.runtime?.id; } catch { return false; } };
 
   const ids = new WeakMap();
   const els = new Map();
   // A frame of another origin numbers its elements from its slot's base (set by the background before it injects this).
-  let nextId = (globalThis.__ucaIdBase ?? 0) + 1;
+  const idBase = Object.hasOwn(globalThis, "__ucaIdBase") ? Number(globalThis.__ucaIdBase) || 0 : 0;
+  let nextId = idBase + 1;
   // This script instance = this document. Ids start over on every page, so the daemon refuses an eN from another one.
   const doc = Math.random().toString(36).slice(2, 10);
   const idOf = (el) => {
@@ -89,9 +92,13 @@
     return clip(n, role === "header" ? 120 : 80);
   }
 
+  // Passwords and card data (number, security code, expiry) are never read out: masked and flagged pwd.
+  const secret = (el) => el.tagName === "INPUT"
+    && (el.type === "password" || /\bcc-(number|csc|exp)/.test(el.getAttribute("autocomplete") ?? ""));
+
   function valueOf(el, role) {
     if (el.tagName === "INPUT") {
-      if (el.type === "password") return el.value ? "••••" : "";
+      if (secret(el)) return el.value ? "••••" : "";
       if (["checkbox", "radio", "button", "submit", "reset", "file", "image"].includes(el.type)) return "";
       return el.value;
     }
@@ -120,7 +127,7 @@
     const exp = el.getAttribute("aria-expanded");
     if (exp) f.push(exp === "true" ? "open" : "closed");
     if (el.readOnly && role === "edit") f.push("ro");
-    if (el.tagName === "INPUT" && el.type === "password") f.push("pwd");
+    if (secret(el)) f.push("pwd");
     if (el.required) f.push("required");
     if (el.tagName === "A" && el.target === "_blank") f.push("newtab");
     return f;
@@ -359,7 +366,9 @@
     signalTimer = setTimeout(() => { signalTimer = null; lastSignal = performance.now(); notifyDom(); }, WatchSignalMs - (now - lastSignal));
   }
 
-  function watch({ on = true, reset = false }) {
+  function watch({ on = true, reset = false, doc: forDoc = null }) {
+    // An "off" meant for the document this frame showed before is not this one's count.
+    if (!on && !reset && forDoc && forDoc !== doc) return { watching: watchers };
     watchers = reset ? 0 : Math.max(0, watchers + (on ? 1 : -1));
     clearTimeout(expiry);
     if (watchers > 0) {
@@ -398,15 +407,24 @@
       case "describe": {
         const el = byId(a.id);
         const role = roleOf(el) ?? el.tagName.toLowerCase();
-        return { role, name: nameOf(el, role), pwd: el.tagName === "INPUT" && el.type === "password" };
+        return { role, name: nameOf(el, role), pwd: secret(el) };
       }
       case "focused": {
-        // What a key press would hit: the focused element, through open shadow roots.
+        // What a key press would hit: the focused element, through open shadow roots and frames this script can read.
+        // Focus inside a frame of another origin is that frame's to tell (the background asks it): role "frame" here.
         let el = document.activeElement;
-        while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
-        if (!el || el === document.body || el === document.documentElement) return { role: null, name: null };
+        for (let depth = 0; depth < 10; depth++) {
+          while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+          if (!el || (el.tagName !== "IFRAME" && el.tagName !== "FRAME")) break;
+          const host = opaqueFrame(el);
+          if (host !== null) return { role: "frame", name: host, opaque: true, has: document.hasFocus() };
+          const inner = el.contentDocument?.activeElement;
+          if (!inner || inner === el.contentDocument.body || inner === el.contentDocument.documentElement) break;
+          el = inner;
+        }
+        if (!el || el === document.body || el === document.documentElement) return { role: null, name: null, has: document.hasFocus() };
         const role = roleOf(el) ?? el.tagName.toLowerCase();
-        return { id: idOf(el), role, name: nameOf(el, role), pwd: el.tagName === "INPUT" && el.type === "password" };
+        return { id: idOf(el), role, name: nameOf(el, role), pwd: secret(el), has: document.hasFocus() };
       }
     }
     return { error: "unknown op " + op };

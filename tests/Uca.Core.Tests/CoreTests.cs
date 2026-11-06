@@ -108,6 +108,20 @@ public class RiskTests
     static Risk R(string action, string? app = null, string? name = null, string? keys = null, string? text = null, string? role = "button", bool pwd = false) =>
         RiskClassifier.Classify(new ActionContext { Action = action, App = app, Name = name, Keys = keys, Text = text, Role = role, TargetIsPassword = pwd }).Risk;
 
+    /// <summary>Focus inside a frame of another origin the bridge could not read (a payment form): Enter/Space asks.</summary>
+    [Theory]
+    [InlineData("Enter")]
+    [InlineData("Space")]
+    [InlineData("Tab Enter")]
+    public void EnterIntoAnUnreadableFrameAsks(string keys)
+    {
+        var v = RiskClassifier.Classify(new ActionContext { Action = "key", App = "chrome", Keys = keys, Role = "frame", Name = "js.stripe.com" });
+        Assert.Equal((Risk.R3, Kinds.Unknown), (v.Risk, v.Kind));
+    }
+
+    [Fact]
+    public void OtherKeysIntoAFrameDoNot() => Assert.NotEqual(Risk.R3, R("key", "chrome", "js.stripe.com", keys: "Down", role: "frame"));
+
     [Theory]
     [InlineData("Send")]
     [InlineData("Отправить")]

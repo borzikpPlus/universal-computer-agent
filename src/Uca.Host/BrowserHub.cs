@@ -52,14 +52,14 @@ public sealed class BrowserHub
 
     void WriteStatus()
     {
-        object[] conns;
-        lock (_lock) conns = [.. _conns.Where(c => c.Bridge >= 0).Select(c => new { browser = c.Browser, version = c.Version, bridge = c.Bridge })];
         try
         {
             using var me = System.Diagnostics.Process.GetCurrentProcess();
-            var json = JsonSerializer.Serialize(new { pid = Environment.ProcessId, started = Stamp(me.StartTime), conns });
-            lock (_statusLock)
+            lock (_statusLock) // the state read and written as one: a hello and a disconnect at once never leave the older one
             {
+                object[] conns;
+                lock (_lock) conns = [.. _conns.Where(c => c.Bridge >= 0).Select(c => new { browser = c.Browser, version = c.Version, bridge = c.Bridge })];
+                var json = JsonSerializer.Serialize(new { pid = Environment.ProcessId, started = Stamp(me.StartTime), conns });
                 var tmp = StatusFile + ".tmp";
                 File.WriteAllText(tmp, json);
                 File.Move(tmp, StatusFile, overwrite: true);

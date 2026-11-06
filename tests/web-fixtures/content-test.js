@@ -11,6 +11,8 @@ async () => {
   check(!/Hidden|Aria hidden/.test(snap.text), 'hidden elements must be skipped');
   check(/Shadow button/.test(snap.text) && /In frame/.test(snap.text), 'shadow DOM and same-origin iframe');
   check(/"Пароль" ="••••" pwd/.test(snap.text), 'password masked');
+  check(/"Карта" ="••••" pwd/.test(snap.text) && !snap.text.includes('4111'), 'card number masked like a password');
+  check(/^e1 /m.test(snap.text), 'ids start at 1 although the page has an element id="__ucaIdBase"');
   check(/1 below the viewport/.test(snap.text), 'offscreen summary');
   check(/^frame "localhost:\d+" \(not readable\)$/m.test(snap.text), 'cross-origin frame listed as not readable');
   check(!/frame/.test(u('find', { sel: { role: 'frame' } }).text), 'an unreadable frame is never a find result');

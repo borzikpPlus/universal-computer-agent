@@ -518,7 +518,11 @@ public sealed partial class Agent
         await Browser.TabCall(tabRef, "tabs.activate", null, 5000, ct);
         await BringBrowserWindow(tab);
         var rect = await Browser.Page(tabRef, "act", new { id, action = "rect" }, ct);
-        double x = Num(rect, "x"), y = Num(rect, "y"), w = Num(rect, "w"), h = Num(rect, "h"), vw = Num(rect, "vw");
+        double x = Num(rect, "x"), y = Num(rect, "y"), w = Num(rect, "w"), h = Num(rect, "h"), vw = Num(rect, "vw"), vh = Num(rect, "vh");
+        // The point must be on the page's viewport: anywhere else a real click hits whatever is there instead.
+        double cx = x + w / 2, cy = y + h / 2;
+        if (w <= 0 || h <= 0 || cx < 0 || cy < 0 || (vw > 0 && cx > vw) || (vh > 0 && cy > vh))
+            throw new UcaException(ErrorCodes.NotInteractable, $"e{id} is not on the visible page ({cx:0},{cy:0} of {vw:0}x{vh:0}); scroll it into view, or click without method:\"input\"");
         var win = BrowserWindow(Browser.Tab(tabRef)) ?? throw new UcaException(ErrorCodes.TargetNotFound, "browser window not found");
         var docs = Uia.Find((nint)win.Handle, new Selector { Role = "doc" }, limit: 40);
         var doc = docs.FirstOrDefault(d => d.Value == tab.Url && !d.Has(ElementFlags.Offscreen))

@@ -17,6 +17,7 @@
 <form id="f" onsubmit="event.preventDefault(); document.getElementById('status').textContent = 'submitted:' + new FormData(this).get('email');">
   <label for="email">Email</label> <input id="email" name="email" type="email" placeholder="you@example.com">
   <label>Пароль <input id="pwd" type="password" value="secret123"></label>
+  <label>Карта <input id="card" autocomplete="cc-number" value="4111111111111111"></label>
   <label><input id="agree" type="checkbox"> Согласен с условиями</label>
   <select id="city" aria-label="Город"><option value="kyiv">Киев</option><option value="odesa">Одесса</option></select>
   <textarea id="note" aria-label="Комментарий"></textarea>
@@ -33,6 +34,8 @@
 <div aria-hidden="true"><button>Aria hidden</button></div>
 <button aria-expanded="false" aria-label="Меню"><span>☰</span></button>
 <div id="host"></div>
+<!-- DOM clobbering bait: named properties of window must not pass for the content script's own globals. -->
+<div id="__ucaAlive"></div><div id="__ucaIdBase"></div><div id="__ucaContent"></div>
 <iframe id="frame" srcdoc="<button id='inframe'>In frame</button>" style="height:60px"></iframe>
 <!-- Cross-origin (localhost vs 127.0.0.1): the content script cannot enter it and lists it as not readable. -->
 <iframe id="xframe" style="height:40px"></iframe>
