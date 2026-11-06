@@ -445,6 +445,32 @@ public class UserFocusSwitchTests
     }
 
     [Fact]
+    public void ASwitchAwayRightAfterAGiveBackIsAFocusFight()
+    {
+        var t = New();
+        t.NoteGiveBack(UserWin);
+        _now += 500;
+        AltTab(t, 200);
+        _now += 30;
+        Assert.Equal(FocusAdoption.Switch, t.OnForeground(Other, OtherPid));
+        _now += 100;
+        t.OnClick(Third, shell: false);
+        t.OnForeground(Third, ThirdPid); // a second switch after the same give-back counts once
+        Assert.Equal(1, t.TakeFights());
+        Assert.Equal(0, t.TakeFights()); // taken
+
+        // Later than FightMs, or back to the window UCA gave back: no fight.
+        t.NoteGiveBack(Third);
+        _now += UserFocusTracker.FightMs + 1;
+        t.OnClick(Other, shell: false);
+        t.OnForeground(Other, OtherPid);
+        t.NoteGiveBack(Other);
+        _now += 100;
+        t.OnClick(Other, shell: false);
+        Assert.Equal(0, t.TakeFights());
+    }
+
+    [Fact]
     public void OneGestureSwitchesOnce()
     {
         // A staging window and the pick right after it are both adopted; a window popping up later is not.

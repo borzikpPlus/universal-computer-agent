@@ -45,6 +45,20 @@ public sealed class UserFocusTracker(Func<long>? clock = null)
 
     public long UserWindow => Volatile.Read(ref _user);
 
+    /// <summary>A physical switch or click to another window this soon after a give-back is a focus fight (P0.T3b).</summary>
+    public const int FightMs = 2000;
+    long _gaveBack, _gaveBackTick = Never;
+    int _fights;
+
+    /// <summary>UCA just handed the foreground back to this window (end of a burst).</summary>
+    public void NoteGiveBack(long hwnd)
+    {
+        lock (_lock) (_gaveBack, _gaveBackTick) = (hwnd, _clock());
+    }
+
+    /// <summary>Focus fights since the last call: the user switched or clicked away from what UCA gave back, within FightMs.</summary>
+    public int TakeFights() => Interlocked.Exchange(ref _fights, 0);
+
     /// <summary>When the user last made a window-switch gesture: a switch is activity, and a burst waits it out.</summary>
     public long LastSwitchTick => Volatile.Read(ref _switchTick);
 
@@ -202,6 +216,13 @@ public sealed class UserFocusTracker(Func<long>? clock = null)
 
     FocusAdoption Adopt(long hwnd, FocusAdoption how = FocusAdoption.Timing)
     {
+        // The user's own gesture away from the window UCA just gave back: that was not where they wanted to be (or UCA's
+        // hand-back got in their way). Counted once per give-back.
+        if (how is FocusAdoption.Click or FocusAdoption.Switch && _gaveBack != 0 && hwnd != _gaveBack && _clock() - _gaveBackTick <= FightMs)
+        {
+            Interlocked.Increment(ref _fights);
+            _gaveBack = 0;
+        }
         Volatile.Write(ref _user, hwnd);
         _pending = 0;
         // A click in another window long ago must not adopt that window later, when it activates itself.

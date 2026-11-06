@@ -128,7 +128,9 @@ public static class JournalStats
         int peeks = steps.Count(e => e.Flag("peek"));
         sb.Append($"  подглядываний {peeks}, в день {N(days == 0 ? 0 : (double)peeks / days)}\n");
         var guard = all.Where(e => e.Kind == "focus_guard").ToList();
-        sb.Append($"  перехватов фокуса удержано {guard.Count}, фокус возвращён {guard.Count(e => e.Flag("back"))}\n");
+        sb.Append($"  перехватов фокуса удержано {guard.Count}, фокус возвращён {guard.Count(e => e.Flag("back"))}; " +
+                  $"борьба за фокус {N(all.Where(e => e.Kind == "focus_fight").Sum(e => e.Num("n") ?? 0))} " +
+                  $"(переключились сами за {UserFocusTracker.FightMs / 1000} с после возврата)\n");
         var launches = all.Where(e => e.Kind == "launch").ToList();
         if (launches.Count > 0)
         {

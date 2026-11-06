@@ -59,7 +59,12 @@ public sealed partial class Agent
         if (Windows.Describe(user) is not { } uw || uw.Has(WindowFlags.Minimized)) return;
         long start = Environment.TickCount64;
         try { GiveBackLoop(user, minMs, stop); }
-        finally { Dist().NoteGiveBack(Environment.TickCount64 - start, WindowService.Foreground() == user); }
+        finally
+        {
+            bool back = WindowService.Foreground() == user;
+            Dist().NoteGiveBack(Environment.TickCount64 - start, back);
+            if (back) Ui.Focus.NoteGiveBack(user); // a switch away from it right after is a focus fight
+        }
     }
 
     void GiveBackLoop(nint user, int minMs, Func<bool>? stop)

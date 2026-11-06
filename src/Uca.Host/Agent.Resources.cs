@@ -81,6 +81,8 @@ public sealed partial class Agent
                 Journal.Write(new() { ["kind"] = "hooks", ["state"] = change, ["mouse"] = mouse, ["kbd"] = keys });
                 Host.Log.Write($"hooks {change}: input the system saw did not reach UCA's hooks" + (change == "recovered" ? " (they see it again)" : ""));
             }
+            // The user switched away from a window UCA had just given back (P0.T3b; `uca report --interference`).
+            if (Ui.Focus.TakeFights() is var fights and > 0) Journal.Write(new() { ["kind"] = "focus_fight", ["n"] = fights });
         }
         catch (Exception ex) { Host.Log.Error(ex, "hook watch"); }
     }
