@@ -108,13 +108,17 @@ public class BridgeDoctorTests
     }
 
     [Fact]
-    public void AsksAnOlderExtensionToReloadAtMostOncePerTenMinutes()
+    public void AsksAnOlderExtensionToReloadAFewTimesPerTenMinutes()
     {
-        Assert.True(BridgeDoctor.ShouldAskReload(0, lastAskedTick: 0, now: 5));
-        Assert.False(BridgeDoctor.ShouldAskReload(0, lastAskedTick: 1000, now: 1000 + BridgeDoctor.ReloadEveryMs - 1));
-        Assert.True(BridgeDoctor.ShouldAskReload(0, lastAskedTick: 1000, now: 1000 + BridgeDoctor.ReloadEveryMs));
-        Assert.False(BridgeDoctor.ShouldAskReload(BridgeDoctor.Protocol, 0, 5));
-        Assert.False(BridgeDoctor.ShouldAskReload(BridgeDoctor.Protocol + 1, 0, 5)); // newer: a reload would not help
+        Assert.True(BridgeDoctor.ShouldAskReload(0, [], now: 5));
+        // Each profile of the brand gets its ask (nothing tells them apart), but a folder of old files cannot loop.
+        long[] three = [1000, 2000, 3000], four = [1000, 2000, 3000, 4000];
+        Assert.True(BridgeDoctor.ShouldAskReload(0, three, now: 5000));
+        Assert.False(BridgeDoctor.ShouldAskReload(0, four, now: 5000));
+        Assert.False(BridgeDoctor.ShouldAskReload(0, four, now: 1000 + BridgeDoctor.ReloadEveryMs - 1));
+        Assert.True(BridgeDoctor.ShouldAskReload(0, four, now: 1000 + BridgeDoctor.ReloadEveryMs)); // the first one expired
+        Assert.False(BridgeDoctor.ShouldAskReload(BridgeDoctor.Protocol, [], 5));
+        Assert.False(BridgeDoctor.ShouldAskReload(BridgeDoctor.Protocol + 1, [], 5)); // newer: a reload would not help
     }
 
     /// <summary>The extension and UCA must speak the same protocol number, or every hello asks for a reload.</summary>

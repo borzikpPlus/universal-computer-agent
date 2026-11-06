@@ -43,7 +43,7 @@ public sealed class BrowserHub
         public List<JsonElement> Tabs = [];
     }
 
-    readonly Dictionary<string, long> _reloadAsked = [];
+    readonly Dictionary<string, List<long>> _reloadAsked = [];
     TaskCompletionSource _dom = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Completes on the next DOM change a watched tab reports (P3.T10b): waits on tabs check again then.</summary>
@@ -157,8 +157,10 @@ public sealed class BrowserHub
                         lock (_lock)
                         {
                             long now = Environment.TickCount64;
-                            ask = BridgeDoctor.ShouldAskReload(c.Bridge, _reloadAsked.GetValueOrDefault(c.Browser), now);
-                            if (ask) _reloadAsked[c.Browser] = now;
+                            if (!_reloadAsked.TryGetValue(c.Browser, out var asked)) _reloadAsked[c.Browser] = asked = [];
+                            asked.RemoveAll(t => now - t >= BridgeDoctor.ReloadEveryMs);
+                            ask = BridgeDoctor.ShouldAskReload(c.Bridge, asked, now);
+                            if (ask) asked.Add(now);
                         }
                         if (ask)
                         {

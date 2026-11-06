@@ -105,11 +105,13 @@ public static class BridgeDoctor
 
     /// <summary>
     /// The daemon asks an attached extension to reload itself (it then picks up the files installed since) when it is
-    /// older than this UCA, at most once per browser in <see cref="ReloadEveryMs"/>: one whose folder holds old files too
-    /// would otherwise reload forever.
+    /// older than this UCA, at most <see cref="ReloadAsks"/> times per browser brand in <see cref="ReloadEveryMs"/>: one
+    /// whose folder holds old files too would otherwise reload forever. Several asks, not one: each profile of that
+    /// brand runs an extension of its own, and nothing it says tells the profiles apart.
     /// </summary>
-    public static bool ShouldAskReload(int bridge, long lastAskedTick, long now) =>
-        bridge < Protocol && (lastAskedTick == 0 || now - lastAskedTick >= ReloadEveryMs);
+    /// <param name="askedTicks">When this brand was asked before (oldest first; the caller drops the expired ones).</param>
+    public static bool ShouldAskReload(int bridge, IReadOnlyCollection<long> askedTicks, long now) =>
+        bridge < Protocol && askedTicks.Count(t => now - t < ReloadEveryMs) < ReloadAsks;
 
-    public const int ReloadEveryMs = 600_000;
+    public const int ReloadEveryMs = 600_000, ReloadAsks = 4;
 }
