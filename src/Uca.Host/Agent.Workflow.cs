@@ -22,7 +22,9 @@ public sealed partial class Agent
                 foreach (var w in all)
                     sb.Append(WorkflowStore.Signature(w))
                       .Append(w.Description is { Length: > 0 } d ? " — " + Format.Clip(d, 80) : "")
-                      .Append($" [{w.Runs - w.Fails}/{w.Runs} ok]\n");
+                      .Append($" [{w.Runs - w.Fails}/{w.Runs} ok]")
+                      .Append(WorkflowStore.Demoted(w) ? $" (failed {w.Streak}x in a row: check the app still looks the same, then save again)" : "")
+                      .Append('\n');
                 return sb.ToString();
             }
             case "get":
@@ -56,12 +58,18 @@ public sealed partial class Agent
                 var plan = JsonSerializer.SerializeToElement(new { steps = w.Steps, stopOnError = true });
                 var title = $"workflow {w.Name}";
                 var text = await Run(s, plan, progress, ct, args, title);
-                Workflows.Record(w.Name, ok: text.StartsWith(title + " ok", StringComparison.Ordinal));
+                bool ok = text.StartsWith(title + " ok", StringComparison.Ordinal);
+                // The user stopping it (Esc, a declined confirmation) says nothing about the recipe: no failure counted.
+                bool byUser = !ok && StepError().Matches(text).Any(m => IsStop(m.Groups[1].Value));
+                Workflows.Record(w.Name, ok, byUser);
                 return text;
             }
         }
         throw new UcaException(ErrorCodes.BadArgs, "op: run | save | list | get | delete");
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@" ERR ([A-Z_]+):")]
+    private static partial System.Text.RegularExpressions.Regex StepError();
 
     static UcaException NotFound(string? name) =>
         new(ErrorCodes.TargetNotFound, $"no workflow '{name}' (op list shows saved ones)");

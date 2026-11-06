@@ -22,6 +22,8 @@ public sealed partial class WorkflowStore(string dir)
         public required JsonElement Steps { get; set; }
         public int Runs { get; set; }
         public int Fails { get; set; }
+        /// <summary>Failures in a row; at <see cref="DemoteAfter"/> the workflow leaves the tool description (P1.T11).</summary>
+        public int Streak { get; set; }
         public string? LastRun { get; set; }
         public string Created { get; init; } = DateTimeOffset.Now.ToString("O");
     }
@@ -120,13 +122,22 @@ public sealed partial class WorkflowStore(string dir)
         }
     }
 
-    public void Record(string name, bool ok)
+    /// <summary>
+    /// Two failures in a row: the app changed under the recipe. It is no longer offered in the tool description (the
+    /// model would keep picking a broken recipe), stays runnable by name, and one clean run (or a new save) brings it back.
+    /// </summary>
+    public const int DemoteAfter = 2;
+
+    public static bool Demoted(Workflow w) => w.Streak >= DemoteAfter;
+
+    public void Record(string name, bool ok, bool byUser = false)
     {
         lock (_lock)
         {
             if (Get(name) is not { } w) return;
             w.Runs++;
-            if (!ok) w.Fails++;
+            if (!ok && !byUser) w.Fails++;
+            if (!byUser) w.Streak = ok ? 0 : w.Streak + 1;
             w.LastRun = DateTimeOffset.Now.ToString("O");
             File.WriteAllText(PathOf(w.Name), JsonSerializer.Serialize(w, Opts));
         }
@@ -137,7 +148,7 @@ public sealed partial class WorkflowStore(string dir)
 
     public string Summary(int max)
     {
-        var all = List();
+        var all = List().Where(w => !Demoted(w)).ToList();
         if (all.Count == 0) return "";
         var sb = new StringBuilder(" Saved: ");
         sb.Append(string.Join("; ", all.Take(max).Select(w => Signature(w) + (w.Description is { Length: > 0 } d ? " — " + Format.Clip(d, 50) : ""))));
