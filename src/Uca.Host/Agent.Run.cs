@@ -124,12 +124,28 @@ public sealed partial class Agent
                     if (!await Retry(s, group.EnumerateArray().ToList(), Math.Clamp(tries, 1, 10), A.Int(st, "delayMs") ?? 500, rc, no, depth, ct))
                         return false;
                 }
-                else if (A.Str(st, "as") is { } name && A.Get(st, "read") is { } what)
+                else if (A.Get(st, "read") is { ValueKind: JsonValueKind.Object } what && (A.Str(st, "as") is not null || A.Bool(st, "show")))
                 {
-                    var value = await ReadValue(s, what, A.Str(st, "prop") ?? "value", ct);
-                    rc.Vars[name] = value;
-                    rc.Assigned.Add(name);
-                    rc.Out.Append(no).Append(" ok read ").Append(name).Append("=\"").Append(Format.Fence(Format.Clip(value, 60))).Append("\"\n");
+                    var name = A.Str(st, "as");
+                    var prop = A.Str(st, "prop") ?? "value";
+                    // all:true: every element the query matches, in one step instead of one turn each (P3.T9).
+                    var values = A.Bool(st, "all")
+                        ? ReadAll(s, what, prop, Math.Clamp(A.Int(st, "max") ?? MaxReadAll, 1, MaxReadAll))
+                        : [await ReadValue(s, what, prop, ct)];
+                    var value = string.Join("\n", values);
+                    if (name is not null)
+                    {
+                        rc.Vars[name] = value;
+                        rc.Assigned.Add(name);
+                    }
+                    rc.Out.Append(no).Append(" ok read");
+                    if (A.Bool(st, "all")) rc.Out.Append(' ').Append(values.Count).Append(" item(s)");
+                    if (name is not null && !A.Bool(st, "show")) rc.Out.Append(' ').Append(name).Append("=\"").Append(Format.Fence(Format.Clip(value, 60))).Append('"');
+                    else if (name is not null) rc.Out.Append(" as ").Append(name);
+                    rc.Out.Append('\n');
+                    // show:true: what was read, for the model to see (app text: fenced as untrusted).
+                    if (A.Bool(st, "show"))
+                        rc.Out.Append(Format.Untrusted("ui", Format.ClipBlock(A.Bool(st, "all") ? string.Concat(values.Select(v => "- " + v.Replace('\n', ' ') + "\n")) : value + "\n", MaxShowChars)));
                 }
                 else if (A.Obj(st, "set") is { } set)
                 {
@@ -204,6 +220,42 @@ public sealed partial class Agent
         if (waitMs <= 0) return Eval(s, cond);
         try { await WaitFor(s, cond, waitMs, ct); return true; }
         catch (UcaException e) when (e.Code == ErrorCodes.Timeout) { return false; }
+    }
+
+    const int MaxReadAll = 20, MaxShowChars = 2000;
+
+    /// <summary>
+    /// read with all:true: the prop of every element the query matches in a desktop window (at most max, tree order),
+    /// with the same window checks as one read (elevated, UCA's own, tray-hidden).
+    /// </summary>
+    List<string> ReadAll(Session s, JsonElement what, string prop, int max)
+    {
+        var query = (A.Obj(what, "query") is { } q ? Selector.FromJson(q) : null)
+            ?? throw new UcaException(ErrorCodes.BadArgs, "read all:true needs a query (which elements to read)");
+        if (IsTabRef(A.Str(what, "target"), out _))
+            throw new UcaException(ErrorCodes.BadArgs, "read all:true reads desktop windows; for a page use observe {target:\"t3\",text:true}");
+        var winSel = A.Obj(what, "window") is { } w ? WindowSelector.FromJson(w) : null;
+        // Reading is not acting: later steps without a target keep typing where the plan worked last.
+        var (lastWindow, lastOwner, field) = (s.LastWindow, s.LastOwner, s.Field);
+        nint hwnd;
+        int? within;
+        try { (hwnd, within) = ResolveScope(s, A.Str(what, "target"), winSel); }
+        finally { (s.LastWindow, s.LastOwner, s.Field) = (lastWindow, lastOwner, field); }
+        var info = Windows.Describe(hwnd) ?? throw new UcaException(ErrorCodes.StaleRef, "window closed");
+        if (info.Has(WindowFlags.Elevated))
+            throw new UcaException(ErrorCodes.ElevatedTarget, $"{info.Id} {info.App} runs as administrator; UCA cannot control it (by design)");
+        NotOwnWindow(info);
+        TrayWindows.RefuseRead(info);
+        s.RefWindows.TryAdd(hwnd, 0);
+        var values = new List<string>();
+        foreach (var n in Uia.Find(hwnd, query, within, limit: max))
+            values.Add(n.Has(ElementFlags.Password) ? "(password field)" : prop switch
+            {
+                "name" => n.Name,
+                "text" => Uia.ReadText(Uia.Resolve(hwnd, n.Id), MaxShowChars),
+                _ => string.IsNullOrEmpty(n.Value) ? n.Name : n.Value,
+            });
+        return values;
     }
 
     /// <summary>Value / name / text of a desktop or web element, for use as ${var} in later steps.</summary>

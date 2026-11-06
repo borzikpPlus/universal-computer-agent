@@ -50,10 +50,12 @@ public class ToolTextTests
         // Batch 3: output forms the model meets in observe and cannot guess (within the cap, nothing left to dedupe).
         ("P3.T5 (pays: cap): observe shows canvas/RDP text as OCR refs, capture is for what it still cannot read",
          "and costs far less than screenshots. Only UI that observe cannot read (canvas, games) →",
-         "and costs far less than screenshots; canvas text shows as \"eN … ocr\" refs. Still unreadable (games) →"),
+         "and costs far less than screenshots; canvas text shows as \"eN … ocr\" refs. Else (games) →"),
         ("P3.T8 (pays: cap): folded lists say how to read them, and an explicit max shows every line",
          "interactive elements. query: search.",
-         "interactive elements; long lists fold (\"+N folded (observe eN)\"; max:N unfolds). query: search."),
+         "interactive elements; lists fold (\"+N folded (observe eN)\"; max:N unfolds). query: search."),
+        ("P3.T9 (pays: cap, and a turn per item read): a plan's read takes every match and can show what it read",
+         "prop?:value|name|text,as:\"x\"}", "prop?:value|name|text,as?:\"x\",all?,show?}"),
     ];
 
     static string Baseline() =>
