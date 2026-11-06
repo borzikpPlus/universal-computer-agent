@@ -267,12 +267,15 @@ public sealed partial class Agent
                 };
             elem = ids[Math.Clamp(nth ?? 0, 0, ids.Count - 1)];
         }
+        // Protocol 8: the element's value (typing appends to it, so the dialog shows it) and the button an Enter in it submits.
+        string? fieldNow = null, submitNow = null;
         async Task<(string? Role, string? Name, bool Pwd)> Describe()
         {
             if (elem is int id)
             {
                 var info = await Browser.Page(r.ScopeId, "describe", new { id }, ct);
                 CheckDoc(s, r.ScopeId, info);
+                (fieldNow, submitNow) = (A.Str(info, "value"), A.Str(info, "submit"));
                 return (A.Str(info, "role"), A.Str(info, "name"), A.Bool(info, "pwd"));
             }
             if (action != "key") return default;
@@ -281,6 +284,7 @@ public sealed partial class Agent
             try
             {
                 var f = await Browser.Page(r.ScopeId, "focused", new { }, ct);
+                (fieldNow, submitNow) = (A.Str(f, "value"), A.Str(f, "submit"));
                 return (A.Str(f, "role"), A.Str(f, "name"), false);
             }
             catch (UcaException) { return default; }
@@ -293,7 +297,10 @@ public sealed partial class Agent
             Action = action, App = tab.Browser, WindowTitle = tab.Title, Host = HostOf(tab.Url),
             Role = role, Name = name, Keys = A.Str(a, "keys"), Text = A.Str(a, "text") ?? A.Str(a, "value"), Op = A.Str(a, "op"), TargetIsPassword = pwd,
         };
-        var risk = await Confirm(ctx, elem is null ? tab.Ref : $"{tab.Ref}.e{elem} {role} \"{Format.Clip(name, 40)}\"", null, ct, tab.Url);
+        var risk = await Confirm(ctx, elem is null ? tab.Ref : $"{tab.Ref}.e{elem} {role} \"{Format.Clip(name, 40)}\"",
+            action == "type" && !A.Bool(a, "clear") || action == "key" ? fieldNow : null, ct, tab.Url);
+        // What the user approved (or a policy rule allowed): an Enter's form button of that same kind is covered by it.
+        string? approvedKind = risk == Risk.R3 ? RiskClassifier.Classify(ctx).Kind : null;
         if (_approved is { } ok)
         {
             // The user may have taken minutes: the tab, its page and the element are read again and must be the approved
@@ -351,6 +358,7 @@ public sealed partial class Agent
             case "key":
             {
                 var chords = KeySyntax.Parse(A.Str(a, "keys") ?? throw new UcaException(ErrorCodes.BadArgs, "key needs keys"));
+                if (chords.Any(c => c.Key == "enter")) JudgeSubmit(ctx, submitNow, elem is int ke ? $"{tab.Ref}.e{ke}" : tab.Ref, approvedKind);
                 await InTabBurst(tab, async () =>
                 {
                     await Browser.TabCall(r.ScopeId, "tabs.activate", null, 5000, ct);
@@ -358,7 +366,7 @@ public sealed partial class Agent
                     // tab's own window could not be found or did not come up.
                     if (await BringBrowserWindow(tab) is not { } bw || WindowService.Foreground() != (nint)bw.Handle)
                         throw new UcaException(ErrorCodes.FocusLost, $"could not bring the {tab.Browser} window of {tab.Ref} to the front; nothing was typed", retryable: true);
-                    if (elem is int kid) await Browser.Page(r.ScopeId, "act", new { id = kid, action = "focus" }, ct);
+                    if (elem is int kid) await Browser.Page(r.ScopeId, "act", new { id = kid, action = "focus" }, ct, BurstPageMs);
                     if (risk == Risk.R3)
                     {
                         // Approved on what the page had focused: activating the tab may have moved it (unreadable: changed).
@@ -399,6 +407,13 @@ public sealed partial class Agent
 
         if (elem is not int e) throw new UcaException(ErrorCodes.BadArgs, $"{action} needs an element target like {tab.Ref}.e12");
 
+        // P3.T10c: "\n" is Enter here too, and a real one: pages act on a trusted keydown only (a messenger sends on it).
+        if (action == "type" && method == "auto" && A.Str(a, "text") is { } typed && typed.Contains('\n'))
+        {
+            JudgeSubmit(ctx, submitNow, $"{tab.Ref}.e{e}", approvedKind); // before anything is typed
+            return (await TypeWithEnter(tab, e, typed, A.Bool(a, "clear"), risk, approvedKind, ctx, ct), "", risk);
+        }
+
         bool trusted = method == "input" || action == "hover";
         if (!trusted && action is "click" or "double_click" or "right_click")
         {
@@ -438,12 +453,103 @@ public sealed partial class Agent
         return ("dom", v is { Length: > 0 } && !pwd ? $" =\"{v}\"" : "", risk);
     }
 
+    /// <summary>Page calls inside a keyboard burst: short, so a page that hangs never holds the user's input for long.</summary>
+    const int BurstPageMs = 2000;
+
+    /// <summary>
+    /// type with "\n" into a page element (P3.T10c): the text goes in through the page as without it, each Enter as a
+    /// real key in one keyboard burst behind the user's window (it stays on top), into the element focused again by
+    /// its ref and checked right before the key (<see cref="GuardEnter"/>). Judged as typed: text with Enter in a
+    /// messenger was confirmed as a send before this.
+    /// </summary>
+    async Task<string> TypeWithEnter(TabInfo tab, int id, string text, bool clear, Risk risk, string? approvedKind, ActionContext ctx, CancellationToken ct)
+    {
+        int tabRef = int.Parse(tab.Ref[1..]);
+        var parts = text.Replace("\r", "").Split('\n');
+        int pressed = 0, typed = 0;
+        async Task<JsonElement> Page(string op, object args)
+        {
+            var res = await Browser.Page(tabRef, op, args, ct, BurstPageMs);
+            Ui.ShieldHeartbeat(); // the user's input stays held across the page's round trips (up to the shield's cap)
+            return res;
+        }
+        try
+        {
+            await InTabBurst(tab, async () =>
+            {
+                await Browser.TabCall(tabRef, "tabs.activate", null, 5000, ct);
+                if (await BringBrowserWindow(tab) is not { } bw || WindowService.Foreground() != (nint)bw.Handle)
+                    throw new UcaException(ErrorCodes.FocusLost, $"could not bring the {tab.Browser} window of {tab.Ref} to the front; nothing was typed", retryable: true);
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (parts[i].Length > 0 || i == 0 && clear)
+                    {
+                        await Page("act", new { id, action = "type", text = parts[i], clear = i == 0 && clear });
+                        typed++;
+                    }
+                    if (i == parts.Length - 1) break;
+                    await Page("act", new { id, action = "focus" });
+                    GuardEnter(tab, (nint)bw.Handle, id, risk, approvedKind, ctx, await Page("focused", new { }));
+                    Input.Keys(KeySyntax.Parse("Enter"));
+                    pressed++;
+                    await Task.Delay(60, ct); // the page handles it (a messenger sends and redraws its box) before the next part
+                }
+            }, ct);
+        }
+        catch (UcaException ex) when (pressed > 0 || typed > 0)
+        {
+            // An Enter may have sent a message already, and typed text sits in the field: a retry of the whole text would
+            // send or type it twice. (Counts only: messages reach the journal, the text never does.)
+            throw new UcaException(ex.Code, $"{ex.Message} (already done in {tab.Ref}.e{id}: {typed} of the text's {parts.Length} line(s) typed, " +
+                $"{pressed} of its {parts.Length - 1} Enter(s) pressed; the last typed line may wait in the field without its Enter. Do not repeat those parts)") { Context = ex.Context };
+        }
+        return "dom+enter";
+    }
+
+    /// <summary>
+    /// Right before each real Enter of a type (P3.T10c), approved or not: the tab's window is still in front, its page
+    /// has the keyboard focus and that focus is the typed element. Else a dialog the last Enter opened, the browser's own
+    /// UI (address field, a bubble) or another field would get the key. An Enter that submits a form is judged as a
+    /// click on its default button; one not approved also as a key on the focused element (a frame of another origin asks).
+    /// </summary>
+    void GuardEnter(TabInfo tab, nint window, int id, Risk risk, string? approvedKind, ActionContext ctx, JsonElement focused)
+    {
+        if (WindowService.Foreground() != window || !A.Bool(focused, "has") || A.Int(focused, "id") != id)
+            throw new UcaException(ErrorCodes.FocusLost,
+                $"the keyboard focus is not on {tab.Ref}.e{id} (a dialog, the browser's own UI or another element has it); this Enter was not pressed", retryable: true);
+        JudgeSubmit(ctx, A.Str(focused, "submit"), $"{tab.Ref}.e{id}", approvedKind);
+        if (risk == Risk.R3) return; // the user approved this text with its Enter in this element
+        var key = ctx with { Action = "key", Keys = "Enter", Text = null, Role = A.Str(focused, "role"), Name = A.Str(focused, "name"), TargetIsPassword = A.Bool(focused, "pwd") };
+        var v = RiskClassifier.Classify(key);
+        if (v.Risk == Risk.R3 && !AllowedByPolicy(key, v))
+            throw new UcaException(ErrorCodes.FocusLost, $"Enter in {tab.Ref}.e{id}: {v.Reason}; it was not pressed. Type the text without \\n and press Enter with a key action on that element so the user can confirm");
+    }
+
+    /// <summary>
+    /// An Enter into a form field submits the form through its default button: judged like a click on that button, so
+    /// "500\n" in a transfer form is no way around the "Pay" button's check. Refused, not asked: the agent clicks the
+    /// button itself, and that click is confirmed as usual. A button of the kind the user just approved (a send for a
+    /// message with Enter) is covered by that approval: they are not asked twice.
+    /// </summary>
+    void JudgeSubmit(ActionContext ctx, string? submit, string where, string? approvedKind)
+    {
+        if (submit is null) return; // Enter submits nothing there (no form, a textarea), or an older extension
+        var click = ctx with { Action = "click", Role = "button", Name = submit, Text = null, Keys = null, TargetIsPassword = false };
+        var v = RiskClassifier.Classify(click);
+        if (v.Risk == Risk.R3 && v.Kind != approvedKind && !AllowedByPolicy(click, v))
+            throw new UcaException(ErrorCodes.FocusLost,
+                $"Enter in {where} submits its form through the button \"{Format.Clip(submit, 40)}\" ({v.Reason}); nothing more was typed. " +
+                "Type the text without \\n, then click that button so the user can confirm");
+    }
+
     /// <summary>The page element that has the focus now, judged for a key press that was not approved for it.</summary>
     async Task GuardTabFocus(int tab, ActionContext ctx, string key, CancellationToken ct)
     {
         JsonElement f;
-        try { f = await Browser.Page(tab, "focused", new { }, ct); }
+        try { f = await Browser.Page(tab, "focused", new { }, ct, BurstPageMs); }
         catch (UcaException) { return; } // older extension: cannot tell
+        Ui.ShieldHeartbeat(); // inside the key burst: the user's input stays held across the round trip
+        if (key.EndsWith("Enter", StringComparison.OrdinalIgnoreCase)) JudgeSubmit(ctx, A.Str(f, "submit"), $"t{tab}", null);
         var now = ctx with { Role = A.Str(f, "role"), Name = A.Str(f, "name"), Keys = key, TargetIsPassword = A.Bool(f, "pwd") };
         var v = RiskClassifier.Classify(now);
         if (v.Risk == Risk.R3 && !AllowedByPolicy(now, v))
@@ -464,7 +570,7 @@ public sealed partial class Agent
             if (userTab is not null && userTab.Ref != tab.Ref && BrowserWindow(userTab) is { } uw && (nint)uw.Handle == UserWindow())
                 throw new UcaException(ErrorCodes.UserBusy,
                     $"{tab.Ref} is a background tab of the {tab.Browser} window the user has in front: real keys/mouse would switch their visible tab. " +
-                    "Use DOM actions on it (click/type on its refs without method:\"input\"), or ask them", retryable: true);
+                    "Use DOM actions on it (click/type on its refs without method:\"input\", text without \\n: click the page's send button instead of Enter), or ask them", retryable: true);
             try { await body(); }
             finally
             {

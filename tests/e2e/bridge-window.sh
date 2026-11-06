@@ -5,6 +5,7 @@
 # Checks: the header, then the tab's page lines and no page lines read through UI Automation; the journal says
 # strategy "chrome" and its read is faster than the whole one; a later page (offset) does not say "no accessible
 # elements"; an action on Edge's own UI (Refresh, through UI Automation) does not list the page as its effect.
+# P3.T10c: "\n" in text typed into a page element arrives as a real (trusted) Enter, each one (chat fixture).
 # The window shows for the test's few seconds: it waits until the user is idle first. Edge, its profile and the
 # fixture server are removed at the end, also on failure.
 # Usage: tests/e2e/bridge-window.sh [path-to-uca.exe]
@@ -21,7 +22,7 @@ cleanup() {
   [ -z "$PROFILE" ] && return
   # Closed through its DevTools endpoint first: a killed Edge leaves an identity_helper.exe nobody can end.
   if [ -n "$BPID" ] && node tests/e2e/cdp-close.mjs "$(cygpath -w "$PROFILE")" 2>/dev/null; then
-    for _ in $(seq 50); do "$U" dev list | grep -qF "\"$TITLE" || break; sleep 0.1; done
+    for _ in $(seq 50); do "$U" dev list | grep -qE "^${W:-none} " || break; sleep 0.1; done
   fi
   [ -n "$BPID" ] && kill "$BPID" 2>/dev/null
   [ -n "$SPID" ] && kill "$SPID" 2>/dev/null
@@ -102,5 +103,20 @@ ACT="$("$U" dev mcp act "{\"action\":\"invoke\",\"target\":\"$W\",\"query\":{\"r
 echo "$ACT" | head -4
 grep -qE '^ok ' <<<"$ACT" || fails+=("invoke of Refresh failed")
 grep -q 'Heavy item' <<<"$ACT" && fails+=("the Refresh effects list page lines")
+
+# P3.T10c: "\n" typed into a page element is a real Enter (the fixture sends on a trusted keydown only), each one.
+"$U" dev mcp act "{\"action\":\"navigate\",\"target\":\"$TAB\",\"url\":\"http://127.0.0.1:$PORT/tests/web-fixtures/chat.html\"}" | head -1
+TYPE="$("$U" dev mcp act "{\"action\":\"type\",\"target\":\"$TAB\",\"query\":{\"name\":\"Message\"},\"text\":\"line one\\nline two\\n\"}")"
+echo "$TYPE" | head -3
+grep -qE '^ok type .*via=dom\+enter' <<<"$TYPE" || fails+=("type with \\n did not go through dom+enter")
+LOGTXT="$("$U" dev mcp observe "{\"target\":\"$TAB\",\"text\":true}")"
+grep -q 'sent (trusted): line one' <<<"$LOGTXT" && grep -q 'sent (trusted): line two' <<<"$LOGTXT" \
+  || { echo "$LOGTXT" | head -8; fails+=("the page did not get two trusted Enters"); }
+grep -q 'ignored an untrusted Enter' <<<"$LOGTXT" && fails+=("an Enter reached the page untrusted")
+# An Enter that would submit a form through its "Pay now" button is refused before anything is typed.
+PAY="$("$U" dev mcp act "{\"action\":\"type\",\"target\":\"$TAB\",\"query\":{\"name\":\"Amount\"},\"text\":\"500\\n\"}" 2>&1)"
+echo "$PAY" | head -2
+grep -q 'submits its form through the button "Pay now"' <<<"$PAY" || fails+=("type 500\\n into the pay form was not refused")
+"$U" dev mcp observe "{\"target\":\"$TAB\",\"text\":true}" | grep -q 'paid' && fails+=("the pay form was submitted")
 
 if [ ${#fails[@]} -eq 0 ]; then echo "E2E WINDOW OK"; else printf 'E2E WINDOW FAIL: %s\n' "${fails[@]}"; fi

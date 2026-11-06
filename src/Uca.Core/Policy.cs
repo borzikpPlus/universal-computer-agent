@@ -61,6 +61,12 @@ public static partial class RiskClassifier
         "messenger.com", "vk.com", "web.max.ru", "chat.google.com", "web.skype.com", "app.element.io",
     ];
 
+    /// <summary>
+    /// Social sites whose message and comment boxes post on Enter (P3.T10c made "\n" a real Enter in tabs too). Only the
+    /// Enter rules apply to them: browsing there (clicks by point, "edit" buttons) is not judged like a chat.
+    /// </summary>
+    static readonly string[] PostOnEnterHosts = ["facebook.com", "instagram.com", "linkedin.com", "x.com", "twitter.com", "ok.ru"];
+
     static readonly string[] MailHosts =
     [
         "mail.google.com", "outlook.live.com", "outlook.office.com", "outlook.office365.com", "e.mail.ru", "mail.yandex.ru",
@@ -119,6 +125,9 @@ public static partial class RiskClassifier
     [GeneratedRegex(W1 + @"install|uninstall|установить" + W2, Ci)]
     private static partial Regex InstallWords();
 
+    [GeneratedRegex(W1 + @"search|поиск|искать|найти" + W2, Ci)]
+    private static partial Regex SearchName();
+
     [GeneratedRegex(W1 + @"send|post|publish|tweet|share|submit|forward|sign and send|отправить|опубликовать|поделиться|переслать" + W2, Ci)]
     private static partial Regex SendWords();
 
@@ -149,6 +158,8 @@ public static partial class RiskClassifier
         }
         string app = c.App ?? "";
         bool messenger = IsMessenger(c);
+        // Their search box is no message box (the site's own label: a page elsewhere cannot pose as these hosts).
+        bool postsOnEnter = messenger || HostIn(c.Host, PostOnEnterHosts) && !(c.Role is "edit" or "combo" && SearchName().IsMatch(c.Name ?? ""));
         bool mail = HostIn(c.Host, MailHosts) || IsMailTitle(c.WindowTitle);
         bool system = SystemApps.Contains(app);
 
@@ -176,7 +187,7 @@ public static partial class RiskClassifier
         if (c.Action is "type" or "set_value")
         {
             var text = c.Text ?? "";
-            if (messenger && text.Contains('\n'))
+            if (postsOnEnter && text.Contains('\n'))
                 return Ask(Kinds.Send, $"text with Enter in {AppName(c)} sends a message");
             if (system && c.Action == "set_value") return Ask(Kinds.System, "changes a system setting");
             // Typing at a point clicks it first; a space or Enter typed into a button presses it.
@@ -191,9 +202,9 @@ public static partial class RiskClassifier
             foreach (var k in chords)
             {
                 bool enter = k.Key == "enter";
-                if (messenger && enter && !k.Has("shift"))
+                if (postsOnEnter && enter && !k.Has("shift"))
                     return Ask(Kinds.Send, $"Enter in {AppName(c)} sends a message");
-                if (enter && k.Has("ctrl") && (messenger || mail))
+                if (enter && k.Has("ctrl") && (postsOnEnter || mail))
                     return Ask(Kinds.Send, "Ctrl+Enter sends");
                 if (k.Key == "delete" && (app.Equals("explorer", StringComparison.OrdinalIgnoreCase) || k.Has("shift")))
                     return Ask(Kinds.Delete, "deletes files");

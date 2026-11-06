@@ -36,6 +36,17 @@ async () => {
   check(document.getElementById('divbtn').dataset.clicked === 'yes', 'div button');
   check(/on$/.test(u('find', { sel: { role: 'check' } }).text), 'checkbox on');
   check(/STALE_REF/.test(u('act', { id: 9999, action: 'click' }).error), 'stale ref error');
+  // P3.T10c: an Enter in a form field presses the form's default button (judged like a click on it); a textarea, a
+  // checkbox or a field without a form submit nothing. The field's value goes to the dialog, a secret's never.
+  const em = u('describe', { id: id('Email') });
+  check(em.submit === 'Отправить' && em.value === 'a@b.c', `describe: the default button and the value (${em.submit}, ${em.value})`);
+  check(u('describe', { id: id('Комментарий') }).submit === null, 'a textarea submits nothing');
+  check(u('describe', { id: id('Согласен с условиями') }).submit === null, 'a checkbox submits nothing');
+  check(u('describe', { id: id('Controlled') }).submit === null, 'a field outside a form submits nothing');
+  const pw = u('describe', { id: id('Пароль') });
+  check(pw.pwd === true && pw.value === '' && pw.submit === 'Отправить', 'a password field: no value, the form\'s button');
+  document.getElementById('email').focus();
+  check(u('focused', {}).submit === 'Отправить', 'focused: the default button of the focused field');
   // P3.T10b watch: changes signal within 150 ms (several coalesce into one), nothing once unwatched, counted per wait.
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const signals = [];
@@ -62,5 +73,12 @@ async () => {
   check(signals.length === 4, 'no signal once unwatched');
   check(u('watch', { on: false }).watching === 0, 'never below zero');
   delete globalThis.__ucaOnDom;
+  // P3.T10c: a frame whose body is the editor (TinyMCE, CKEditor 4) has the focus on that body, not on the frame.
+  const ed = document.createElement('iframe');
+  ed.srcdoc = '<body contenteditable="true" aria-label="Rich editor"></body>';
+  await new Promise((r) => { ed.onload = r; document.body.appendChild(ed); });
+  ed.contentDocument.body.focus();
+  const fr = u('focused', {});
+  check(fr.role === 'edit' && fr.id === id('Rich editor'), `focused: the frame's editor body (${fr.role}, ${fr.id})`);
   return fails.length ? { FAIL: fails } : 'OK';
 }

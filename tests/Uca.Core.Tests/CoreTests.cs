@@ -223,6 +223,24 @@ public class RiskTests
     }
 
     [Theory]
+    [InlineData("www.facebook.com")]
+    [InlineData("www.linkedin.com")]
+    [InlineData("x.com")]
+    [InlineData("ok.ru")]
+    public void SocialSitesPostOnEnter(string host)
+    {
+        var typed = new ActionContext { Action = "type", App = "msedge", Host = host, Role = "edit", Name = "Comment", Text = "nice\n" };
+        Assert.Equal(Risk.R3, RiskClassifier.Classify(typed).Risk);
+        Assert.Equal(Risk.R3, RiskClassifier.Classify(typed with { Action = "key", Text = null, Keys = "Enter" }).Risk);
+        Assert.NotEqual(Risk.R3, RiskClassifier.Classify(typed with { Text = "nice" }).Risk); // typing alone sends nothing
+        Assert.NotEqual(Risk.R3, RiskClassifier.Classify(typed with { Host = "example.com" }).Risk);
+        // Their search box sends nothing; browsing there is not judged like a chat (a click by point on an unnamed spot).
+        Assert.NotEqual(Risk.R3, RiskClassifier.Classify(typed with { Name = "Search Facebook" }).Risk);
+        Assert.NotEqual(Risk.R3, RiskClassifier.Classify(typed with { Action = "key", Text = null, Keys = "Enter", Name = "Поиск" }).Risk);
+        Assert.NotEqual(Risk.R3, RiskClassifier.Classify(new ActionContext { Action = "click", App = "msedge", Host = host, ByPoint = true }).Risk);
+    }
+
+    [Theory]
     [InlineData("""{ "allow": [ { "app": "*", "kind": "send" } ] }""")]
     [InlineData("""{ "allow": [ { "kind": "send" } ] }""")]
     [InlineData("""{ "allow": [ { "app": "telegram", "kind": "unknown" } ] }""")]

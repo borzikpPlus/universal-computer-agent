@@ -16,6 +16,6 @@ done
 echo "===== bridge-headless $(date +%T)"
 bash tests/e2e/bridge-headless.sh "$U" 2>&1 | grep -vE '^\s*$' | tail -8
 echo "===== leftovers $(date +%T)"
-"$U" dev list | grep -E '" (notepad|cmd|conhost|openconsole|windowsterminal)( |$)|"UCA heavy page' || echo "no Notepad, terminal or test Edge windows left"
+"$U" dev list | grep -E '" (notepad|cmd|conhost|openconsole|windowsterminal)( |$)|"UCA (heavy page|chat fixture)' || echo "no Notepad, terminal or test Edge windows left"
 T="$(cygpath -u "$LOCALAPPDATA")/Temp"
 ls -d "$T"/uca-window-* "$T"/uca-headless-* 2>/dev/null || echo "no test browser profiles left"

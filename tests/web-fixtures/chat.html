@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>UCA chat fixture</title>
+<ul id="log"></ul>
+<textarea id="box" aria-label="Message"></textarea>
+<!-- An Enter in the amount submits the form through "Pay now": UCA must judge it like a click on that button. -->
+<form id="pay" onsubmit="event.preventDefault(); log.insertAdjacentHTML('beforeend', '<li>paid</li>')">
+  <input aria-label="Amount"> <button type="submit">Pay now</button>
+</form>
+<script>
+  // A composer that sends on a real Enter only, like a messenger (P3.T10c): a synthetic keydown is ignored.
+  const box = document.getElementById('box'), log = document.getElementById('log');
+  box.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    e.preventDefault();
+    const li = document.createElement('li');
+    li.textContent = e.isTrusted ? 'sent (trusted): ' + box.value : 'ignored an untrusted Enter';
+    log.appendChild(li);
+    if (e.isTrusted) box.value = '';
+  });
+</script>

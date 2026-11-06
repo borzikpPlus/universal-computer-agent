@@ -108,6 +108,19 @@
     return "";
   }
 
+  // The button an Enter in this field presses (a form's implicit submission): its default button's name, "" when the
+  // form has none to name; null when Enter submits nothing (no form, a textarea, a checkbox). The daemon judges that
+  // Enter like a click on it, so "500\n" in a transfer form is no way around the "Pay" button's check.
+  function submitOf(el) {
+    if (el.tagName !== "INPUT" || !el.form) return null;
+    if (["checkbox", "radio", "button", "submit", "reset", "file", "image", "hidden", "range", "color"].includes(el.type)) return null;
+    for (const b of el.form.elements) {
+      if ((b.tagName === "BUTTON" && b.type === "submit") || (b.tagName === "INPUT" && (b.type === "submit" || b.type === "image")))
+        return clip(nameOf(b, "button") || b.value || "", 80);
+    }
+    return "";
+  }
+
   function deepActive() {
     let a = document.activeElement;
     while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
@@ -423,7 +436,8 @@
       case "describe": {
         const el = byId(a.id);
         const role = roleOf(el) ?? el.tagName.toLowerCase();
-        return { role, name: nameOf(el, role), pwd: secret(el) };
+        // value: what the field holds now, for the confirmation dialog (typing appends to it); never a secret's.
+        return { role, name: nameOf(el, role), pwd: secret(el), value: secret(el) ? "" : clip(valueOf(el, role), 200), submit: submitOf(el) };
       }
       case "focused": {
         // What a key press would hit: the focused element, through open shadow roots and frames this script can read.
@@ -435,12 +449,17 @@
           const host = opaqueFrame(el);
           if (host !== null) return { role: "frame", name: host, opaque: true, has: document.hasFocus() };
           const inner = el.contentDocument?.activeElement;
-          if (!inner || inner === el.contentDocument.body || inner === el.contentDocument.documentElement) break;
+          // A frame whose body is the editor (TinyMCE, CKEditor 4: contenteditable or designMode) has it focused, not the frame.
+          const editorBody = inner === el.contentDocument?.body && (inner?.isContentEditable || el.contentDocument?.designMode === "on");
+          if (!inner || (!editorBody && (inner === el.contentDocument.body || inner === el.contentDocument.documentElement))) break;
           el = inner;
+          if (editorBody) break;
         }
         if (!el || el === document.body || el === document.documentElement) return { role: null, name: null, has: document.hasFocus() };
         const role = roleOf(el) ?? el.tagName.toLowerCase();
-        return { id: idOf(el), role, name: nameOf(el, role), pwd: secret(el), has: document.hasFocus() };
+        // value: what an Enter would send from there, for the confirmation dialog; never a secret's.
+        return { id: idOf(el), role, name: nameOf(el, role), pwd: secret(el), has: document.hasFocus(), submit: submitOf(el),
+                 value: secret(el) ? "" : clip(valueOf(el, role), 200) };
       }
     }
     return { error: "unknown op " + op };
