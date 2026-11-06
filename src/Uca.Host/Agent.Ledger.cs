@@ -29,6 +29,12 @@ public sealed partial class Agent
         public readonly HashSet<nint> Viewed = [];
     }
 
+    /// <summary>Processes this call works on without a window of theirs in hand (a browser, for input into a tab).</summary>
+    static void NotePids(IEnumerable<int> pids)
+    {
+        if (Ledger.Value is { } c) c.Pids.UnionWith(pids);
+    }
+
     /// <summary>False when this tool call already showed a fresh view of the window (true outside a call).</summary>
     static bool NoteViewed(nint hwnd) => Ledger.Value is not { } c || c.Viewed.Add(hwnd);
 
@@ -85,9 +91,10 @@ public sealed partial class Agent
     void TakeStepLedger(Dictionary<string, object?> e)
     {
         if (Ledger.Value is not { Dist: { } d } c) return;
-        d.FlashSeen = Ui.Flashes - c.FlashBase;
+        var (now, flashed) = Ui.FlashedSince(c.FlashBase);
+        d.FlashSeen = now - c.FlashBase;
         if (d.FlashSeen > 0)
-            d.FlashOurs = DisturbanceRecord.Ours(Ui.FlashedSince(c.FlashBase).Select(h => (long)h), c.Activated, c.Pids,
+            d.FlashOurs = DisturbanceRecord.Ours(flashed.Select(h => (long)h), c.Activated, c.Pids,
                 h => WindowService.PidOf((nint)h), h => WindowService.IsOwn((nint)h));
         d.WriteTo(e);
         c.Dist = null;

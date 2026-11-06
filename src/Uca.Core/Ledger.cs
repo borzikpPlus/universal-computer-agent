@@ -64,10 +64,11 @@ public sealed class DisturbanceRecord
     /// </summary>
     public int FlashSeen { get; set; }
     /// <summary>
-    /// Of <see cref="FlashSeen"/>, the flashes of a window UCA tried to bring to the front in the step (a refused focus
-    /// request: the target, or the user's window on give-back) or of a window of an app the call worked on (its own
-    /// request from behind, a launched app's first window). An upper bound: that app's unrelated notifications count too.
-    /// UCA's own windows are left out: the confirmation dialog asks for attention on purpose.
+    /// Of <see cref="FlashSeen"/>, the flashes of a window UCA tried to bring to the front in the call so far (a refused
+    /// focus request: the target, or the user's window on give-back) or of a window of an app the call worked on (its own
+    /// request from behind, a launched app's first window). An upper bound: unrelated notifications of those apps count
+    /// too, the user's own app included (a messenger they were in). UCA's own windows are left out: the confirmation
+    /// dialog asks for attention on purpose.
     /// </summary>
     public int FlashOurs { get; set; }
 

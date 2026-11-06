@@ -381,14 +381,21 @@ public sealed partial class Agent
                 if (op is not ("activate" or "close" or "reload" or "back" or "forward"))
                     throw new UcaException(ErrorCodes.BadArgs, "tab op: open|activate|close|reload|back|forward");
                 if (op == "activate")
-                    await ForegroundAsync(async () =>
+                {
+                    bool elsewhere = await ForegroundAsync(async () =>
                     {
                         await Browser.TabCall(r.ScopeId, "tabs.activate", TabOnly, 20000, ct);
-                        // A window UCA cannot identify: the browser is asked to show it (it may flash its button instead).
-                        if (await BringBrowserWindow(tab) is null) await Browser.TabCall(r.ScopeId, "tabs.activate", null, 20000, ct);
-                        return 0;
+                        if (await BringBrowserWindow(tab) is not null) return false;
+                        // Not found: maybe on another virtual desktop (BrowserWindow never answers with one there), and
+                        // showing it would switch the user's desktop. Otherwise the browser is asked to show it (it may
+                        // flash its button instead).
+                        if (Windows.List().Any(w => w.App == tab.Browser && w.Has(WindowFlags.OtherDesktop))) return true;
+                        await Browser.TabCall(r.ScopeId, "tabs.activate", null, 20000, ct);
+                        return false;
                     }, ct, keepFocus: true);
-                else await Browser.TabCall(r.ScopeId, "tabs." + op, null, 20000, ct);
+                    return ("ext", elsewhere ? $" (tab selected; its {tab.Browser} window may be on another virtual desktop: not brought up)" : "", risk);
+                }
+                await Browser.TabCall(r.ScopeId, "tabs." + op, null, 20000, ct);
                 return ("ext", "", risk);
             }
             case "eval":
@@ -727,6 +734,8 @@ public sealed partial class Agent
     {
         await Task.Delay(80); // the selected tab's title reaches its window first: the window is found by it
         var fresh = Browser.Tab(int.Parse(tab.Ref[1..]));
+        // The browser is an app this call works on (the screen probe and flash_ours), also when its window is not found.
+        NotePids(Windows.List().Where(x => x.App == fresh.Browser).Select(x => x.Pid));
         if (BrowserWindow(fresh) is not { } w) return null;
         Windows.Activate((nint)w.Handle, Input);
         return w;
@@ -739,7 +748,8 @@ public sealed partial class Agent
     async Task<(int X, int Y, nint Hwnd)> TrustedPoint(int tabRef, TabInfo tab, int id, CancellationToken ct)
     {
         await Browser.TabCall(tabRef, "tabs.activate", TabOnly, 5000, ct);
-        await BringBrowserWindow(tab);
+        if (await BringBrowserWindow(tab) is null)
+            throw new UcaException(ErrorCodes.FocusLost, $"could not bring the {tab.Browser} window of {tab.Ref} to the front; nothing was sent", retryable: true);
         var rect = await Browser.Page(tabRef, "act", new { id, action = "rect" }, ct);
         double x = Num(rect, "x"), y = Num(rect, "y"), w = Num(rect, "w"), h = Num(rect, "h"), vw = Num(rect, "vw"), vh = Num(rect, "vh");
         // Something else is on top of it right there: a real click would go to that instead (P3.T10c).

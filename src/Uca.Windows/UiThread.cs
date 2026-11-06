@@ -59,14 +59,17 @@ public sealed class UiThread : IDisposable
         lock (_flashLock) _flashed[_flashes++ % _flashed.Length] = hwnd;
     }
 
-    /// <summary>The windows that flashed since <see cref="Flashes"/> was <paramref name="since"/> (the last 32 at most).</summary>
-    public List<nint> FlashedSince(int since)
+    /// <summary>
+    /// <see cref="Flashes"/> now, and the windows that flashed since it was <paramref name="since"/> (the last 32 at most),
+    /// read together.
+    /// </summary>
+    public (int Now, List<nint> Windows) FlashedSince(int since)
     {
         lock (_flashLock)
         {
             var list = new List<nint>();
             for (int i = Math.Max(since, _flashes - _flashed.Length); i < _flashes; i++) list.Add(_flashed[i % _flashed.Length]);
-            return list;
+            return (_flashes, list);
         }
     }
 

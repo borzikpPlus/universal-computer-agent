@@ -15,7 +15,6 @@ U="${1:-$(cygpath -u "$LOCALAPPDATA")/UCA/bin/uca.exe}"
 cd "$(dirname "$0")/../.." || exit 1
 EDGE="/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
 EXT="$(cygpath -w "$(cygpath -u "$LOCALAPPDATA")/UCA/bin/extension")"
-JOURNAL="$(cygpath -u "$LOCALAPPDATA")/UCA/journal/$(date +%F).jsonl"
 TITLE="UCA heavy page"
 BPID="" SPID="" PROFILE="" LOG=""
 
@@ -34,7 +33,9 @@ cleanup() {
 }
 
 "$U" dev waitidle "${IDLE_SEC:-45}" "${MAX_WAIT_MIN:-120}" || exit 1
-J0="$(wc -l < "$JOURNAL" 2>/dev/null || echo 0)" # journal lines from before this test
+# The day's journal once the wait is over (it can last past midnight), and its lines from before this test.
+JOURNAL="$(cygpath -u "$LOCALAPPDATA")/UCA/journal/$(date +%F).jsonl"
+J0="$({ wc -l < "$JOURNAL"; } 2>/dev/null || echo 0)"
 PROFILE="$(mktemp -d "$(cygpath -u "$LOCALAPPDATA")/Temp/uca-window-XXXX")"
 LOG="$PROFILE.server.log"
 trap cleanup EXIT
@@ -162,7 +163,8 @@ else
 fi
 
 # The roadmap's "UCA-caused taskbar flashes = 0". tabs.activate in a burst does not ask the browser for the window's
-# focus: Edge's own request, refused while another app is in front, would flash its button.
+# focus: Edge's own request, refused while another app is in front, would flash its button. (A notification flash of
+# the app that was in front when the test began counts too: UCA gave the focus back to it.)
 FLASH="$(tail -n +$((J0 + 1)) "$JOURNAL" | grep -cE '"flash_ours":[1-9]')"
 echo "flashes: $FLASH burst steps flashed a window UCA worked with"
 [ "$FLASH" -eq 0 ] || fails+=("$FLASH burst steps flashed the taskbar button of a window UCA worked with (flash_ours)")
