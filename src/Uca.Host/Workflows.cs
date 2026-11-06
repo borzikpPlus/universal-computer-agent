@@ -67,6 +67,7 @@ public sealed partial class WorkflowStore(string dir)
             else if (e.ValueKind == JsonValueKind.Object)
             {
                 if (A.Str(e, "as") is { } a && A.Get(e, "read") is not null) produced.Add(a);
+                if (A.Get(e, "foreach") is not null) produced.Add("item"); // each round's element, not an argument
                 if (A.Obj(e, "set") is { } set) foreach (var p in set.EnumerateObject()) produced.Add(p.Name);
                 foreach (var p in e.EnumerateObject()) Scan(p.Value);
             }

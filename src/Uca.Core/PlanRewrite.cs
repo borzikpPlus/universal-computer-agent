@@ -13,7 +13,12 @@ namespace Uca.Core;
 /// </summary>
 public static class PlanRewrite
 {
-    public sealed record Result(JsonElement Steps, int Rewritten, IReadOnlyList<string> KeptRefs);
+    /// <param name="KeptRefs">Every session ref left, as "step N: ref".</param>
+    /// <param name="Unsafe">Those that would name another thing after a restart rather than fail: element, capture and
+    /// tab refs (their numbers start over; a window ref belongs to one window and fails once it is gone).</param>
+    public sealed record Result(JsonElement Steps, int Rewritten, IReadOnlyList<string> KeptRefs, IReadOnlyList<string> Unsafe);
+
+    static bool IsWindowOnly(string s) => Ref.TryParse(s, out var r) && r.Scope == 'w' && !r.HasItem;
 
     /// <summary>A desktop session ref a locator can replace: w9, w9.e3 or a bare e3.</summary>
     public static bool IsWindowRef(string? s) =>
@@ -32,7 +37,8 @@ public static class PlanRewrite
             {
                 // The agent's own query on a window ref already is a locator (often a sturdier one: "^(Файл|File)$");
                 // an element ref's query searched inside that element, which only the element picked then can stand for.
-                bool elementRef = !Ref.TryParse(target, out var r) || r.Item == 'e';
+                bool elementRef = !IsWindowOnly(target);
+                if (elementRef && !loc.HasElement) continue; // the window alone would widen the step to all of it: kept
                 scope.Remove("target");
                 scope["window"] = loc.Window();
                 if (loc.Query() is { } q && (elementRef || scope["query"] is null))
@@ -48,9 +54,10 @@ public static class PlanRewrite
                 rewritten++;
             }
         }
-        var kept = new List<string>();
+        var kept = new List<(string Where, string Ref)>();
         for (int i = 0; i < root.Count; i++) Refs(root[i], $"step {i + 1}", kept);
-        return new(JsonSerializer.SerializeToElement(root), rewritten, kept);
+        return new(JsonSerializer.SerializeToElement(root), rewritten,
+            [.. kept.Select(k => $"{k.Where}: {k.Ref}")], [.. kept.Where(k => !IsWindowOnly(k.Ref)).Select(k => $"{k.Where}: {k.Ref}")]);
     }
 
     static JsonNode? At(JsonNode root, string ptr)
@@ -69,7 +76,7 @@ public static class PlanRewrite
     static string? Str(JsonObject o, string key) => o[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
     /// <summary>Every session ref left in a step (targets, read targets, drag ends, conditions), nested steps included.</summary>
-    static void Refs(JsonNode? n, string where, List<string> kept)
+    static void Refs(JsonNode? n, string where, List<(string, string)> kept)
     {
         switch (n)
         {
@@ -79,7 +86,7 @@ public static class PlanRewrite
                     // Window, element, tab and capture refs all start over with the session (or the browser).
                     if (child is JsonValue v && v.TryGetValue<string>(out var s) && key is "target" or "to" or "window" or "gone" or "changed"
                         && (Ref.TryParse(s, out _) || IsWindowRef(s)))
-                        kept.Add($"{where}: {s}");
+                        kept.Add((where, s));
                     else Refs(child, where, kept);
                 }
                 break;

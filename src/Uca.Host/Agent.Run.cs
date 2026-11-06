@@ -32,6 +32,10 @@ public sealed partial class Agent
         public bool TopRan;
         /// <summary>By step JSON pointer: what a step with a session ref acted on, for workflow save (shared with retries).</summary>
         public Dictionary<string, Locator> Located = [];
+        /// <summary>Pointers of confirmed steps with no window of their own to pin a title on (shared with retries).</summary>
+        public HashSet<string> Unpinned = [];
+        /// <summary>The highest risk acted at since a foreach started its body (R3 pins the foreach window's title).</summary>
+        public Risk MaxRisk;
     }
 
     static bool IsStop(string code) => code is ErrorCodes.PausedByUser or ErrorCodes.UserActive or ErrorCodes.Disabled
@@ -79,12 +83,13 @@ public sealed partial class Agent
         }
 
         // A plan that typed into a password field is not kept: "workflow save fromLastRun" would store the password.
-        if (rc.FailedAt is null && !stopped) s.LastRun = s.Secret ? null : new(stepsEl.Clone(), rc.Located);
+        if (rc.FailedAt is null && !stopped) s.LastRun = s.Secret ? null : new(stepsEl.Clone(), rc.Located, [.. rc.Unpinned]);
         var head = rc.FailedAt is null && !stopped
             ? $"{title ?? "run"} ok {rc.Ok}/{rc.Executed} {sw.ElapsedMilliseconds}ms\n"
             : $"{title ?? "run"} FAILED at step {rc.FailedAt ?? "?"} ({rc.Ok}/{rc.Executed} ok) {sw.ElapsedMilliseconds}ms\n";
-        if (rc.Assigned.Count > 0)
-            rc.Out.Append("vars: ").Append(string.Join(", ", rc.Assigned.Select(k => $"{k}=\"{Format.Fence(Format.Clip(rc.Vars[k], 60))}\""))).Append('\n');
+        // A var a foreach body set as "item" is gone once the loop gave the outer item back: skipped, not thrown on.
+        if (rc.Assigned.Where(rc.Vars.ContainsKey).ToList() is { Count: > 0 } shown)
+            rc.Out.Append("vars: ").Append(string.Join(", ", shown.Select(k => $"{k}=\"{Format.Fence(Format.Clip(rc.Vars[k], 60))}\""))).Append('\n');
         try { rc.Out.Append(await Effects(s, ct)); }
         finally { MinimizeRestored(); } // after the effects were read: a minimized window shows none
         return head + rc.Out + SafeDelta(s);
@@ -147,7 +152,7 @@ public sealed partial class Agent
                 {
                     // One step per item instead of one turn each (P3.T9), bounded like read all.
                     if (!await ForEach(s, each, body.EnumerateArray().ToList(), Math.Clamp(A.Int(st, "max") ?? MaxReadAll, 1, MaxReadAll), rc, no, at,
-                            w => Note(rc, at, raw, w, null, Risk.R1), depth, ct))
+                            (w, risk) => Note(rc, at, raw, w, null, risk), depth, ct))
                         return false;
                 }
                 else if (A.Get(st, "read") is { ValueKind: JsonValueKind.Object } what && (A.Str(st, "as") is not null || A.Bool(st, "show")))
@@ -212,10 +217,11 @@ public sealed partial class Agent
         for (int attempt = 1; attempt <= tries; attempt++)
         {
             // Executed carries over, so the 500-step cap counts every attempt.
-            var inner = new RunCtx { StopOnError = true, Executed = rc.Executed, Located = rc.Located };
+            var inner = new RunCtx { StopOnError = true, Executed = rc.Executed, Located = rc.Located, Unpinned = rc.Unpinned };
             foreach (var (k, v) in rc.Vars) inner.Vars[k] = v;
             bool ok = await ExecSteps(s, group, inner, $"{no}.", $"{at}/steps", depth + 1, null, ct);
             rc.Executed = inner.Executed;
+            if (inner.MaxRisk > rc.MaxRisk) rc.MaxRisk = inner.MaxRisk;
             if (inner.Halt)
             {
                 // The user refused or took over (or UCA failed): trying again would ask again, or redo a step they stopped.
@@ -276,13 +282,17 @@ public sealed partial class Agent
     /// round), with ${item} = that element's ref. Each act in them is a step of its own: judged by the gate every
     /// round, and a failure stops the loop as it stops any step list.
     /// </summary>
+    /// <param name="noted">Told the scope's window and the highest risk its body acted at, once the rounds are done.</param>
     async Task<bool> ForEach(Session s, JsonElement what, List<JsonElement> body, int max, RunCtx rc, string no, string at,
-        Action<WindowInfo>? found, int depth, CancellationToken ct)
+        Action<WindowInfo, Risk>? noted, int depth, CancellationToken ct)
     {
-        var (hwnd, nodes) = FindAll(s, what, max, "foreach", "", found);
+        WindowInfo? scope = null;
+        var (hwnd, nodes) = FindAll(s, what, max, "foreach", "", w => scope = w);
         var id = Windows.IdOf(hwnd);
         rc.Out.Append(no).Append(" foreach ").Append(nodes.Count).Append(" item(s)\n");
         bool had = rc.Vars.TryGetValue("item", out var outer); // a foreach inside another one: the outer item comes back
+        var riskBefore = rc.MaxRisk;
+        rc.MaxRisk = Risk.R0;
         try
         {
             for (int k = 0; k < nodes.Count; k++)
@@ -295,6 +305,10 @@ public sealed partial class Agent
         {
             if (had) rc.Vars["item"] = outer!;
             else rc.Vars.Remove("item");
+            var bodyRisk = rc.MaxRisk;
+            if (rc.MaxRisk < riskBefore) rc.MaxRisk = riskBefore;
+            // The body acts on ${item}: what it confirmed happened in the foreach's own window, which keeps its title.
+            if (scope is not null) noted?.Invoke(scope, bodyRisk);
         }
         return true;
     }
@@ -333,14 +347,31 @@ public sealed partial class Agent
     /// </summary>
     void Note(RunCtx rc, string at, JsonElement raw, WindowInfo? info, ElementNode? element, Risk risk)
     {
+        bool confirmed = risk >= Risk.R3;
+        if (confirmed) rc.MaxRisk = Risk.R3; // a foreach whose body confirms pins its own window's title too
         if (info is null) return;
         var scope = A.Obj(raw, "read") ?? A.Obj(raw, "foreach") ?? raw;
-        bool confirmed = risk >= Risk.R3;
-        if (!PlanRewrite.IsWindowRef(A.Str(scope, "target")) && !(confirmed && A.Obj(scope, "window") is not null)) return;
+        var target = A.Str(scope, "target");
+        bool refTarget = PlanRewrite.IsWindowRef(target), windowSel = A.Obj(scope, "window") is not null;
+        if (!refTarget && !(confirmed && windowSel))
+        {
+            // A confirmed action with nothing to pin (keys into the session's window): the save says so.
+            if (confirmed && target is null && !windowSel) rc.Unpinned.Add(at);
+            return;
+        }
+        // Only the agent's own values stay parameters, not what the run read (a chat header read now would follow
+        // whichever chat is open at the replay); ${item} is a ref.
+        var given = rc.Vars.Where(v => !rc.Assigned.Contains(v.Key) && !v.Key.Equals("item", StringComparison.OrdinalIgnoreCase))
+                           .ToDictionary(v => v.Key, v => v.Value, StringComparer.OrdinalIgnoreCase);
+        var windows = Windows.List(hidden: true);
         var known = element is null ? [] : Uia.KnownNodes((nint)info.Handle, element.Role);
-        var loc = Locator.For(info, element, known, confirmed, rc.Vars)
-                  ?? (A.Get(raw, "at") is not null ? Locator.For(info, null, [], confirmed, rc.Vars) : null);
+        var loc = Locator.For(info, element, known, confirmed, given, windows);
+        // Without an element locator: a window ref's point stays window-relative (an element ref ignores at), and a
+        // confirmed step on a window selector still gets its title pinned.
+        if (loc is null && (refTarget && Ref.TryParse(target, out var r) && !r.HasItem && A.Get(raw, "at") is not null || !refTarget && confirmed))
+            loc = Locator.For(info, null, [], confirmed, given, windows);
         if (loc is not null) rc.Located[at] = loc;
+        else rc.Located.Remove(at); // an earlier round's or attempt's locator must not be saved for this one
     }
 
     /// <summary>Value / name / text of a desktop or web element, for use as ${var} in later steps.</summary>

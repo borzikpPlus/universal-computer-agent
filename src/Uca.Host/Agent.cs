@@ -65,8 +65,11 @@ public sealed class Session
     public readonly ConcurrentDictionary<int, string> TabDocs = new();
 }
 
-/// <summary>A plan's steps and, by JSON pointer, the window/element each step with a session ref acted on (P1.T11).</summary>
-public sealed record LastRunInfo(JsonElement Steps, IReadOnlyDictionary<string, Locator> Located);
+/// <summary>
+/// A plan's steps and, by JSON pointer, the window/element each step with a session ref acted on (P1.T11); Unpinned:
+/// the pointers of confirmed steps with no window of their own to check a title on.
+/// </summary>
+public sealed record LastRunInfo(JsonElement Steps, IReadOnlyDictionary<string, Locator> Located, IReadOnlyList<string> Unpinned);
 
 /// <summary>A resolved action target: window, optional element, optional screen point.</summary>
 public sealed record Target(nint Hwnd, WindowInfo? Window, UiaEntry? Element, (int X, int Y)? Point, string Label)

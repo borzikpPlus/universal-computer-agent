@@ -47,11 +47,56 @@ public class LocatorTests
         Assert.Equal("Встреча", Locator.StableHead("Встреча 10:30"));
         Assert.Null(Locator.StableHead("Hello"));
         Assert.Null(Locator.StableHead("Ок 5")); // too short a head to be told apart
+        Assert.Null(Locator.StableHead("+7 (999) 123-45-67")); // a phone number has no head of its own
         var inbox = El(1, "listitem", "Входящие (12)");
-        Assert.Equal("""{"role":"listitem","name^":"Входящие"}""", Q(Locator.For(Tg, inbox, [inbox, El(2, "listitem", "Отправленные")], false, NoVars)!));
+        var l = Locator.For(Tg, inbox, [inbox, El(2, "listitem", "Отправленные")], false, NoVars)!;
+        var rx = new System.Text.RegularExpressions.Regex(l.NameRegex!);
+        Assert.Matches(rx, "Входящие (13)");
+        Assert.DoesNotMatch(rx, "Входящие"); // only the number may differ
+        Assert.DoesNotMatch(rx, "Входящие архив 2");
+        // "Иван Петров 2" never stands for the plain "Иван Петров" (another chat).
+        Assert.DoesNotMatch(new System.Text.RegularExpressions.Regex(Locator.CounterPattern("Иван Петров 2")!), "Иван Петров");
         // Two meetings share the head: the exact name tells them apart.
         var m1 = El(3, "listitem", "Встреча 10:30");
         Assert.Equal("""{"role":"listitem","name":"Встреча 10:30"}""", Q(Locator.For(Tg, m1, [m1, El(4, "listitem", "Встреча 12:00")], false, NoVars)!));
+    }
+
+    [Fact]
+    public void ConfirmedStepsAndArgumentsAreNeverLoosened()
+    {
+        var pay = El(1, "button", "Pay 500");
+        Assert.Equal("""{"role":"button","name":"Pay 500"}""", Q(Locator.For(Tg, pay, [pay], needTitle: true, NoVars)!)); // not "Pay 5000" too
+        var inbox = El(2, "listitem", "Inbox (12)");
+        Assert.Equal("""{"role":"listitem","name":"${box}"}""",
+            Q(Locator.For(Tg, inbox, [inbox], false, new Dictionary<string, string> { ["box"] = "Inbox (12)" })!));
+    }
+
+    [Fact]
+    public void PositionalIdsOfListItemsKeepTheirName()
+    {
+        var row = El(1, "listitem", "Анна", "row-3");
+        Assert.Equal("""{"role":"listitem","id":"row-3","name":"Анна"}""", Q(Locator.For(Tg, row, [row], false, NoVars)!));
+        var unnamed = El(2, "listitem", "", "row-4");
+        Assert.Null(Locator.For(Tg, unnamed, [unnamed], false, NoVars)); // a position alone could be any chat later
+    }
+
+    [Fact]
+    public void AWindowTheAppHasTwiceNeedsItsTitle()
+    {
+        var other = Tg with { Id = "w6", Handle = 2, Title = "Боб — Telegram" };
+        var l = Locator.For(Tg, null, [], false, NoVars, [Tg, other])!;
+        Assert.Equal("Анна — Telegram", l.TitleContains);
+        var twin = Tg with { Id = "w7", Handle = 3 }; // the same title: nothing tells them apart
+        Assert.Null(Locator.For(Tg, null, [], false, NoVars, [Tg, twin]));
+        Assert.Null(Locator.For(Tg, null, [], false, NoVars, [Tg, Tg with { Id = "w8", Handle = 4, Title = "Анна — Telegram (2)" }]));
+    }
+
+    [Fact]
+    public void TitlesTakeParametersAsWholeWordsOnly()
+    {
+        var w = Tg with { Title = "Annual report — Ann" };
+        var l = Locator.For(w, null, [], needTitle: true, new Dictionary<string, string> { ["to"] = "Ann" })!;
+        Assert.Equal("Annual report — ${to}", l.TitleContains);
     }
 
     [Fact]
@@ -112,6 +157,16 @@ public class PlanRewriteTests
     }
 
     [Fact]
+    public void AnElementScopeIsNeverWidenedToItsWindow()
+    {
+        // foreach inside one pane: a window-only locator would make it act on every pane's Delete buttons.
+        var steps = J("""[{"foreach":{"target":"w5.e40","query":{"role":"button","name":"Delete"}},"steps":[{"action":"click","target":"${item}"}]}]""");
+        var r = PlanRewrite.Rewrite(steps, new Dictionary<string, Locator> { ["/0"] = TgWin });
+        Assert.Equal(0, r.Rewritten);
+        Assert.Equal(["step 1: w5.e40"], r.Unsafe); // and the save refuses it
+    }
+
+    [Fact]
     public void TheAgentsOwnQueryOnAWindowRefStays()
     {
         var steps = J("""
@@ -169,6 +224,8 @@ public class PlanRewriteTests
             """);
         var r = PlanRewrite.Rewrite(steps, new Dictionary<string, Locator>());
         Assert.Equal(["step 1: w9.e1", "step 2: w3", "step 3: w2.e1", "step 3: w2.e5", "step 4: c7.o3"], r.KeptRefs);
+        // A window ref fails once its window is gone; element and capture numbers start over and would name others.
+        Assert.Equal(["step 1: w9.e1", "step 3: w2.e1", "step 3: w2.e5", "step 4: c7.o3"], r.Unsafe);
         Assert.True(PlanRewrite.IsWindowRef("e12"));
         Assert.False(PlanRewrite.IsWindowRef("t3.e2"));
         Assert.False(PlanRewrite.IsWindowRef("${item}"));
