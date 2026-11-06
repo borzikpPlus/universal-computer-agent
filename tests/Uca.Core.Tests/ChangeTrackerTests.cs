@@ -17,7 +17,7 @@ public class ChangeTrackerTests
         Assert.Equal(1, t.Version(6));
         t.Record(ChangeKind.Destroyed, 5, 0, 4);
         Assert.Equal(0, t.Version(5)); // a reused handle starts over
-        Assert.Equal(4, t.Seq);
+        Assert.Equal(3, t.Seq); // the title change bumped the version only
     }
 
     [Fact]
@@ -41,12 +41,27 @@ public class ChangeTrackerTests
         t.Record(ChangeKind.ShownTopmost, 2, 1, 1001);
         t.Record(ChangeKind.Shown, 3, 1, 1002);
         t.Record(ChangeKind.Foreground, 4, 1, 1003);
+        t.Record(ChangeKind.Foreground, 5, 2, 1004); // another app (not worked on by the call)
         var during = t.Since(0);
-        var quiet = CallProbe.Of(during, startTick: 1000, lastPhysicalInput: 400, (5, 5), (9, 9));
+        HashSet<int> touched = [1];
+        var quiet = CallProbe.Of(during, startTick: 10_000, lastPhysicalInput: 1000, (5, 5), (9, 9), touched);
         Assert.Equal(new CallProbe.Summary(true, 2, 1, true), quiet);
-        // The user touched something within 500 ms before (or during) the call: nothing is attributed.
-        Assert.Equal(new CallProbe.Summary(false, 0, 0, false), CallProbe.Of(during, 1000, 600, (5, 5), (9, 9)));
-        Assert.False(CallProbe.Of([], 1000, 0, (5, 5), (5, 5)).CursorMoved);
+        // The user touched something within 3 s before (or during) the call: nothing is attributed.
+        Assert.Equal(new CallProbe.Summary(false, 0, 0, false), CallProbe.Of(during, 10_000, 8000, (5, 5), (9, 9), touched));
+        Assert.Equal(0, CallProbe.Of(during, 10_000, 0, (5, 5), (5, 5), new HashSet<int>()).Foreground); // worked on no window
+    }
+
+    [Fact]
+    public void TitleChangesBumpVersionsButStayOutOfTheRing()
+    {
+        var t = new ChangeTracker();
+        for (int i = 0; i < 10; i++) t.Record(ChangeKind.Name, 7, 1, i);
+        Assert.Equal(10, t.Version(7));
+        Assert.Equal(0, t.Seq);
+        t.Record(ChangeKind.Shown, 7, 1, 11);
+        Assert.False(t.Lost(0));
+        for (int i = 0; i < ChangeTracker.Capacity; i++) t.Record(ChangeKind.Hidden, 8, 1, i);
+        Assert.True(t.Lost(0)); // a cursor this old missed some
     }
 
     [Fact]
@@ -57,7 +72,8 @@ public class ChangeTrackerTests
         t.Record(ChangeKind.DialogEnd, 50, 7, 2);
         t.Record(ChangeKind.DialogStart, 50, 7, 3); // again: still one part
         t.Record(ChangeKind.DialogStart, 60, 8, 4); // still open: the snapshot shows it
-        t.Record(ChangeKind.Shown, 70, 9, 5); // a plain window: not a dialog
+        t.Record(ChangeKind.DialogStart, 65, 8, 5); // still open, but the list skipped it: not "closed" without a close
+        t.Record(ChangeKind.Shown, 70, 9, 6); // a plain window: not a dialog
         var since = t.Since(0);
         var transient = ChangeTracker.Transient(since, inPrev: _ => false, inNow: h => h == 60);
         Assert.Equal([(50L, 7)], transient);

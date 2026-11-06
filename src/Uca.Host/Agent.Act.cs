@@ -28,7 +28,8 @@ public sealed partial class Agent
     }
 
     /// <param name="acted">A plan step's recorder: told the target and risk once the action was done.</param>
-    async Task<string> ActCore(Session s, JsonElement a, bool leaseHeld, CancellationToken ct, Action<Target, Risk>? acted = null)
+    /// <param name="noView">A retry attempt: a failure gets no fresh view (the attempt's output is not shown).</param>
+    async Task<string> ActCore(Session s, JsonElement a, bool leaseHeld, CancellationToken ct, Action<Target, Risk>? acted = null, bool noView = false)
     {
         var sw = Stopwatch.StartNew();
         var action = A.Str(a, "action") ?? throw new UcaException(ErrorCodes.BadArgs, "action is required");
@@ -42,6 +43,7 @@ public sealed partial class Agent
         string label = action;
         string? app = null;
         var risk = Risk.R1;
+        nint resolved = 0; // the window the step was found to be on, for a fresh view on failure
         Ui.SetBusy(true);
         (_approved, _approvedOnFocus, _recheck) = (null, false, null);
         try
@@ -69,6 +71,7 @@ public sealed partial class Agent
                 return $"ok {action} {label} via={bvia} {sw.ElapsedMilliseconds}ms{bextra}";
             }
             var t = Resolve(s, action, a);
+            resolved = t.Hwnd;
             label = t.Label;
             app = t.Window?.App;
             NoteWindow(t.Window);
@@ -111,9 +114,8 @@ public sealed partial class Agent
                 ["action"] = action, ["app"] = app, ["risk"] = risk.ToString(),
                 ["msg"] = Format.Clip(JournalRedact.Text(ex.Message, JournalRedact.HiddenIn(a.GetRawText()), s.Secret), 300),
             });
-            // A ref that went stale, or an element that cannot take the action now: the window as it is, so the agent
-            // retries from there instead of a second observe (P1.T8).
-            if (ex.Code is ErrorCodes.StaleRef or ErrorCodes.NotInteractable && ex.View is null && FreshView(s, a) is { } view)
+            // A ref that went stale: the window as it is, so the agent retries from there instead of a second observe (P1.T8).
+            if (ex.Code == ErrorCodes.StaleRef && ex.View is null && !noView && FreshView(s, action, a, resolved) is { } view)
                 throw ex.WithView(view);
             throw;
         }
@@ -145,30 +147,41 @@ public sealed partial class Agent
         return t;
     }
 
-    const int FreshViewLines = 40;
+    const int FreshViewLines = 15;
 
     /// <summary>
-    /// The step's window read now (at most 40 lines, as refs valid in this session, and the window's new baseline);
-    /// null when its window cannot be told or read (gone, minimized, hung, elevated, UCA's own, a tab).
+    /// The step's window read now: the stale element's surroundings when it is still there, else the window's head, at
+    /// most 15 lines as refs valid in this session (an error stays near its ~300-token budget). Its window is the one
+    /// the step resolved to, or the one its ref or selector names; never a guess (browser actions, capture refs). Once
+    /// per window per tool call. The window's baseline is kept (the agent saw only these lines); a window without one
+    /// gets this read. Null when there is nothing safe to read (gone, minimized, hidden, hung, elevated, UCA's own).
     /// </summary>
-    string? FreshView(Session s, JsonElement a)
+    string? FreshView(Session s, string action, JsonElement a, nint resolved)
     {
         try
         {
+            if (action is "navigate" or "tab" or "eval" or "launch") return null;
             var target = A.Str(a, "target");
-            if (IsTabRef(target, out _)) return null;
-            nint hwnd;
-            if (target is not null && Ref.TryParse(target, out var r) && r.Scope == 'w') hwnd = Windows.HandleOf(r.ScopeRef);
-            else if (A.Obj(a, "window") is { } w && WindowSelector.FromJson(w) is { } sel) hwnd = (nint)FindWindow(sel).Handle;
-            else hwnd = s.LastWindow;
+            nint hwnd = resolved;
+            int elem = 0;
+            if (target is not null && Ref.TryParse(target, out var r))
+            {
+                if (r.Scope != 'w') return null; // a tab or a capture: no desktop window to read
+                if (hwnd == 0) hwnd = Windows.HandleOf(r.ScopeRef);
+                if (r.Item == 'e') elem = r.ItemId;
+            }
+            else if (hwnd == 0 && A.Obj(a, "window") is { } w && WindowSelector.FromJson(w) is { } sel) hwnd = (nint)FindWindow(sel).Handle;
             if (hwnd == 0 || Windows.Describe(hwnd) is not { } info || info.Has(WindowFlags.Minimized) || info.Has(WindowFlags.Elevated)
                 || info.Has(WindowFlags.Hidden) || WindowService.IsOwn(hwnd) || Windows.IsHung(hwnd)) return null;
-            var root = Uia.SnapshotAuto(hwnd, info.Bounds);
-            RememberWindow(s, hwnd, root, info);
-            var text = Format.Tree(root, new TreeOptions(MaxItems: FreshViewLines, Viewport: info.Bounds)).Text;
+            if (!NoteViewed(hwnd)) return null;
+            // Settled: a Chromium window whose tree was just torn down (a usual cause of a stale ref) is read whole again.
+            var root = Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds);
+            if (s.WinLines.ContainsKey(hwnd)) s.RefWindows.TryAdd(hwnd, 0);
+            else RememberWindow(s, hwnd, root, info);
+            var text = Format.Tree(Format.Around(root, elem), new TreeOptions(MaxItems: FreshViewLines, Viewport: info.Bounds)).Text;
             return text.Length == 0 ? null : $"{info.Id} now:\n" + Format.Untrusted("ui", text);
         }
-        catch (UcaException) { return null; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return null; } // never masks the step's own error
     }
 
     /// <summary>

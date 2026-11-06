@@ -25,6 +25,8 @@ public class ScreenReaderModeTests
     public void NothingWithoutTheSignOrForOtherApps()
     {
         Assert.Null(ScreenReaderMode.Note("code", Tree("Ln 5, Col 2", "UTF-8")));
+        // The phrase inside other text (a chat, search results) is not the status item.
+        Assert.Null(ScreenReaderMode.Note("code", Tree("look for \"Screen Reader Optimized\" in ScreenReaderMode.cs")));
         Assert.Null(ScreenReaderMode.Note("notepad", Tree("Screen Reader Optimized")));
         Assert.True(ScreenReaderMode.Watched("code"));
         Assert.False(ScreenReaderMode.Watched("telegram"));

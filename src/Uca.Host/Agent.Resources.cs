@@ -25,7 +25,13 @@ public sealed partial class Agent
     int _sampling;
 
     /// <summary>A tool call started / ended: minutes with a call are "busy", not the user's.</summary>
-    public void CallStarted() => Interlocked.Increment(ref _callsInFlight);
+    public void CallStarted()
+    {
+        Interlocked.Increment(ref _callStarts); // P0.T3b: a call that overlapped another cannot claim its changes
+        Interlocked.Increment(ref _callsInFlight);
+    }
+
+    long _callStarts;
 
     public void CallEnded()
     {

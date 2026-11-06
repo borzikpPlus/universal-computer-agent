@@ -36,6 +36,8 @@ public sealed partial class Agent
         public HashSet<string> Unpinned = [];
         /// <summary>The highest risk acted at since a foreach started its body (R3 pins the foreach window's title).</summary>
         public Risk MaxRisk;
+        /// <summary>A retry attempt's steps: their errors get no fresh view (an attempt's output is not shown).</summary>
+        public bool InRetry;
     }
 
     static bool IsStop(string code) => code is ErrorCodes.PausedByUser or ErrorCodes.UserActive or ErrorCodes.Disabled
@@ -185,7 +187,7 @@ public sealed partial class Agent
                     rc.Out.Append(no).Append(" ok set\n");
                 }
                 else rc.Out.Append(no).Append(' ')
-                    .Append(await ActCore(s, st, leaseHeld: true, ct, (t, risk) => Note(rc, at, raw, t.Window, (t.Picked ?? t.Element)?.Node, risk)))
+                    .Append(await ActCore(s, st, leaseHeld: true, ct, (t, risk) => Note(rc, at, raw, t.Window, (t.Picked ?? t.Element)?.Node, risk), noView: rc.InRetry))
                     .Append('\n');
                 rc.Ok++;
             }
@@ -218,7 +220,7 @@ public sealed partial class Agent
         for (int attempt = 1; attempt <= tries; attempt++)
         {
             // Executed carries over, so the 500-step cap counts every attempt.
-            var inner = new RunCtx { StopOnError = true, Executed = rc.Executed, Located = rc.Located, Unpinned = rc.Unpinned };
+            var inner = new RunCtx { StopOnError = true, Executed = rc.Executed, Located = rc.Located, Unpinned = rc.Unpinned, InRetry = true };
             foreach (var (k, v) in rc.Vars) inner.Vars[k] = v;
             bool ok = await ExecSteps(s, group, inner, $"{no}.", $"{at}/steps", depth + 1, null, ct);
             rc.Executed = inner.Executed;

@@ -94,7 +94,9 @@ public sealed partial class Agent
     /// </summary>
     string Neighbourhood(Session s, nint hwnd, WindowInfo info)
     {
-        var root = Uia.SnapshotAuto(hwnd, info.Bounds);
+        // Settled: a Chromium/Electron window touched for the first time answers with a near-empty tree at first, which
+        // as the baseline would make the next action's diff list the whole page as its effect.
+        var root = Uia.SnapshotSettled(hwnd, info.ClassName, info.Bounds);
         RememberWindow(s, hwnd, root, info);
         return Format.Tree(Format.Around(root, s.LastActElement), new TreeOptions(MaxItems: NeighbourLines, Viewport: info.Bounds)).Text;
     }

@@ -16,15 +16,25 @@ public sealed partial class Agent
         public WaitStats? Wait;
         public string? Win, App;
         // P0.T3b: where the call started, to tell what it changed on the screen by itself.
-        public long StartSeq, StartTick;
+        public long StartSeq, StartTick, StartsBefore;
+        public bool Alone;
         public (int X, int Y) Cursor;
+        /// <summary>Processes whose windows this call worked on.</summary>
+        public readonly HashSet<int> Pids = [];
+        /// <summary>Windows a fresh view was given for in this call (P1.T8: once each).</summary>
+        public readonly HashSet<nint> Viewed = [];
     }
+
+    /// <summary>False when this tool call already showed a fresh view of the window (true outside a call).</summary>
+    static bool NoteViewed(nint hwnd) => Ledger.Value is not { } c || c.Viewed.Add(hwnd);
 
     /// <summary>Marks the start of this call's screen probe (after <see cref="BeginCallLedger"/>, in the same flow).</summary>
     public void BeginCallProbe()
     {
         if (Ledger.Value is not { } c) return;
         (c.StartSeq, c.StartTick, c.Cursor) = (Changes.Seq, Environment.TickCount64, WindowService.CursorPos());
+        // Before this call's CallStarted: no other call may run now, nor start until this one ends.
+        (c.StartsBefore, c.Alone) = (Interlocked.Read(ref _callStarts), Volatile.Read(ref _callsInFlight) == 0);
     }
 
     static readonly AsyncLocal<CallLedger?> Ledger = new();
@@ -62,6 +72,7 @@ public sealed partial class Agent
         if (w is null || Ledger.Value is not { } c) return;
         c.Win = w.Id;
         c.App = w.App;
+        c.Pids.Add(w.Pid);
     }
 
     /// <summary>Moves the step's disturbance record into its journal entry; the next step starts a fresh one.</summary>
@@ -83,8 +94,11 @@ public sealed partial class Agent
         e["win"] = c.Win;
         e["app"] = c.App;
         if (c.StartTick == 0) return;
-        // With the user idle, any foreground change, topmost window or cursor move during the call was UCA's doing.
-        var p = CallProbe.Of(Changes.Since(c.StartSeq), c.StartTick, Monitor.LastInputTick, c.Cursor, WindowService.CursorPos());
+        // A call that ran alongside another (subagents, parallel reads, another session) cannot tell whose changes these were.
+        if (!c.Alone || Interlocked.Read(ref _callStarts) != c.StartsBefore + 1) return;
+        // With the user idle, a foreground change or a topmost window of a process this call worked on, or a cursor
+        // move, was UCA's doing.
+        var p = CallProbe.Of(Changes.Since(c.StartSeq), c.StartTick, Monitor.LastInputTick, c.Cursor, WindowService.CursorPos(), c.Pids);
         if (!p.Quiet) return;
         if (p.Foreground > 0) e["fg_changes"] = p.Foreground;
         if (p.Topmost > 0) e["topmost_shown"] = p.Topmost;

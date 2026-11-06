@@ -331,9 +331,18 @@ public sealed partial class Agent : IDisposable
             if (read.Root is not null && !body.Hidden && !opts.Full && AppClasses.Classify(info.App, info.ClassName) == AppClass.Console
                 && read.Root.Descendants().FirstOrDefault(n => n.Role is "doc" or "edit") is { } area)
                 sb.Append(TerminalTail.Render(Uia.ReadVisibleText(hwnd, area.Id, TerminalTail.MaxChars)));
-            // First read of a screen-reader-mode app this daemon run: one note if the tree shows it switched (P1.T12).
-            if (read.Root is not null && ScreenReaderMode.Watched(info.App) && _srChecked.TryAdd(info.App, 0))
-                sb.Append(ScreenReaderMode.Note(info.App, read.Root));
+            // A screen-reader-mode app (P1.T12): one note per daemon run if the tree shows it switched. Checked again
+            // every 30 min until then (it may switch later); a partial first read does not count as checked.
+            if (read.Root is not null && ScreenReaderMode.Watched(info.App)
+                && (!_srChecked.TryGetValue(info.App, out var checkedAt) || checkedAt != long.MaxValue && Environment.TickCount64 - checkedAt > 30 * 60_000))
+            {
+                if (ScreenReaderMode.Note(info.App, read.Root) is { } srNote)
+                {
+                    sb.Append(srNote);
+                    _srChecked[info.App] = long.MaxValue;
+                }
+                else if (UiaService.Count(read.Root) >= ScreenReaderMode.WholeTreeNodes) _srChecked[info.App] = Environment.TickCount64;
+            }
         }
         sb.Append(Delta(s));
         Log(s, "observe", info.Id, sw, extra: ObserveStats(strategy, snapMs, nodes, ocrLog));
@@ -545,6 +554,9 @@ public sealed partial class Agent : IDisposable
     /// <summary>Window-level news since this session's previous call, in one short line.</summary>
     string Delta(Session s)
     {
+        // Changes up to here are what the list below can account for: one recorded while it is taken is left for the
+        // next Δ (a dialog that opened meanwhile is not called closed).
+        long upTo = Changes.Seq;
         var now = Windows.List(hidden: true); // a window hidden to the tray is news ("w5 hidden"), not gone
         var map = now.ToDictionary(w => w.Handle);
         var fg = now.FirstOrDefault(w => w.Has(WindowFlags.Foreground) && !w.Has(WindowFlags.Hidden));
@@ -555,9 +567,11 @@ public sealed partial class Agent : IDisposable
             var prevFg = s.SeenFg;
             s.Seen = map;
             s.SeenFg = fg?.Handle ?? 0;
-            // What happened between the two snapshots (P2.T6): each change reaches one Δ of this session only.
-            long upTo = Changes.Seq, cursor = s.ChangeCursor;
-            s.ChangeCursor = upTo;
+            // What happened between the two snapshots (P2.T6): each change reaches one Δ of this session only. A parallel
+            // call that got here first with a later cursor already reported this range.
+            long cursor = s.ChangeCursor;
+            bool fresh = upTo > cursor;
+            if (fresh) s.ChangeCursor = upTo;
             int desk = WindowService.CurrentDesk(), prevDesk = s.SeenDesk;
             s.SeenDesk = desk;
             if (prev is null) return "";
@@ -565,8 +579,12 @@ public sealed partial class Agent : IDisposable
             var parts = WindowDelta.Parts(prev, now, prevFg, fg);
             // A dialog that opened and closed meanwhile (an error that flashed, a confirmation that auto-closed) is in
             // neither snapshot.
-            foreach (var (_, pid) in ChangeTracker.Transient([.. Changes.Since(cursor).Where(c => c.Seq <= upTo)], prev.ContainsKey, map.ContainsKey))
-                parts.Add($"±dialog {AppName(pid)} (opened and closed)");
+            if (fresh)
+            {
+                if (Changes.Lost(cursor)) parts.Add("(older window changes not kept)");
+                foreach (var (_, pid) in ChangeTracker.Transient([.. Changes.Since(cursor).Where(c => c.Seq <= upTo)], prev.ContainsKey, map.ContainsKey))
+                    parts.Add($"±dialog {AppName(pid)} (opened and closed)");
+            }
             // The user switched virtual desktops: windows on the others are read-only now.
             if (desk != 0 && prevDesk != 0 && desk != prevDesk) parts.Add($"desk={desk}");
             TabDelta(s, parts);
@@ -575,7 +593,7 @@ public sealed partial class Agent : IDisposable
         }
     }
 
-    readonly ConcurrentDictionary<string, byte> _srChecked = new(); // apps checked for screen-reader mode (P1.T12)
+    readonly ConcurrentDictionary<string, long> _srChecked = new(); // app -> when checked for screen-reader mode (P1.T12); MaxValue: noted
     /// <summary>Windows' last reads, reused for 2 s while nothing changed them (P2.T7); dropped by any action on one.</summary>
     readonly SnapshotCache<QuietReadResult> _snapshots = new();
 
@@ -595,6 +613,7 @@ public sealed partial class Agent : IDisposable
 
     static string AppName(int pid)
     {
+        if (pid <= 0) return "(unknown app)"; // gone before its event was handled (pid 0 would name "idle")
         try { return System.Diagnostics.Process.GetProcessById(pid).ProcessName.ToLowerInvariant(); }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return "(exited)"; }
     }

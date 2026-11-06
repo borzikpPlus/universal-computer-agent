@@ -9,17 +9,19 @@ public enum ChangeKind : byte { Shown, Hidden, Destroyed, DialogStart, DialogEnd
 /// </summary>
 public static class CallProbe
 {
-    public const int QuietBeforeMs = 500;
+    /// <summary>The user idle this long before the call: an app they launched or clicked is not still coming up.</summary>
+    public const int QuietBeforeMs = 3000;
 
     public sealed record Summary(bool Quiet, int Foreground, int Topmost, bool CursorMoved);
 
+    /// <param name="pids">Processes whose windows the call worked on: an app's own toast or a launch of the user's is not counted.</param>
     public static Summary Of(IReadOnlyList<ChangeTracker.Change> during, long startTick, long lastPhysicalInput,
-        (int X, int Y) cursorStart, (int X, int Y) cursorEnd)
+        (int X, int Y) cursorStart, (int X, int Y) cursorEnd, IReadOnlySet<int> pids)
     {
         bool quiet = lastPhysicalInput < startTick - QuietBeforeMs;
         if (!quiet) return new(false, 0, 0, false);
-        return new(true, during.Count(c => c.Kind == ChangeKind.Foreground), during.Count(c => c.Kind == ChangeKind.ShownTopmost),
-            cursorStart != cursorEnd);
+        return new(true, during.Count(c => c.Kind == ChangeKind.Foreground && pids.Contains(c.Pid)),
+            during.Count(c => c.Kind == ChangeKind.ShownTopmost && pids.Contains(c.Pid)), cursorStart != cursorEnd);
     }
 }
 
@@ -48,11 +50,19 @@ public sealed class ChangeTracker
     {
         lock (_lock)
         {
-            long seq = ++_seq;
-            _ring[seq % Capacity] = new Change(seq, tick, kind, hwnd, pid);
             if (kind == ChangeKind.Destroyed) _versions.Remove(hwnd);
             else _versions[hwnd] = _versions.GetValueOrDefault(hwnd) + 1;
+            // Title changes (terminal spinners, browsers) would fill the ring in minutes: they bump versions only.
+            if (kind == ChangeKind.Name) return;
+            long seq = ++_seq;
+            _ring[seq % Capacity] = new Change(seq, tick, kind, hwnd, pid);
         }
+    }
+
+    /// <summary>Changes after the cursor were overwritten before it read them.</summary>
+    public bool Lost(long cursor)
+    {
+        lock (_lock) return _seq - cursor > Capacity;
     }
 
     /// <summary>How often this window changed so far (0: never seen, or destroyed since).</summary>
@@ -73,10 +83,20 @@ public sealed class ChangeTracker
     }
 
     /// <summary>
-    /// Dialogs that opened after the cursor and are in neither snapshot (gone before this call saw them): each
-    /// window once, with its process.
+    /// Dialogs that opened after the cursor, closed again (a dialog end, hide or destroy of that window after its
+    /// start) and are in neither snapshot: each window once, with its process. One still open that a snapshot does not
+    /// list (it came up while the list was taken, or the list skips its kind) is not called closed.
     /// </summary>
-    public static List<(long Hwnd, int Pid)> Transient(IReadOnlyList<Change> since, Func<long, bool> inPrev, Func<long, bool> inNow) =>
-        since.Where(c => c.Kind == ChangeKind.DialogStart && !inPrev(c.Hwnd) && !inNow(c.Hwnd))
-             .GroupBy(c => c.Hwnd).Select(g => (g.Key, g.First().Pid)).ToList();
+    public static List<(long Hwnd, int Pid)> Transient(IReadOnlyList<Change> since, Func<long, bool> inPrev, Func<long, bool> inNow)
+    {
+        var result = new List<(long, int)>();
+        foreach (var start in since.Where(c => c.Kind == ChangeKind.DialogStart && !inPrev(c.Hwnd) && !inNow(c.Hwnd)))
+        {
+            if (result.Any(r => r.Item1 == start.Hwnd)) continue;
+            bool closed = since.Any(c => c.Hwnd == start.Hwnd && c.Seq > start.Seq
+                                         && c.Kind is ChangeKind.DialogEnd or ChangeKind.Hidden or ChangeKind.Destroyed);
+            if (closed) result.Add((start.Hwnd, start.Pid));
+        }
+        return result;
+    }
 }
