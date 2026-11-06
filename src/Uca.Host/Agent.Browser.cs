@@ -406,12 +406,12 @@ public sealed partial class Agent
                 {
                     case "hover": Input.Move(p.X, p.Y); break;
                     case "type" or "set_value":
-                        Input.Click(p.X, p.Y);
+                        Input.Click(p.X, p.Y, target: p.Hwnd);
                         if (action == "set_value" || A.Bool(a, "clear")) Input.Keys(KeySyntax.Parse("Ctrl+A Backspace"));
                         Input.Text(A.Str(a, "text") ?? A.Str(a, "value") ?? "");
                         break;
                     default:
-                        Input.Click(p.X, p.Y, action == "right_click" ? "right" : "left", action == "double_click" ? 2 : 1);
+                        Input.Click(p.X, p.Y, action == "right_click" ? "right" : "left", action == "double_click" ? 2 : 1, p.Hwnd);
                         break;
                 }
             }, ct);
@@ -507,7 +507,7 @@ public sealed partial class Agent
     /// Screen pixel of a DOM element for real (trusted) input: the page's viewport is located through UI Automation
     /// (the browser's document element), so zoom, DPI and toolbars are accounted for without guessing.
     /// </summary>
-    async Task<(int X, int Y)> TrustedPoint(int tabRef, TabInfo tab, int id, CancellationToken ct)
+    async Task<(int X, int Y, nint Hwnd)> TrustedPoint(int tabRef, TabInfo tab, int id, CancellationToken ct)
     {
         await Browser.TabCall(tabRef, "tabs.activate", null, 5000, ct);
         await BringBrowserWindow(tab);
@@ -519,7 +519,7 @@ public sealed partial class Agent
                   ?? docs.Where(d => !d.Has(ElementFlags.Offscreen) && !d.Bounds.IsEmpty).MaxBy(d => d.Bounds.W * d.Bounds.H)
                   ?? throw new UcaException(ErrorCodes.NotInteractable, "page viewport not found via UI Automation; use method:\"auto\"");
         double scale = doc.Bounds.W / Math.Max(1, vw);
-        return (doc.Bounds.X + (int)Math.Round((x + w / 2) * scale), doc.Bounds.Y + (int)Math.Round((y + h / 2) * scale));
+        return (doc.Bounds.X + (int)Math.Round((x + w / 2) * scale), doc.Bounds.Y + (int)Math.Round((y + h / 2) * scale), (nint)win.Handle);
     }
 
     static double Num(JsonElement e, string name) => A.Get(e, name) is { ValueKind: JsonValueKind.Number } v ? v.GetDouble() : 0;

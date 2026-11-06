@@ -335,6 +335,45 @@ public sealed class WindowService
 
     public static nint WindowAt(int x, int y) => GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), GA_ROOT);
 
+    /// <summary>
+    /// <see cref="HitTest"/> facts for a real click at (x, y) on <paramref name="target"/>, taken right before the button
+    /// goes down. Null when the click reaches it; else the error code and reason (<paramref name="name"/> names windows).
+    /// </summary>
+    const long ClickThrough = 0x80000 | 0x20; // WS_EX_LAYERED | WS_EX_TRANSPARENT
+
+    public static (string Code, string Reason)? HitCheck(nint target, int x, int y, Func<nint, string> name)
+    {
+        target = GetAncestor(target, GA_ROOT) is var r and not 0 ? r : target;
+        uint tid = GetWindowThreadProcessId(target, out _);
+        bool Own(nint h)
+        {
+            if (h == 0) return false;
+            for (nint o = h; o != 0; o = GetWindow(o, GW_OWNER))
+                if (o == target) return true;
+            return GetWindowThreadProcessId(h, out _) == tid; // its menus and popups
+        }
+        var root = WindowAt(x, y);
+        nint cover = 0;
+        for (nint h = GetWindow(target, GW_HWNDPREV); h != 0 && cover == 0; h = GetWindow(h, GW_HWNDPREV))
+        {
+            if (!IsWindowVisible(h) || IsIconic(h) || Own(h)) continue;
+            if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0) continue;
+            // Layered and transparent (a GPU or screen-dimmer overlay): input passes through it by design.
+            if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & ClickThrough) == ClickThrough) continue;
+            if (Bounds(h).Contains(x, y)) cover = h;
+        }
+        var gti = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
+        bool gui = tid != 0 && GetGUIThreadInfo(tid, ref gti);
+        var cls = new StringBuilder(16);
+        if (root != 0) GetClassNameW(root, cls, cls.Capacity);
+        var facts = new HitTest.Facts(root, root != 0 && IsWindowEnabled(root), cover,
+            MenuMode: gui && (gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) != 0,
+            MenuAtPoint: cls.ToString() == "#32768",
+            MoveSize: gui && (gti.flags & GUI_INMOVESIZE) != 0,
+            ForeignCapture: gui && gti.hwndCapture != 0 && GetAncestor(gti.hwndCapture, GA_ROOT) != root);
+        return HitTest.Decide(facts, Own, name);
+    }
+
     /// <summary>Milliseconds since the last input of any kind (system-wide).</summary>
     public static long IdleMs()
     {

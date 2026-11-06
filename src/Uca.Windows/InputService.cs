@@ -44,6 +44,9 @@ public sealed class InputService(PhysicalInputMonitor monitor)
     /// </summary>
     public Func<long>? Heartbeat { get; set; }
 
+    /// <summary>How errors name a window ("w12 telegram"; set by the host).</summary>
+    public Func<nint, string> NameWindow { get; set; } = h => $"window 0x{h:X}";
+
     /// <summary>Progress without input (a launch waiting for its window, a paste being read): keeps the shield up.</summary>
     public long Beat() => Heartbeat?.Invoke() ?? long.MaxValue;
 
@@ -191,11 +194,16 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         Send([Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)]);
     }
 
-    public void Click(int x, int y, string button = "left", int count = 1)
+    /// <param name="target">The window the click is meant for: checked right before the button goes down
+    /// (<see cref="WindowService.HitCheck"/>), so a window that came over the point (the user's own, a toast) never gets
+    /// it. 0 = unchecked.</param>
+    public void Click(int x, int y, string button = "left", int count = 1, nint target = 0)
     {
         CheckUser();
         Move(x, y);
         Thread.Sleep(20); // let hover state settle; some apps ignore clicks without a preceding move
+        if (target != 0 && WindowService.HitCheck(target, x, y, NameWindow) is var (code, reason))
+            throw new UcaException(code, $"click not sent: {reason}", retryable: true);
         var (down, up) = button switch
         {
             "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),

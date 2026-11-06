@@ -601,7 +601,7 @@ public sealed partial class Agent
                     var p = PointOf(t);
                     if (t.Window?.Kind != "menu") Windows.Activate(t.Hwnd, Input);
                     if (action == "hover") Input.Move(p.X, p.Y);
-                    else Input.Click(p.X, p.Y, action == "right_click" ? "right" : "left", action == "double_click" ? 2 : 1);
+                    else Input.Click(p.X, p.Y, action == "right_click" ? "right" : "left", action == "double_click" ? 2 : 1, t.Hwnd);
                     return ("mouse", "");
                 }, ct);
             case "type":
@@ -762,14 +762,14 @@ public sealed partial class Agent
             {
                 var p = PointOf(t);
                 BeforeMouse(t.Hwnd);
-                Input.Click(p.X, p.Y);
+                Input.Click(p.X, p.Y, target: t.Hwnd);
             }
         }
         else if (t.Point is not null)
         {
             var p = PointOf(t);
             BeforeMouse(t.Hwnd);
-            Input.Click(p.X, p.Y);
+            Input.Click(p.X, p.Y, target: t.Hwnd);
         }
     }
 
