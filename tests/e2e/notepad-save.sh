@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# E2E: launch Notepad, open a NEW tab (Notepad restores old documents!), verify it is untitled, type ru/en text,
+# E2E: launch Notepad, open a NEW tab through its button (Notepad restores old documents, and a Ctrl+N right after
+# launch can be lost while it restores them), verify it is untitled, type ru/en text,
 # Save As into a temp folder, close only that tab. Waits until the user is idle first.
 # Usage: tests/e2e/notepad-save.sh [path-to-uca.exe]
 set -u
@@ -14,7 +15,7 @@ FILE_J="$(python -c 'import json,sys;print(json.dumps(sys.argv[1])[1:-1])' "$FIL
 "$U" dev mcp run "$(cat <<EOF
 {"steps":[
  {"action":"launch","app":"notepad"},
- {"action":"key","keys":"Ctrl+N"},
+ {"action":"invoke","query":{"role":"button","name/":"Добавить новую вкладку|Add new tab|New tab"}},
  {"wait":{"any":[{"window":{"process":"notepad","title~":"Без имени"}},{"window":{"process":"notepad","title~":"Безымян"}},{"window":{"process":"notepad","title~":"Untitled"}}]},"timeoutMs":4000},
  {"action":"type","text":"Привет из UCA! Hello 123\nВторая строка."},
  {"action":"key","keys":"Ctrl+S"},
