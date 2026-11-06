@@ -11,12 +11,13 @@ src\Uca.Host\bin\Release\net10.0-windows10.0.26100.0\uca.exe install
 
 Сборка с ReadyToRun (демон стартует без повторного JIT): `dotnet publish src\Uca.Host -p:PublishProfile=install`, затем `src\Uca.Host\bin\publish\uca.exe install` (при первом publish NuGet скачивает пакет crossgen2).
 
-`install` копирует сборку в `%LOCALAPPDATA%\UCA\bin`, регистрирует native host `com.uca.bridge` для Firefox/Chrome/Edge/Brave (HKCU) и MCP-сервер `uca` в Claude Code (user scope). Новые сессии Claude Code увидят инструменты `mcp__uca__*`. Откат: `uca uninstall`. Предыдущая установленная версия сохраняется в `%LOCALAPPDATA%\UCA\bin.prev`; вернуть её: `uca install --rollback`.
+`install` копирует сборку в `%LOCALAPPDATA%\UCA\bin`, регистрирует native host `com.uca.bridge` для Firefox/Chrome/Edge/Brave (HKCU), MCP-сервер `uca` в Claude Code (user scope) и skill `~/.claude/skills/uca-apps` (подсказки Claude: Office через COM только на чтение, VBoxManage, особенности приложений; файл без строки-маркера считается вашим и не перезаписывается). Новые сессии Claude Code увидят инструменты `mcp__uca__*`. Откат: `uca uninstall`. Предыдущая установленная версия сохраняется в `%LOCALAPPDATA%\UCA\bin.prev`; вернуть её: `uca install --rollback`.
 
 Расширение браузера (один раз):
 - Chrome / Edge / Brave: `chrome://extensions` → режим разработчика → «Загрузить распакованное» → `%LOCALAPPDATA%\UCA\bin\extension`.
 - Firefox: `about:debugging#/runtime/this-firefox` → «Загрузить временное дополнение» → `manifest.json` из той же папки (до перезапуска Firefox). Постоянная установка — подписанный XPI (`web-ext sign --channel=unlisted`, нужны API-ключи addons.mozilla.org).
-- После `install` новой версии расширение нужно перезагрузить (кнопка «обновить» на `chrome://extensions`), иначе браузер продолжит работать со старыми `background.js`/`content.js`.
+- После `install` новой версии расширение перезагружается само (демон просит об этом расширение старше себя). Расширение, загруженное до этой версии, нужно один раз перезагрузить вручную (кнопка «обновить» на `chrome://extensions`).
+- `uca doctor` — состояние моста: `connected` / `stale` (расширение старее UCA или загружено из другой папки) / `missing`, и что сделать. Без расширения браузеры работают через UI Automation, медленнее.
 
 ## Инструменты
 
@@ -57,5 +58,9 @@ uca.exe bench bench/out                          # микробенчмарки 
 uca.exe dev mcp observe '{}'                     # вызовы через настоящий путь MCP → прокси → демон
 uca.exe dev snap telegram                        # снимок окна напрямую (id локальные, не демона!)
 IDLE_SEC=30 tests/e2e/notepad-save.sh            # E2E: ждёт, пока пользователь не трогает ПК
+bash tests/e2e/run-all.sh > e2e.log 2>&1         # все E2E по очереди (первый ждёт 10 мин простоя)
+bash tests/e2e/bridge-headless.sh                # мост без окон: headless Edge с расширением, временный профиль
+node tests/web-fixtures/run-headless.mjs         # content.js на фикстурах в headless Chrome/Edge
+uca.exe dev system                               # что читает observe {target:"system"} (панель задач)
 uca.exe stop                                     # перед пересборкой: демон держит файлы
 ```
