@@ -16,6 +16,14 @@ public class NearMatchTests
     }
 
     [Fact]
+    public void ShortWordsNeedACloserMatch()
+    {
+        var pool = new[] { B("Leave", 1), B("End", 2), B("Saved", 3) };
+        Assert.Equal([3], NearMatch.Rank("Save", pool).Select(n => n.Id));
+        Assert.Empty(NearMatch.Rank("Send", pool));
+    }
+
+    [Fact]
     public void BestFirstAndCapped()
     {
         var pool = Enumerable.Range(0, 12).Select(i => B($"Send {i}", i)).Append(B("Send", 99)).ToList();

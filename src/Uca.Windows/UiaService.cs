@@ -581,9 +581,26 @@ public sealed class UiaService
     /// 20k-node Chromium tree), registers what is still there under the same ids. The caller's entry gets the fresh
     /// handle too, so a target resolved earlier in the same act keeps working. Not seen: STALE_REF.
     /// </summary>
+    /// <summary>
+    /// Where a window's content can be read: its bounds; for a minimized one both places a provider may report it (the
+    /// restored rect, or the restored size at -32000), since the iconic stub rect says nothing about it.
+    /// </summary>
+    static Rect ContentViewport(nint hwnd)
+    {
+        if (!Native.IsIconic(hwnd)) return WindowService.Bounds(hwnd);
+        var wp = new Native.WINDOWPLACEMENT { length = System.Runtime.InteropServices.Marshal.SizeOf<Native.WINDOWPLACEMENT>() };
+        int right = 4000, bottom = 3000;
+        if (Native.GetWindowPlacement(hwnd, ref wp)) (right, bottom) = (wp.rcNormalPosition.Right, wp.rcNormalPosition.Bottom);
+        return new Rect(QuietRead.IconicOrigin, QuietRead.IconicOrigin, right - QuietRead.IconicOrigin, bottom - QuietRead.IconicOrigin);
+    }
+
+    /// <summary>The nodes this window's refs stand for (from the last reads), optionally of one role: no UIA call.</summary>
+    public List<ElementNode> KnownNodes(nint hwnd, string? role) =>
+        [.. Registry(hwnd).Nodes().Where(n => role is null || n.Role == role)];
+
     Entry Reacquire(nint hwnd, WindowElements reg, int id, Entry e)
     {
-        SnapshotAuto(hwnd, WindowService.Bounds(hwnd)); // the read observe takes: bounded, and never a full Qt walk
+        SnapshotAuto(hwnd, ContentViewport(hwnd)); // the read observe takes: bounded, and never a full Qt walk
         if (reg.Get(id) is not { El: { } el } fresh)
             throw new UcaException(ErrorCodes.StaleRef, $"e{id} {e.Node.Role} \"{Format.Clip(e.Node.Name, 40)}\" is not in the window's view any more; observe again");
         if (!ReferenceEquals(fresh, e)) reg.Refresh(e, el, n => Fill(el, n));
@@ -691,14 +708,20 @@ public sealed class UiaService
         if (e.El is not { } el || e.Node.Src == ElementSource.Ocr) return FocusPlace.Unknown;
         try
         {
+            if (el.CurrentHasKeyboardFocus != 0) return FocusPlace.Inside;
             var f = _uia.GetFocusedElement();
             if (f is null) return FocusPlace.Unknown;
+            if (_uia.CompareElements(el, f) != 0) return FocusPlace.Inside;
+            var role = e.Node.Role;
+            // A combo's list: aria-activedescendant puts the focus on the option in its popup.
+            if (role == "combo" && RoleOf(f.CurrentControlType) is "item" or "listitem" or "list") return FocusPlace.Inside;
             var walker = _uia.RawViewWalker;
-            int i = 0;
-            for (var x = f; x is not null && i < 16; x = walker.GetParentElement(x), i++)
-                if (_uia.CompareElements(el, x) != 0) return FocusPlace.Inside; // the element or something inside it (a combo's edit)
-            i = 0;
-            for (var x = walker.GetParentElement(el); x is not null && i < 16; x = walker.GetParentElement(x), i++)
+            // Inside a field-like target (a combo's edit, an editor's text) is the target; inside a pane or form is not:
+            // the keys would go to whichever field there holds the focus.
+            if (role is "edit" or "combo" or "doc" or "spinner")
+                for (var (x, i) = (walker.GetParentElement(f), 0); x is not null && i < 64; x = walker.GetParentElement(x), i++)
+                    if (_uia.CompareElements(el, x) != 0) return FocusPlace.Inside;
+            for (var (x, i) = (walker.GetParentElement(el), 0); x is not null && i < 64; x = walker.GetParentElement(x), i++)
                 if (_uia.CompareElements(x, f) != 0) return FocusPlace.Container;
             return FocusPlace.Elsewhere;
         }

@@ -9,6 +9,8 @@ public static class NearMatch
 {
     public const int Top = 5;
     public const double Min = 0.5;
+    /// <summary>Short words are alike by chance ("Save"/"Leave", "Send"/"End"): they need a closer match.</summary>
+    public const double MinShort = 0.8;
 
     public static double Score(string wanted, string name)
     {
@@ -24,7 +26,7 @@ public static class NearMatch
     public static List<ElementNode> Rank(string wanted, IEnumerable<ElementNode> nodes) =>
         [.. nodes.Where(n => n.Name.Length > 0)
             .Select(n => (Node: n, Score: Score(wanted, n.Name)))
-            .Where(x => x.Score >= Min)
+            .Where(x => x.Score >= (wanted.Length <= 5 ? MinShort : Min))
             .OrderByDescending(x => x.Score)
             .ThenByDescending(x => Rebind.Similarity(wanted, x.Node.Name)) // "Send" before "Send 3"
             .Take(Top)

@@ -81,6 +81,12 @@ public sealed class ElementRegistry<TEl>
     /// UCA held (thousands of COM references keep Chromium's accessibility tree alive). A released entry has a null El:
     /// the caller looks it up again by its RuntimeId, and the next snapshot refreshes it anyway. Returns how many.
     /// </summary>
+    /// <summary>The nodes of every entry (a copy, read under the lock).</summary>
+    public List<ElementNode> Nodes()
+    {
+        lock (_lock) return [.. _entries.Values.Select(e => e.Node)];
+    }
+
     public int Release()
     {
         lock (_lock)
