@@ -126,15 +126,9 @@ public sealed class UiThread : IDisposable
         // Without them UCA cannot tell the user's input from its own: no pause on user activity, no physical-click check.
         if (_mouseHook == 0 || _kbdHook == 0) SetupError = "low-level input hooks not installed: confirmations cannot be approved";
 
-        _winEventProc = OnWinEvent;
-        foreach (var (min, max) in new[]
-                 {
-                     (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND),
-                     (EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_DIALOGEND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-                     (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE), (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
-                     (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED), (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
-                 })
-            _winHooks.Add(SetWinEventHook(min, max, 0, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
+        _eventsThread = new Thread(RunEvents) { IsBackground = true, Name = "uca-events" };
+        _eventsThread.Start();
+        _eventsReady.Wait(TimeSpan.FromSeconds(5));
 
         // Kill switch: Ctrl+Alt+Esc toggles "control disabled".
         if (!RegisterHotKey(_host.Handle, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x1B))
@@ -144,12 +138,44 @@ public sealed class UiThread : IDisposable
         _ready.Set();
         Application.Run();
 
-        foreach (var h in _winHooks) UnhookWinEvent(h);
+        if (_eventsThreadId != 0) PostThreadMessageW(_eventsThreadId, WM_QUIT, 0, 0);
+        _eventsThread?.Join(1000);
         DeregisterShellHookWindow(_host.Handle);
         UnhookWindowsHookEx(_mouseHook);
         UnhookWindowsHookEx(_kbdHook);
         _tray.Visible = false;
         _tray.Dispose();
+    }
+
+    Thread? _eventsThread;
+    volatile uint _eventsThreadId;
+    readonly ManualResetEventSlim _eventsReady = new();
+
+    /// <summary>
+    /// WinEvent hooks on a thread of their own (P1.T19). A foreground change looks the process up (elevation), judges
+    /// the user's window and may wake waiters: on the input-hook thread that work delayed the user's keys and mouse, and a
+    /// low-level hook that misses its timeout is removed by Windows without a word. Out-of-context WinEvents arrive
+    /// through this thread's own message loop.
+    /// </summary>
+    void RunEvents()
+    {
+        _eventsThreadId = GetCurrentThreadId();
+        _winEventProc = OnWinEvent;
+        foreach (var (min, max) in new[]
+                 {
+                     (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND),
+                     (EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_DIALOGEND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                     (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE), (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+                     (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED), (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
+                 })
+            _winHooks.Add(SetWinEventHook(min, max, 0, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
+        _eventsReady.Set();
+        while (GetMessageW(out var msg, 0, 0, 0) > 0)
+        {
+            TranslateMessage(ref msg);
+            DispatchMessageW(ref msg);
+        }
+        foreach (var h in _winHooks) UnhookWinEvent(h);
     }
 
     /// <summary>
