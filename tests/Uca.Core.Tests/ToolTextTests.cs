@@ -47,6 +47,13 @@ public class ToolTextTests
          "Screenshot of a window (works when covered), element, region or screen, for UI observe cannot read.",
          "Screenshot of a window, element, region or screen (your window's monitor), for UI observe cannot read; " +
          "covered/protected windows may refuse."),
+        // Batch 3: output forms the model meets in observe and cannot guess (within the cap, nothing left to dedupe).
+        ("P3.T5 (pays: cap): observe shows canvas/RDP text as OCR refs, capture is for what it still cannot read",
+         "and costs far less than screenshots. Only UI that observe cannot read (canvas, games) →",
+         "and costs far less than screenshots; canvas text shows as \"eN … ocr\" refs. Still unreadable (games) →"),
+        ("P3.T8 (pays: cap): folded lists say how to read them, and an explicit max shows every line",
+         "interactive elements. query: search.",
+         "interactive elements; long lists fold (\"+N folded (observe eN)\"; max:N unfolds). query: search."),
     ];
 
     static string Baseline() =>
