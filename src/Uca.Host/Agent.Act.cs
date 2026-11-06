@@ -211,6 +211,7 @@ public sealed partial class Agent
         if (query is not null)
         {
             var hits = Uia.Find(hwnd, query, elem, limit: 20);
+            if (hits.Count == 0 && query.Nth is null) NotFoundWithNearest(hwnd, query, elem, info);
             var hit = query.PickOne(hits, info.Id);
             elem = hit.Id;
         }
@@ -765,6 +766,24 @@ public sealed partial class Agent
         if (OwnedDialogs(t).FirstOrDefault(d => !before.Any(b => b.Id == d.Id)) is { } dlg)
             return ("invoke", $" (clicked; dialog open: {dlg.Id} \"{Format.Fence(Format.Clip(dlg.Title, 40))}\")");
         return ("invoke(pending)", "");
+    }
+
+    /// <summary>
+    /// TARGET_NOT_FOUND carrying the closest names of the same role (P1.T8), registered refs the agent can act on at once
+    /// instead of an observe and a retry. Without any close name: nothing here, the plain error follows.
+    /// </summary>
+    void NotFoundWithNearest(nint hwnd, Selector query, int? within, WindowInfo info)
+    {
+        if (NearMatch.Wanted(query) is not { } wanted) return;
+        List<ElementNode> pool;
+        try { pool = Uia.Find(hwnd, new Selector { Role = query.Role }, within, limit: 300); }
+        catch (UcaException) { return; }
+        var near = NearMatch.Rank(wanted, pool);
+        if (near.Count == 0) return;
+        throw new UcaException(ErrorCodes.TargetNotFound, $"{query} not found in {info.Id}; closest by name below (act on one of them)", retryable: true)
+        {
+            Context = string.Join("; ", near.Select(m => $"{info.Id}.e{m.Id} {m.Role} \"{Format.Clip(m.Name, 40)}\"")),
+        };
     }
 
     /// <summary>
