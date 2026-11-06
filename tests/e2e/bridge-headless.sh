@@ -58,6 +58,9 @@ if [ -n "$TF" ]; then
     "$U" dev mcp act "{\"action\":\"click\",\"target\":\"$TF.$FE\"}" | grep -E '^ok ' | head -1
     "$U" dev mcp observe "{\"target\":\"$TF\"}" | grep -q 'button "Clicked inside"' || fails+=("click on $TF.$FE inside the frame did not land")
   else echo "$OBS" | head -30; fails+=("observe $TF: the cross-origin frame's button is not listed"); fi
+  # P3.T10c: expand of a section already open clicks nothing (it would close it).
+  EX="$("$U" dev mcp act "{\"action\":\"expand\",\"target\":\"$TF\",\"query\":{\"role\":\"button\",\"name\":\"Section\"}}")"
+  grep -q "already expanded: nothing clicked" <<<"$EX" || { echo "$EX" | head -5; fails+=("expand of an open section was not a no-op"); }
   "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"close\",\"target\":\"$TF\"}" >/dev/null
 else fails+=("tab open form.html"); fi
 

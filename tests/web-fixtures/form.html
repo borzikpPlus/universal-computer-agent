@@ -41,6 +41,8 @@
 <iframe id="xframe" style="height:40px"></iframe>
 <script>document.getElementById('xframe').src = location.href.replace('127.0.0.1', 'localhost').replace(/form\.html.*/, 'xframe.html');</script>
 <div role="dialog" aria-modal="true" aria-label="Подтверждение" class="card"><button>Да</button><button>Нет</button></div>
+<button id="sect" aria-expanded="true" onclick="this.dataset.clicks = (+this.dataset.clicks || 0) + 1">Section</button>
+<span style="position: relative; display: inline-block"><button id="under">Under overlay</button><span style="position: absolute; inset: 0" aria-hidden="true"></span></span>
 <button id="far">Far below</button>
 <p id="status"></p>
 

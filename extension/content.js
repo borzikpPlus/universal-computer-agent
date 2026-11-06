@@ -320,13 +320,29 @@
         el.scrollIntoView({ block: "center", inline: "nearest" });
         const r = rectOf(el);
         const needTrusted = (el.tagName === "INPUT" && el.type === "file") || (el.tagName === "A" && el.target === "_blank");
-        return { ...r, vw: innerWidth, vh: innerHeight, dpr: devicePixelRatio, needTrusted,
+        // What a real click at its centre would hit: an overlay there (a banner, a lookalike) takes it instead (P3.T10c).
+        const own = el.getBoundingClientRect(), root = el.getRootNode();
+        const hit = (typeof root.elementFromPoint === "function" ? root : el.ownerDocument).elementFromPoint(own.left + own.width / 2, own.top + own.height / 2);
+        const covered = !!hit && hit !== el && !el.contains(hit);
+        const by = covered ? (() => { const hr = roleOf(hit) ?? hit.tagName.toLowerCase(); return `${hr}${nameOf(hit, hr) ? ` "${nameOf(hit, hr)}"` : ""}`; })() : null;
+        return { ...r, vw: innerWidth, vh: innerHeight, dpr: devicePixelRatio, needTrusted, covered, by,
                  sx: globalThis.mozInnerScreenX ?? null, sy: globalThis.mozInnerScreenY ?? null };
       }
       case "click": case "invoke": click(el, 1); return {};
       case "double_click": click(el, 2); return {};
-      case "toggle": case "select": case "expand": case "collapse":
+      case "expand": case "collapse": {
+        // Idempotent where the state is known: expanding an open section must not close it (P3.T10c).
+        const want = action === "expand";
+        const state = el.tagName === "DETAILS" ? String(el.open) : el.getAttribute("aria-expanded");
+        if (state === String(want)) return { already: true };
+        if (el.tagName === "DETAILS") { el.open = want; return {}; }
+        click(el, 1); return {};
+      }
+      case "toggle": case "select":
         if (action === "select" && el.tagName === "SELECT") { setValue(el, text ?? "", true); return {}; }
+        // Selecting what is selected already changes nothing (a second click on some widgets would deselect it).
+        if (action === "select" && (el.getAttribute("aria-selected") === "true" || (el.tagName === "INPUT" && el.type === "radio" && el.checked)))
+          return { already: true };
         click(el, 1); return {};
       case "focus": el.focus(); return {};
       case "type": setValue(el, text ?? "", !!clear); return { value: clip(valueOf(el, role), 60) };

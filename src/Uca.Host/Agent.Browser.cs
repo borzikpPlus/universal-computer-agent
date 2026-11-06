@@ -426,6 +426,7 @@ public sealed partial class Agent
         }, ct);
         if (role == "link" && action is "click" or "double_click") s.ExpectNav = true;
         var v = A.Str(result, "value");
+        if (A.Bool(result, "already")) return ("dom", $" (already {(action == "select" ? "selected" : action + "ed")}: nothing clicked)", risk);
         return ("dom", v is { Length: > 0 } && !pwd ? $" =\"{v}\"" : "", risk);
     }
 
@@ -519,6 +520,10 @@ public sealed partial class Agent
         await BringBrowserWindow(tab);
         var rect = await Browser.Page(tabRef, "act", new { id, action = "rect" }, ct);
         double x = Num(rect, "x"), y = Num(rect, "y"), w = Num(rect, "w"), h = Num(rect, "h"), vw = Num(rect, "vw"), vh = Num(rect, "vh");
+        // Something else is on top of it right there: a real click would go to that instead (P3.T10c).
+        if (A.Bool(rect, "covered"))
+            throw new UcaException(ErrorCodes.NotInteractable,
+                $"e{id} is covered at its centre by {Format.Fence(Format.Clip(A.Str(rect, "by") ?? "another element", 60))}: a real click would hit that; close or scroll it away first, or click without method:\"input\"", retryable: true);
         // The point must be on the page's viewport: anywhere else a real click hits whatever is there instead.
         double cx = x + w / 2, cy = y + h / 2;
         if (w <= 0 || h <= 0 || cx < 0 || cy < 0 || (vw > 0 && cx > vw) || (vh > 0 && cy > vh))

@@ -13,7 +13,7 @@ async () => {
   check(/"Пароль" ="••••" pwd/.test(snap.text), 'password masked');
   check(/"Карта" ="••••" pwd/.test(snap.text) && !snap.text.includes('4111'), 'card number masked like a password');
   check(/^e1 /m.test(snap.text), 'ids start at 1 although the page has an element id="__ucaIdBase"');
-  check(/1 below the viewport/.test(snap.text), 'offscreen summary');
+  check(/\(\d+ above, [1-9]\d* below the viewport/.test(snap.text) && !/Far below/.test(snap.text), 'offscreen summary');
   check(/^frame "localhost:\d+" \(not readable\)$/m.test(snap.text), 'cross-origin frame listed as not readable');
   check(!/frame/.test(u('find', { sel: { role: 'frame' } }).text), 'an unreadable frame is never a find result');
   u('act', { id: id('Email'), action: 'set_value', text: 'a@b.c' });
@@ -23,6 +23,12 @@ async () => {
   u('act', { id: id('Город'), action: 'select', text: 'Одесса' });
   u('act', { id: id('Custom div button'), action: 'click' });
   check(u('act', { id: id('Docs'), action: 'rect' }).needTrusted === true, 'target=_blank needs trusted click');
+  // P3.T10c: a real click is checked against what is on top; expand/collapse/select do not flip a known state back.
+  check(u('act', { id: id('Under overlay'), action: 'rect' }).covered === true, 'an overlaid button is covered');
+  check(u('act', { id: id('Отправить'), action: 'rect' }).covered === false, 'a free button is not covered');
+  check(u('act', { id: id('Section'), action: 'expand' }).already === true && !document.getElementById('sect').dataset.clicks, 'expand of an open section clicks nothing');
+  u('act', { id: id('Section'), action: 'collapse' });
+  check(document.getElementById('sect').dataset.clicks === '1', 'collapse of an open section clicks it');
   u('act', { id: id('Отправить'), action: 'click' });
   check(document.getElementById('status').textContent === 'submitted:a@b.c', 'form submit with value');
   check(document.getElementById('editor').innerText === 'Привет, мир!', 'contenteditable');
