@@ -485,8 +485,15 @@ public sealed partial class Agent
             case "window" when A.Str(a, "op") is "minimize" or "restore" or "close" or "move" or "resize":
             {
                 var r = A.Ints(a, "rect");
-                Windows.WindowOp(t.Hwnd, A.Str(a, "op")!, r?.ElementAtOrDefault(0), r?.ElementAtOrDefault(1),
+                var op = A.Str(a, "op")!;
+                bool wasFront = WindowService.Foreground() == t.Hwnd;
+                Windows.WindowOp(t.Hwnd, op, r?.ElementAtOrDefault(0), r?.ElementAtOrDefault(1),
                     r is { Length: 4 } ? r[2] : null, r is { Length: 4 } ? r[3] : null);
+                // Windows leaves a window minimized while in front as the active one: the user's next keys would go into
+                // it. Their own window gets the focus instead (never this one).
+                if (op is "minimize" or "close" && wasFront && UserWindow() is var user and not 0 && user != t.Hwnd)
+                    try { Windows.Activate(user, Input); }
+                    catch (UcaException) { /* their window refused: nothing else to do from the background */ }
                 return ("win32", "");
             }
             case "toggle" when e is not null && n!.Has(ElementFlags.CanToggle) && patterns:

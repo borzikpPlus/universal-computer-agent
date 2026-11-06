@@ -394,6 +394,8 @@ public sealed class WindowService
 
     public static bool IsVisible(nint h) => IsWindowVisible(h);
 
+    public static bool IsMinimized(nint h) => IsIconic(h);
+
     /// <summary>
     /// Whether the user's default desktop takes input now. False while locked or on a secure desktop (UAC,
     /// Ctrl+Alt+Del): OpenInputDesktop is denied from there, and SendInput would reach nothing.

@@ -117,7 +117,7 @@ public sealed class UiThread : IDisposable
 
         // UCA's own windows are never the user's (the hooks skip them, so the tracker could not move on from one).
         var fgAtStart = GetAncestor(GetForegroundWindow(), GA_ROOT);
-        Focus.Reset(WindowService.IsOwn(fgAtStart) ? 0 : fgAtStart);
+        Focus.Reset(WindowService.IsOwn(fgAtStart) || IsIconic(fgAtStart) ? 0 : fgAtStart); // a minimized window is nobody's
         _mouseProc = MouseHook;
         _kbdProc = KeyboardHook;
         var mod = GetModuleHandleW(null);

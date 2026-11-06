@@ -38,7 +38,11 @@ public sealed partial class Agent
         if (tracked != 0 && Windows.Describe(tracked) is { } w && !w.Has(WindowFlags.Minimized) && !w.Has(WindowFlags.OtherDesktop)
             && WindowService.IsVisible(tracked))
             return tracked;
-        return _userWindow != 0 && Monitor.LastClickTick <= _actionStart && Windows.Describe(_userWindow) is not null ? _userWindow : NotOwn(WindowService.Foreground());
+        // A minimized window is nobody's working window (it may still be "active" after being minimized in front).
+        if (_userWindow != 0 && Monitor.LastClickTick <= _actionStart && Windows.Describe(_userWindow) is { } uw && !uw.Has(WindowFlags.Minimized))
+            return _userWindow;
+        var fg = NotOwn(WindowService.Foreground());
+        return fg != 0 && !WindowService.IsMinimized(fg) ? fg : 0;
     }
 
     /// <summary>UCA's own windows are never the user's: 0 instead.</summary>
