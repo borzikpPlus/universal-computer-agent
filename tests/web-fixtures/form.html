@@ -34,6 +34,9 @@
 <button aria-expanded="false" aria-label="Меню"><span>☰</span></button>
 <div id="host"></div>
 <iframe id="frame" srcdoc="<button id='inframe'>In frame</button>" style="height:60px"></iframe>
+<!-- Cross-origin (localhost vs 127.0.0.1): the content script cannot enter it and lists it as not readable. -->
+<iframe id="xframe" style="height:40px"></iframe>
+<script>document.getElementById('xframe').src = location.href.replace('127.0.0.1', 'localhost').replace(/form\.html.*/, 'xframe.html');</script>
 <div role="dialog" aria-modal="true" aria-label="Подтверждение" class="card"><button>Да</button><button>Нет</button></div>
 <button id="far">Far below</button>
 <p id="status"></p>

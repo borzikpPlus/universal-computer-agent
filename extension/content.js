@@ -183,9 +183,24 @@
     return s;
   }
 
+  // A frame this script cannot enter (cross-origin, or sandboxed without same-origin): its host ("" when it has none),
+  // null when the frame is readable (its elements are walked inline).
+  function opaqueFrame(el) {
+    if (el.tagName !== "IFRAME" && el.tagName !== "FRAME") return null;
+    try { if (el.contentDocument?.documentElement) return null; } catch { /* cross-origin */ }
+    try { return new URL(el.getAttribute("src") || "about:blank", location.href).host; } catch { return ""; }
+  }
+
   function* candidates(full) {
     const vh = innerHeight, vw = innerWidth;
     for (const el of walk(document.documentElement)) {
+      const host = opaqueFrame(el);
+      if (host !== null) {
+        // Listed, not skipped: a page that is mostly a cross-origin frame (a payment form, an embed) must not read as empty.
+        const r = rectOf(el);
+        if (!hidden(el, r)) yield { el, role: "frame", r, inView: r.x < vw && r.y < vh && r.x + r.w > 0 && r.y + r.h > 0, opaque: host };
+        continue;
+      }
       const role = roleOf(el);
       if (!role) continue;
       // Controls nested in an already-listed control (icon spans inside a button) add nothing.
@@ -203,7 +218,7 @@
     let below = 0, above = 0;
     for (const c of candidates(full)) {
       if (!full && !c.inView) { if (c.r.y >= innerHeight) below++; else above++; continue; }
-      lines.push(line(c.el, c.role, active));
+      lines.push(c.opaque != null ? `frame${c.opaque ? ` "${c.opaque}"` : ""} (not readable)` : line(c.el, c.role, active));
     }
     const out = lines.slice(offset, offset + max);
     let text = out.join("\n");
@@ -235,6 +250,7 @@
     } else {
       for (const c of candidates(true)) {
         if (out.length >= max) break;
+        if (c.opaque != null) continue; // nothing in it can be acted on from here
         if (matches(c.el, c.role, sel)) out.push(line(c.el, c.role, active) + (c.inView ? "" : " offscreen"));
       }
     }

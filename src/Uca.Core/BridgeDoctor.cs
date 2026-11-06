@@ -12,7 +12,7 @@ public static class BridgeDoctor
     /// The bridge protocol this UCA speaks; extension/background.js sends the same number in its hello. Bump both
     /// whenever the extension changes: an older one asks to be reloaded.
     /// </summary>
-    public const int Protocol = 1;
+    public const int Protocol = 2;
 
     public enum State { Connected, Stale, Missing }
 

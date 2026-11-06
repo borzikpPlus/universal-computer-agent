@@ -4,7 +4,7 @@ const api = globalThis.browser ?? globalThis.chrome;
 const HOST = "com.uca.bridge";
 // The bridge protocol (BridgeDoctor.Protocol in UCA): bump both whenever this extension changes. The daemon asks an
 // older one to reload itself, so a Load-unpacked install picks up the files a UCA update put in its folder.
-const BRIDGE = 1;
+const BRIDGE = 2;
 const isFirefox = typeof globalThis.browser !== "undefined" && api.runtime.getURL("").startsWith("moz-extension:");
 let port = null;
 let tabsTimer = null;
@@ -13,9 +13,19 @@ function send(msg) {
   try { port?.postMessage(msg); } catch { /* port died; reconnect handles it */ }
 }
 
+// The browser's real brand, named like its process (UCA pairs tabs with windows by it): Brave and Opera send a Chrome
+// user agent, their brand list (or navigator.brave) tells them apart.
+function brand() {
+  if (isFirefox) return "firefox";
+  const brands = (navigator.userAgentData?.brands ?? []).map((b) => b.brand);
+  if (brands.some((b) => /Edge/i.test(b)) || navigator.userAgent.includes("Edg/")) return "msedge";
+  if (navigator.brave || brands.some((b) => /Brave/i.test(b))) return "brave";
+  if (brands.some((b) => /Opera/i.test(b)) || navigator.userAgent.includes("OPR/")) return "opera";
+  return "chrome";
+}
+
 function hello() {
-  send({ type: "hello", browser: isFirefox ? "firefox" : (navigator.userAgent.includes("Edg/") ? "msedge" : "chrome"),
-         version: api.runtime.getManifest().version, bridge: BRIDGE });
+  send({ type: "hello", browser: brand(), version: api.runtime.getManifest().version, bridge: BRIDGE });
   pushTabs();
 }
 

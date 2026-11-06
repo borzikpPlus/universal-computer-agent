@@ -12,6 +12,8 @@ async () => {
   check(/Shadow button/.test(snap.text) && /In frame/.test(snap.text), 'shadow DOM and same-origin iframe');
   check(/"Пароль" ="••••" pwd/.test(snap.text), 'password masked');
   check(/1 below the viewport/.test(snap.text), 'offscreen summary');
+  check(/^frame "localhost:\d+" \(not readable\)$/m.test(snap.text), 'cross-origin frame listed as not readable');
+  check(!/frame/.test(u('find', { sel: { role: 'frame' } }).text), 'an unreadable frame is never a find result');
   u('act', { id: id('Email'), action: 'set_value', text: 'a@b.c' });
   u('act', { id: id('Message'), action: 'type', text: 'Привет, мир!' });
   u('act', { id: id('Controlled'), action: 'set_value', text: 'react ok' });

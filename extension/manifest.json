@@ -7,8 +7,7 @@
   "permissions": [
     "tabs",
     "scripting",
-    "nativeMessaging",
-    "webNavigation"
+    "nativeMessaging"
   ],
   "host_permissions": [
     "<all_urls>"
