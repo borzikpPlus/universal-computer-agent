@@ -312,6 +312,9 @@ public sealed partial class Agent : IDisposable
                     body = QuietRead.Render(info, read, opts, bridge: tabs.Count > 0, last, opts.Full ? null : BridgeTabOf(info));
             }
             sb.Append(body.Text).Append(ocrNote);
+            // First read of a screen-reader-mode app this daemon run: one note if the tree shows it switched (P1.T12).
+            if (read.Root is not null && ScreenReaderMode.Watched(info.App) && _srChecked.TryAdd(info.App, 0))
+                sb.Append(ScreenReaderMode.Note(info.App, read.Root));
         }
         sb.Append(Delta(s));
         Log(s, "observe", info.Id, sw, extra: ObserveStats(strategy, snapMs, nodes, ocrLog));
@@ -552,6 +555,8 @@ public sealed partial class Agent : IDisposable
             return "Δ " + string.Join("; ", parts.Take(10)) + (parts.Count > 10 ? $"; +{parts.Count - 10} more" : "") + "\n";
         }
     }
+
+    readonly ConcurrentDictionary<string, byte> _srChecked = new(); // apps checked for screen-reader mode (P1.T12)
 
     /// <summary>Window-level changes as they happen, between the snapshots Δ compares (P2.T6).</summary>
     public ChangeTracker Changes { get; } = new();
