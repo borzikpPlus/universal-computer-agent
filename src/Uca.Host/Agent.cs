@@ -328,9 +328,16 @@ public sealed partial class Agent : IDisposable
             }
             sb.Append(body.Text).Append(ocrNote);
             // A terminal's tree is one text area: its visible text as "~term" lines (P3.T6, read-only).
-            if (read.Root is not null && !body.Hidden && !opts.Full && AppClasses.Classify(info.App, info.ClassName) == AppClass.Console
-                && read.Root.Descendants().FirstOrDefault(n => n.Role is "doc" or "edit") is { } area)
-                sb.Append(TerminalTail.Render(Uia.ReadVisibleText(hwnd, area.Id, TerminalTail.MaxChars)));
+            // conhost exposes a document; Windows Terminal a "text" control (named like the tab): the biggest that has
+            // a text pattern is the screen.
+            if (read.Root is not null && !body.Hidden && !opts.Full && AppClasses.Classify(info.App, info.ClassName) == AppClass.Console)
+                foreach (var area in read.Root.Descendants().Where(n => n.Role is "doc" or "edit" or "text" && !n.Bounds.IsEmpty)
+                             .OrderByDescending(n => (long)n.Bounds.W * n.Bounds.H).Take(3))
+                    if (Uia.ReadVisibleText(hwnd, area.Id, TerminalTail.MaxChars) is { Length: > 0 } screen)
+                    {
+                        sb.Append(TerminalTail.Render(screen));
+                        break;
+                    }
             // A screen-reader-mode app (P1.T12): one note per daemon run if the tree shows it switched. Checked again
             // every 30 min until then (it may switch later); a partial first read does not count as checked.
             if (read.Root is not null && ScreenReaderMode.Watched(info.App)
