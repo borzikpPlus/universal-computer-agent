@@ -31,6 +31,22 @@ public class ElementRegistryTests
     }
 
     [Fact]
+    public void ReleasedHandlesKeepIdsAndComeBackWithTheNextSnapshot()
+    {
+        var r = new ElementRegistry<string>();
+        int a = r.Register("k1", "a", Node("Send")).Node.Id;
+        r.Register("k2", "b", Node());
+        Assert.Equal(2, r.Release());
+        Assert.Null(r.Get(a)!.El);                 // the caller looks it up again by RuntimeId
+        Assert.Equal("Send", r.Get(a)!.Node.Name); // what it was stays known
+        Assert.Equal(0, r.Release());
+        var n = Node("Send");
+        r.Commit([new("k1", "a-fresh", n)], trim: true);
+        Assert.Equal(a, n.Id);                     // same RuntimeId, same ref
+        Assert.Equal("a-fresh", r.Get(a)!.El);
+    }
+
+    [Fact]
     public void RegisterStampsTheNode()
     {
         var r = new ElementRegistry<string>();

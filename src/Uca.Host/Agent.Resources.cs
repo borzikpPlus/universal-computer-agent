@@ -60,10 +60,14 @@ public sealed partial class Agent
     /// 1 Hz: input the system took that the hooks did not see, sample after sample, means a hook is gone (stage 1 of
     /// P2.T4: journaled only, nothing refused or reinstalled yet).
     /// </summary>
+    int _hookTicks;
+
     void HookTick()
     {
         try
         {
+            // Every 30 s: idle windows give their UI Automation element handles back (P2.T15).
+            if (++_hookTicks % 30 == 0) Uia.ReleaseIdle();
             var (mouse, keys) = Ui.HookCalls;
             bool blind = Ui.ForegroundElevated || !WindowService.OnInputDesktop();
             if (_hookWatch.Sample(Environment.TickCount64, WindowService.LastInputTick(), mouse + keys, blind) is { } change)

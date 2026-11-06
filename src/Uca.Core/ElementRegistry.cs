@@ -77,6 +77,22 @@ public sealed class ElementRegistry<TEl>
     }
 
     /// <summary>
+    /// Drops every live element handle; ids, nodes and RuntimeIds stay. An idle window's provider can then free what
+    /// UCA held (thousands of COM references keep Chromium's accessibility tree alive). A released entry has a null El:
+    /// the caller looks it up again by its RuntimeId, and the next snapshot refreshes it anyway. Returns how many.
+    /// </summary>
+    public int Release()
+    {
+        lock (_lock)
+        {
+            int n = 0;
+            foreach (var e in _entries.Values)
+                if (e.El is not null) { e.El = default!; n++; }
+            return n;
+        }
+    }
+
+    /// <summary>
     /// The element behind id is gone and hitId is its unique look-alike: hitId's entry moves to id (and its RuntimeId
     /// now maps to id), so the agent's ref keeps pointing at "the same" control.
     /// </summary>

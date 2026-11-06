@@ -371,14 +371,31 @@ public sealed class UiaService
         return "x" + Guid.NewGuid().ToString("N");
     }
 
+    /// <summary>When each window's elements were last used (Registry): the idle ones get their handles released.</summary>
+    readonly Dictionary<long, long> _lastUse = [];
+
+    /// <summary>Windows idle this long give their element handles back (<see cref="ElementRegistry{TEl}.Release"/>).</summary>
+    public const int ReleaseIdleMs = 120_000;
+
+    /// <summary>Releases the element handles of windows not used for <see cref="ReleaseIdleMs"/>; returns how many.</summary>
+    public int ReleaseIdle()
+    {
+        List<WindowElements> idle;
+        long now = Environment.TickCount64;
+        lock (_lock)
+            idle = [.. _windows.Where(kv => now - _lastUse.GetValueOrDefault(kv.Key) >= ReleaseIdleMs).Select(kv => kv.Value)];
+        return idle.Sum(r => r.Release());
+    }
+
     WindowElements Registry(nint hwnd)
     {
         lock (_lock)
         {
+            _lastUse[hwnd] = Environment.TickCount64;
             if (!_windows.TryGetValue(hwnd, out var reg))
             {
                 if (_windows.Count > 64) // forget closed windows
-                    foreach (var k in _windows.Keys.Where(k => !Native.IsWindow((nint)k)).ToList()) _windows.Remove(k);
+                    foreach (var k in _windows.Keys.Where(k => !Native.IsWindow((nint)k)).ToList()) { _windows.Remove(k); _lastUse.Remove(k); }
                 _windows[hwnd] = reg = new WindowElements();
             }
             return reg;
@@ -535,6 +552,8 @@ public sealed class UiaService
         var e = reg.Get(id);
         if (e is null) throw new UcaException(ErrorCodes.StaleRef, $"e{id} is unknown in this window; call observe");
         if (e.Node.Src == ElementSource.Ocr) return e;
+        // Released while the window was idle: found again by its RuntimeId, else by what it looked like.
+        if (e.El is null) return Reacquire(hwnd, reg, id, e);
         try
         {
             var fresh = e.El.BuildUpdatedCache(_elementReq);
@@ -547,6 +566,27 @@ public sealed class UiaService
         }
         catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"e{id}"); }
     });
+
+    Entry Reacquire(nint hwnd, WindowElements reg, int id, Entry e)
+    {
+        var ids = e.RuntimeKey.StartsWith('x') ? null : e.RuntimeKey.Split('.').Select(int.Parse).ToArray();
+        if (ids is { Length: > 0 })
+        {
+            IUIAutomationElement? fresh;
+            try
+            {
+                fresh = _uia.ElementFromHandle(hwnd).FindFirstBuildCache(TreeScope.TreeScope_Descendants,
+                    _uia.CreatePropertyCondition(P_RuntimeId, ids), _elementReq);
+            }
+            catch (Exception ex) when (IsUia(ex)) { throw Map(ex, $"e{id}"); }
+            if (fresh is not null)
+            {
+                reg.Refresh(e, fresh, n => Fill(fresh, n));
+                return e;
+            }
+        }
+        return Rebind(hwnd, reg, id, e);
+    }
 
     Entry Rebind(nint hwnd, WindowElements reg, int id, Entry old)
     {
@@ -769,7 +809,7 @@ public sealed class UiaService
     /// </summary>
     public string? ReadVisibleText(nint hwnd, int id, int max)
     {
-        if (Registry(hwnd).Get(id) is not { } e || e.Node.Has(ElementFlags.Password) || e.Node.Src == ElementSource.Ocr) return null;
+        if (Registry(hwnd).Get(id) is not { El: not null } e || e.Node.Has(ElementFlags.Password) || e.Node.Src == ElementSource.Ocr) return null;
         try
         {
             if (e.El.GetCurrentPattern(Pat_Text) is not IUIAutomationTextPattern tp) return null;
