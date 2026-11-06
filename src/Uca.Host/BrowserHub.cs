@@ -32,6 +32,7 @@ public sealed class BrowserHub
         public string? Version;
         /// <summary>The bridge protocol its hello named (0: an extension older than the number); -1 before its hello.</summary>
         public int Bridge = -1;
+        public bool DomSeen;
         public List<JsonElement> Tabs = [];
     }
 
@@ -149,6 +150,8 @@ public sealed class BrowserHub
                         }
                         break;
                     case "dom":
+                        if (!c.DomSeen) Log.Write($"first DOM signal from {c.Browser}"); // the watch path works end to end
+                        c.DomSeen = true;
                         SignalDom();
                         break;
                     case "tabs":

@@ -335,11 +335,12 @@
 
   // ---- watch (P3.T10b): DOM changes wake the daemon's waits on this tab instead of its next poll ----------------------
   // Only while a wait asks for it: a count, so overlapping waits share one observer, and gone after 5 min without being
-  // asked again (a daemon that died mid-wait leaves nothing running). At most one signal per 150 ms, never postponed by
-  // further changes, so a page that keeps changing still wakes the wait within 150 ms. Shadow roots and frames are not
-  // observed: the daemon's own polling still covers them.
+  // asked again (a daemon that died mid-wait leaves nothing running). The first change signals at once, from the
+  // observer itself: a background tab's timers fire up to a second late, its observers do not. Further changes within
+  // 150 ms coalesce into one trailing signal, never postponed again, so a page that keeps changing still wakes the wait.
+  // Shadow roots and frames are not observed: the daemon's own polling still covers them.
   const WatchSignalMs = 150, WatchExpiryMs = 310_000;
-  let observer = null, watchers = 0, signalTimer = null, expiry = null;
+  let observer = null, watchers = 0, signalTimer = null, expiry = null, lastSignal = -Infinity;
 
   function notifyDom() {
     if (globalThis.__ucaOnDom) return globalThis.__ucaOnDom(); // tests
@@ -347,8 +348,14 @@
   }
 
   function signal() {
+    const now = performance.now();
+    if (now - lastSignal >= WatchSignalMs) {
+      lastSignal = now;
+      notifyDom();
+      return;
+    }
     if (signalTimer) return;
-    signalTimer = setTimeout(() => { signalTimer = null; notifyDom(); }, WatchSignalMs);
+    signalTimer = setTimeout(() => { signalTimer = null; lastSignal = performance.now(); notifyDom(); }, WatchSignalMs - (now - lastSignal));
   }
 
   function watch({ on = true, reset = false }) {

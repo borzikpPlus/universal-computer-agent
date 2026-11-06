@@ -54,9 +54,9 @@ if [ -n "$TL" ]; then
   W="$("$U" dev mcp wait "{\"until\":{\"exists\":{\"window\":\"$TL\",\"role\":\"button\",\"name\":\"Late\"}},\"timeoutMs\":8000}")"
   echo "$W" | head -5
   ENTRY="$(grep '"kind":"call"' "$JOURNAL" | grep '"tool":"wait"' | tail -1)"
-  echo "journal: $(grep -oE '"(checks|wakes_event|wakes_poll|wake)":("[a-z]+"|[0-9]+)' <<<"$ENTRY" | tr '\n' ' ')"
+  echo "journal: $(grep -oE '"(checks|wakes_event|wakes_poll|wakes_dom|wake)":("[a-z]+"|[0-9]+)' <<<"$ENTRY" | tr '\n' ' ')"
   grep -qE '"ok":true' <<<"$ENTRY" || fails+=("wait on $TL did not succeed")
-  grep -q '"wake":"event"' <<<"$ENTRY" || fails+=("wait on $TL woke by poll, not by the DOM change")
+  grep -q '"wake":"dom"' <<<"$ENTRY" || fails+=("wait on $TL was not woken by the page's DOM change")
   "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"close\",\"target\":\"$TL\"}" >/dev/null
 else fails+=("tab open late.html"); fi
 

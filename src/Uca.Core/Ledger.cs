@@ -151,22 +151,25 @@ public sealed class DisturbanceRecord
 /// <summary>How a wait spent its time: checks are work on the target app's UI thread.</summary>
 public sealed class WaitStats
 {
-    public static readonly string[] Keys = ["checks", "check_ms", "wakes_event", "wakes_poll", "wake"];
+    public static readonly string[] Keys = ["checks", "check_ms", "wakes_event", "wakes_poll", "wakes_dom", "wake"];
 
     public int Checks { get; private set; }
     public long CheckMs { get; private set; }
     public int WakesEvent { get; private set; }
     public int WakesPoll { get; private set; }
-    /// <summary>What woke the deciding check: first (met at once), event, poll, stable (quiet-wait), timeout.</summary>
+    /// <summary>Of the event wakes, those a watched tab's DOM change caused (P3.T10b).</summary>
+    public int WakesDom { get; private set; }
+    /// <summary>What woke the deciding check: first (met at once), event, dom, poll, stable (quiet-wait), timeout.</summary>
     public string Wake { get; private set; } = "first";
 
     public void NoteCheck(long ms) { Checks++; CheckMs += Math.Max(0, ms); }
 
-    public void NoteWake(bool byEvent)
+    public void NoteWake(bool byEvent, bool dom = false)
     {
         if (byEvent) WakesEvent++;
         else WakesPoll++;
-        Wake = byEvent ? "event" : "poll";
+        if (dom) WakesDom++;
+        Wake = dom ? "dom" : byEvent ? "event" : "poll";
     }
 
     public void End(string wake) => Wake = wake;
@@ -178,6 +181,7 @@ public sealed class WaitStats
         CheckMs += o.CheckMs;
         WakesEvent += o.WakesEvent;
         WakesPoll += o.WakesPoll;
+        WakesDom += o.WakesDom;
         Wake = o.Wake;
     }
 
@@ -187,6 +191,7 @@ public sealed class WaitStats
         e["check_ms"] = CheckMs;
         e["wakes_event"] = WakesEvent;
         e["wakes_poll"] = WakesPoll;
+        e["wakes_dom"] = WakesDom;
         e["wake"] = Wake;
     }
 }

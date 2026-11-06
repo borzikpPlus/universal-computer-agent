@@ -1159,7 +1159,7 @@ public sealed partial class Agent
             var change = State.NextChange;
             var dom = watched.Count > 0 ? Browser.NextDom : change;
             var woke = await Task.WhenAny(change, dom, Task.Delay(poll, ct));
-            stats.NoteWake(byEvent: woke == change || woke == dom);
+            stats.NoteWake(byEvent: woke == change || woke == dom, dom: woke == dom && dom != change);
             long rest;
             while ((rest = Math.Min(Uia.PollDelayMs(read, checkedAt, Monitor.LastKeyTick), deadline - Environment.TickCount64)) > 0)
                 await Task.Delay((int)rest, ct);

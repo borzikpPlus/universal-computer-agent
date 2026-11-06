@@ -124,7 +124,7 @@ public class DisturbanceRecordTests
              "act_path", "activations", "flash_seen", "giveback_ms", "giveback_ok", "peek", "cursor_restored", "clipboard_swap"],
             DisturbanceRecord.Keys);
         Assert.Equal(DisturbanceRecord.Keys, Written(new DisturbanceRecord()).Keys);
-        Assert.Equal(["checks", "check_ms", "wakes_event", "wakes_poll", "wake"], WaitStats.Keys);
+        Assert.Equal(["checks", "check_ms", "wakes_event", "wakes_poll", "wakes_dom", "wake"], WaitStats.Keys);
         var w = new Dictionary<string, object?>();
         new WaitStats().WriteTo(w);
         Assert.Equal(WaitStats.Keys, w.Keys);
