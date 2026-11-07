@@ -50,6 +50,35 @@ static class Dev
         }
         var all = windows.List();
         if (cmd == "elements") return Elements(all, args.ElementAtOrDefault(1) ?? "code", int.TryParse(args.ElementAtOrDefault(2), out var sec) ? sec : 10);
+        if (cmd == "autosetfocus")
+        {
+            // Spike S22: two fixture windows show for the run (only while the user is away); both closed at the end.
+            var script = args.ElementAtOrDefault(1) ?? "tests/fixtures/s22-fixture.ps1";
+            int trials = int.TryParse(args.ElementAtOrDefault(2), out var tr) ? tr : 10;
+            if (!File.Exists(script)) { Console.WriteLine($"no fixture script {script}"); return 1; }
+            Process Fixture(string extra) => Process.Start(new ProcessStartInfo("powershell.exe",
+                $"-NoProfile -ExecutionPolicy Bypass -File \"{Path.GetFullPath(script)}\" {extra}") { UseShellExecute = false, CreateNoWindow = true })!;
+            using var fixture = Fixture("-Title \"UCA S22 fixture\" -Seconds 300");
+            using var frontProc = Fixture("-Title \"UCA S22 front\" -Front -X 200 -Y 160 -Seconds 300");
+            try
+            {
+                WindowInfo? Wait(string title)
+                {
+                    for (var until = DateTime.UtcNow.AddSeconds(20); DateTime.UtcNow < until; Thread.Sleep(200))
+                        if (windows.List().FirstOrDefault(x => x.Title == title) is { } w) return w;
+                    return null;
+                }
+                if (Wait("UCA S22 fixture") is not { } t || Wait("UCA S22 front") is not { } f) { Console.WriteLine("fixture windows did not show"); return 1; }
+                var input = new InputService(new PhysicalInputMonitor());
+                Console.Write(AutoSetFocusBench.Run(windows, input, (nint)t.Handle, (nint)f.Handle, trials));
+                return 0;
+            }
+            finally
+            {
+                foreach (var p in new[] { fixture, frontProc })
+                    try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            }
+        }
         if (cmd == "signals")
         {
             // Spike S5, read-only: which changes of a window (any app) arrive as signals, per window state.
