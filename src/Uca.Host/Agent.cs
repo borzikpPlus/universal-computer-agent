@@ -150,6 +150,7 @@ public sealed partial class Agent : IDisposable
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
         if (Ui.QosState is { } qos) Host.Log.Write(qos);
         Host.Log.Write(Ui.HookThread == "ui" ? "input hooks on the UI thread (UCA_HOOKTHREAD=0)" : "input hooks on their own thread");
+        if (UiaService.AutoSetFocusOff) Host.Log.Write("UI Automation AutoSetFocus off (UCA_AUTOSETFOCUS=0, S22 trial)");
         Policy = new PolicyStore(Ui, Journal);
         Policy.Start();
         // Prewarm the Start-menu list off every burst and gate: enumerating shell:AppsFolder can take seconds.

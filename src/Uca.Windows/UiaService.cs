@@ -50,6 +50,9 @@ public sealed class UiaService
     // Reads keyed by window run on UiaExecutor's threads under a deadline (P2.T2a); nested reads run inline.
     readonly UiaExecutor _exec = new();
 
+    /// <summary>UCA_AUTOSETFOCUS=0: the trial of spike S22's result (see the constructor).</summary>
+    public static readonly bool AutoSetFocusOff = Environment.GetEnvironmentVariable("UCA_AUTOSETFOCUS") == "0";
+
     public UiaService()
     {
         _uia = new CUIAutomation8();
@@ -59,6 +62,10 @@ public sealed class UiaService
             u2.ConnectionTimeout = 2000;
             u2.TransactionTimeout = 3000;
         }
+        // S22 trial switch (UCA_AUTOSETFOCUS=0, off by default): UI Automation no longer sets the focus on the element a
+        // pattern call targets. Measured 2026-11-08: a background SetValue on a Win32 edit then stole the foreground 0 of
+        // 10 times instead of 10 of 10; Invoke and Toggle still did (their control activates itself).
+        if (AutoSetFocusOff && _uia is IUIAutomation6 u6) u6.AutoSetFocus = 0;
         _notSupported = _uia.ReservedNotSupportedValue;
         _subtreeReq = MakeRequest(TreeScope.TreeScope_Subtree);
         _elementReq = MakeRequest(TreeScope.TreeScope_Element);
