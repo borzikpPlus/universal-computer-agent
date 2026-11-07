@@ -1,8 +1,9 @@
 # Spike S22 fixture: a WinForms window (Win32 controls, reached through UI Automation's Win32 proxies) with a text box,
 # a button and a check box, each named for UI Automation. The button counts its clicks in the label, so a bench can tell
 # an Invoke that worked. -Front makes a plain "user" window instead (it only has to be in front and take the focus).
+# -TopMostMs N (spike S9): the window starts topmost, like an app's splash screen, and drops to normal after N ms.
 # The window closes itself after -Seconds (a bench that dies leaves nothing behind for long).
-param([string]$Title = "UCA S22 fixture", [switch]$Front, [int]$X = 120, [int]$Y = 120, [int]$Seconds = 600)
+param([string]$Title = "UCA S22 fixture", [switch]$Front, [int]$X = 120, [int]$Y = 120, [int]$Seconds = 600, [int]$TopMostMs = 0)
 Add-Type -AssemblyName System.Windows.Forms
 $f = New-Object System.Windows.Forms.Form
 $f.Text = $Title
@@ -30,4 +31,11 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = $Seconds * 1000
 $timer.Add_Tick({ $f.Close() })
 $timer.Start()
+if ($TopMostMs -gt 0) {
+    $f.TopMost = $true
+    $splash = New-Object System.Windows.Forms.Timer
+    $splash.Interval = $TopMostMs
+    $splash.Add_Tick({ $f.TopMost = $false; $splash.Stop() })
+    $splash.Start()
+}
 [void]$f.ShowDialog()

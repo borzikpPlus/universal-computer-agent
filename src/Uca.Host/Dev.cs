@@ -50,6 +50,51 @@ static class Dev
         }
         var all = windows.List();
         if (cmd == "elements") return Elements(all, args.ElementAtOrDefault(1) ?? "code", int.TryParse(args.ElementAtOrDefault(2), out var sec) ? sec : 10);
+        if (cmd == "launches")
+        {
+            // Spike S9: apps launched from this background process, with a fixture "user" window in front. Windows show
+            // (only while the user is away, or with them watching); every launched window is closed again.
+            var script = args.ElementAtOrDefault(1) ?? "tests/fixtures/s22-fixture.ps1";
+            int trials = int.TryParse(args.ElementAtOrDefault(2), out var tr9) ? tr9 : 5;
+            var apps = (args.ElementAtOrDefault(3) ?? "notepad,calc,explorer,splash").Split(',');
+            if (!File.Exists(script)) { Console.WriteLine($"no fixture script {script}"); return 1; }
+            string ps = $"-NoProfile -ExecutionPolicy Bypass -File \"{Path.GetFullPath(script)}\"";
+            var cases = new List<LaunchCase>();
+            var folder = Path.Combine(Path.GetTempPath(), "uca-s9-folder"); // what the explorer case opens; removed at the end
+            foreach (var app in apps)
+            {
+                // Never one the user has open: Notepad would bring back their tabs, Calculator their window.
+                bool open = all.Any(w => app == "notepad" ? w.App == "notepad" : app == "calc" && w.Title is "Калькулятор" or "Calculator");
+                if (open) { Console.WriteLine($"skipped {app}: the user has it open"); continue; }
+                if (app == "explorer") Directory.CreateDirectory(folder);
+                cases.Add(app switch
+                {
+                    "notepad" => new LaunchCase("notepad", "notepad.exe", "", (n, _) => n == "notepad"),
+                    "calc" => new LaunchCase("calculator (UWP)", "calc.exe", "", (n, cls) => n == "calculatorapp" || n == "applicationframehost" && cls == "ApplicationFrameWindow"),
+                    "explorer" => new LaunchCase("explorer folder", folder, "", (n, cls) => n == "explorer" && cls == "CabinetWClass"),
+                    "splash" => new LaunchCase("topmost splash", "powershell.exe", $"{ps} -Title \"UCA S9 splash\" -TopMostMs 1500 -Seconds 60",
+                        (n, t) => n == "powershell" && t == "title:UCA S9 splash", Kill: true),
+                    _ => throw new UcaException(ErrorCodes.BadArgs, $"unknown app {app}: notepad, calc, explorer, splash"),
+                });
+            }
+            using var frontProc = Process.Start(new ProcessStartInfo("powershell.exe", $"{ps} -Title \"UCA S9 front\" -Front -X 260 -Y 200 -Seconds 600")
+                { UseShellExecute = false, CreateNoWindow = true })!;
+            try
+            {
+                WindowInfo? front = null;
+                for (var until = DateTime.UtcNow.AddSeconds(20); front is null && DateTime.UtcNow < until; Thread.Sleep(200))
+                    front = windows.List().FirstOrDefault(x => x.Title == "UCA S9 front");
+                if (front is null) { Console.WriteLine("the fixture user window did not show"); return 1; }
+                var input = new InputService(new PhysicalInputMonitor());
+                Console.Write(LaunchBench.Run(windows, input, (nint)front.Handle, cases, trials));
+                return 0;
+            }
+            finally
+            {
+                try { if (!frontProc.HasExited) frontProc.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                try { if (Directory.Exists(folder)) Directory.Delete(folder); } catch (IOException) { }
+            }
+        }
         if (cmd == "autosetfocus")
         {
             // Spike S22: two fixture windows show for the run (only while the user is away); both closed at the end.
