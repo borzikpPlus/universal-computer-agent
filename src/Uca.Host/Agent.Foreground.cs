@@ -600,6 +600,9 @@ public sealed partial class Agent
         }
     }
 
+    /// <summary>The user's last input, with what the hooks cannot see (touchpad scrolling): <see cref="Presence.UserLastInput"/>.</summary>
+    long UserLastInputTick() => Presence.UserLastInput(Monitor.LastInputTick, WindowService.LastInputTick(), InputService.LastOwnInputTick);
+
     /// <summary>What the hooks and the desktop say about the user right now (see <see cref="PresenceFacts"/>).</summary>
     PresenceFacts PresenceNow()
     {
@@ -611,7 +614,7 @@ public sealed partial class Agent
         else if (!elevated) Ui.Held.Reconcile(vk => InputService.IsDown((ushort)vk), WindowService.ButtonsSwapped());
         // A window switch is activity too (Alt goes up long after the last key press): UCA's target coming to the front
         // right after it would pass for the user's pick.
-        long now = Environment.TickCount64, idle = Math.Min(now - Monitor.LastInputTick, now - Ui.Focus.LastSwitchTick);
+        long now = Environment.TickCount64, idle = Math.Min(now - UserLastInputTick(), now - Ui.Focus.LastSwitchTick);
         return new PresenceFacts(idle, Ui.Held.FirstHeld(), elevated, onDesktop,
             onDesktop ? Windows.InputHelperVisible() : null, WindowService.Notification());
     }

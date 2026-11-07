@@ -400,6 +400,7 @@ public sealed class UiThread : IDisposable
             u = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_MOVE, dwExtraInfo = (nint)TestMarker.Encode(Stopwatch.GetTimestamp()) } },
         };
         SendInput(1, [probe], InputSize);
+        InputService.NoteOwn();
     }
 
     void OnPing(nint stamp)
@@ -528,7 +529,12 @@ public sealed class UiThread : IDisposable
     /// is then journaled as unattributed instead of counting as the user.
     /// </summary>
     public void PatternCallBegin() => Interlocked.Increment(ref _patternCalls);
-    public void PatternCallEnd() => Interlocked.Decrement(ref _patternCalls);
+    public void PatternCallEnd()
+    {
+        Interlocked.Decrement(ref _patternCalls);
+        // Proxies in the target inject input of their own during the call: the system's last-input time up to now is UCA's.
+        InputService.NoteOwn();
+    }
     /// <summary>Unattributed injected events since the last call (and resets the count).</summary>
     public int TakeUnattributed() => Interlocked.Exchange(ref _unattributed, 0);
 

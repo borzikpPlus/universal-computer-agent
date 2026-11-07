@@ -57,6 +57,22 @@ public static class Presence
 {
     public const int IdleBeforeBurstMs = 1000;
 
+    /// <summary>How long after UCA's own injection the system's last-input time is still taken for UCA's.</summary>
+    public const int OwnInputSlackMs = 250;
+
+    /// <summary>
+    /// The user's last input: what the hooks saw, or newer input the system took (GetLastInputInfo) that UCA did not
+    /// inject. The hooks miss some of it: precision-touchpad scrolling reaches the app through DirectManipulation, never
+    /// through the low-level mouse hook (live 2026-11-07: 11 s of two-finger scrolling, not one hook event), so the user
+    /// looked idle while scrolling. UCA's own input reaches the system a moment after SendInput returns (the hook chain
+    /// runs first), hence the slack. Reading it wrong errs toward waiting, never toward acting on top of the user.
+    /// </summary>
+    /// <param name="hooksLast">The hooks' last user activity (<see cref="InputActivity.User"/>).</param>
+    /// <param name="systemLast">GetLastInputInfo on the same timeline: any input, any origin.</param>
+    /// <param name="ownLast">When UCA last injected anything.</param>
+    public static long UserLastInput(long hooksLast, long systemLast, long ownLast) =>
+        systemLast > hooksLast && systemLast > ownLast + OwnInputSlackMs ? systemLast : hooksLast;
+
     public static InputActivity Attribute(InputOrigin origin, bool inPatternCall) => origin switch
     {
         InputOrigin.Physical => InputActivity.User,

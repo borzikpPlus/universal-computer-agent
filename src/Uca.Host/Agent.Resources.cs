@@ -60,6 +60,7 @@ public sealed partial class Agent
     }
 
     readonly HookWatch _hookWatch = new();
+    (int X, int Y) _watchCursor;
     System.Threading.Timer? _hookTimer;
 
     /// <summary>
@@ -82,7 +83,10 @@ public sealed partial class Agent
             }
             var (mouse, keys) = Ui.HookCalls;
             bool blind = Ui.ForegroundElevated || !WindowService.OnInputDesktop();
-            if (_hookWatch.Sample(Environment.TickCount64, WindowService.LastInputTick(), mouse + keys, blind) is { } change)
+            var cursor = WindowService.CursorPos();
+            bool moved = cursor != _watchCursor;
+            _watchCursor = cursor;
+            if (_hookWatch.Sample(Environment.TickCount64, WindowService.LastInputTick(), mouse + keys, blind, moved) is { } change)
             {
                 Journal.Write(new() { ["kind"] = "hooks", ["state"] = change, ["mouse"] = mouse, ["kbd"] = keys });
                 Host.Log.Write($"hooks {change}: input the system saw did not reach UCA's hooks" + (change == "recovered" ? " (they see it again)" : ""));
@@ -110,7 +114,7 @@ public sealed partial class Agent
         {
             Ms = Environment.TickCount64, CpuMs = cpu, PrivateBytes = priv, Gen2 = GC.CollectionCount(2),
             HookMouse = mouse, HookKeyboard = kbd, WinEvents = Ui.WinEventCalls(),
-            LastUserInputMs = Monitor.LastInputTick, LastCallEndMs = Volatile.Read(ref _lastCallEnd),
+            LastUserInputMs = UserLastInputTick(), LastCallEndMs = Volatile.Read(ref _lastCallEnd),
             CallsInFlight = Volatile.Read(ref _callsInFlight),
         };
     }

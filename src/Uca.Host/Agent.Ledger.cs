@@ -115,7 +115,7 @@ public sealed partial class Agent
         if (!c.Alone || Interlocked.Read(ref _callStarts) != c.StartsBefore + 1) return;
         // With the user idle, a foreground change or a topmost window of a process this call worked on, or a cursor
         // move, was UCA's doing.
-        var p = CallProbe.Of(Changes.Since(c.StartSeq), c.StartTick, Monitor.LastInputTick, c.Cursor, WindowService.CursorPos(), c.Pids);
+        var p = CallProbe.Of(Changes.Since(c.StartSeq), c.StartTick, UserLastInputTick(), c.Cursor, WindowService.CursorPos(), c.Pids);
         if (!p.Quiet) return;
         if (p.Foreground > 0) e["fg_changes"] = p.Foreground;
         if (p.Topmost > 0) e["topmost_shown"] = p.Topmost;

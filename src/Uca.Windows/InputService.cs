@@ -66,9 +66,18 @@ public sealed class InputService(PhysicalInputMonitor monitor)
         if (SendInput((uint)inputs.Length, inputs, InputSize) == 0)
             throw new UcaException(ErrorCodes.ActionFailed, $"SendInput failed (err {Marshal.GetLastWin32Error()}); secure desktop or UIPI?");
         Volatile.Write(ref _lastSend, Environment.TickCount64);
+        NoteOwn();
     }
 
-    static long _lastSend;
+    static long _lastSend, _lastOwn;
+
+    /// <summary>
+    /// When UCA last injected anything (actions, replays, cursor restores, latency probes): the system's last-input time
+    /// up to a moment after it is UCA's, not the user's (<see cref="Presence.UserLastInput"/>).
+    /// </summary>
+    public static long LastOwnInputTick => Volatile.Read(ref _lastOwn);
+
+    internal static void NoteOwn() => Volatile.Write(ref _lastOwn, Environment.TickCount64);
 
     /// <summary>
     /// UCA's own input is newer than the user's last: the foreground right is UCA's, so a plain SetForegroundWindow
@@ -239,6 +248,7 @@ public sealed class InputService(PhysicalInputMonitor monitor)
     {
         var (ax, ay) = Absolute(p.X, p.Y);
         SendInput(1, [Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)], InputSize);
+        NoteOwn();
     }
 
     /// <summary>

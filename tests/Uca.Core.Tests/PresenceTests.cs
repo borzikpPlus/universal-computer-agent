@@ -106,6 +106,15 @@ public class PresenceTests
     [InlineData("Notepad", "notepad", null)]
     [InlineData("CandidateList", "myapp", null)] // an app's own list named "Candidate…" is not an IME
     public void InputHelpers(string cls, string app, string? expected) => Assert.Equal(expected, Presence.InputHelperName(cls, app));
+
+    [Theory]
+    [InlineData(5_000, 4_000, 0, 5_000)]       // the hooks saw the latest: theirs
+    [InlineData(5_000, 9_000, 0, 9_000)]       // the system took newer input UCA did not send (touchpad scrolling): the user's
+    [InlineData(5_000, 9_000, 8_900, 5_000)]   // newer, but within UCA's own injection slack: UCA's
+    [InlineData(5_000, 9_000, 8_700, 9_000)]   // past the slack: the user's again
+    [InlineData(-1_000_000, 9_000, 0, 9_000)]  // no hook event since the daemon started: the system knows better
+    public void TheUsersLastInputAlsoCountsWhatTheHooksMiss(long hooks, long system, long own, long expected) =>
+        Assert.Equal(expected, Presence.UserLastInput(hooks, system, own));
 }
 
 public class HeldInputsTests
