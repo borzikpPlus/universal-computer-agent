@@ -144,7 +144,7 @@ fi
 # P3.T10e: a tab UCA opens lives in a browser window of its own, made minimized. Real input there (5 rounds) leaves
 # the other window's tab active and untouched, and the agent window minimized again. Both show a page of the same
 # title: the agent window is told apart by its handle, not by its title.
-OPEN="$("$U" dev mcp act "{\"action\":\"tab\",\"op\":\"open\",\"url\":\"http://127.0.0.1:$PORT/tests/web-fixtures/chat.html?agent\"}")"
+OPEN="$("$U" dev mcp act "{\"action\":\"tab\",\"op\":\"open\",\"browser\":\"msedge\",\"url\":\"http://127.0.0.1:$PORT/tests/web-fixtures/chat.html?agent\"}")"
 echo "$OPEN" | head -3
 AT="$(grep -E '^t[0-9]+ msedge .* agent$' <<<"$OPEN" | grep -oE '^t[0-9]+' | head -1)"
 AW="$("$U" dev mcp observe '{}' | grep -E '^w[0-9]+ app +"UCA chat fixture.*" msedge min' | grep -vE "^$W " | grep -oE '^w[0-9]+' | head -1)"

@@ -46,7 +46,8 @@ for _ in $(seq 30); do "$U" doctor 2>/dev/null | grep -q '^msedge: connected$' &
 "$U" doctor | head -4
 "$U" doctor | grep -q '^msedge: connected$' || fails+=("doctor: msedge not connected")
 
-open_tab() { "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"open\",\"url\":\"$1\"}" | grep -oE '^t[0-9]+' | head -1; }
+# Always in the test's own Edge: another browser with the extension (the user's Firefox) may be connected too.
+open_tab() { "$U" dev mcp act "{\"action\":\"tab\",\"op\":\"open\",\"browser\":\"msedge\",\"url\":\"$1\"}" | grep -oE '^t[0-9]+' | head -1; }
 
 # P3.T10d: a cross-origin frame is listed, not skipped.
 TF="$(open_tab "$BASE/form.html")"
