@@ -50,6 +50,38 @@ static class Dev
         }
         var all = windows.List();
         if (cmd == "elements") return Elements(all, args.ElementAtOrDefault(1) ?? "code", int.TryParse(args.ElementAtOrDefault(2), out var sec) ? sec : 10);
+        if (cmd == "giveback")
+        {
+            // Spike S18, with the user at the keyboard: they keep typing in the "UCA S18 user" window for the whole run.
+            var script = args.ElementAtOrDefault(1) ?? "tests/fixtures/s22-fixture.ps1";
+            int trials = int.TryParse(args.ElementAtOrDefault(2), out var tr18) ? tr18 : 30;
+            if (!File.Exists(script)) { Console.WriteLine($"no fixture script {script}"); return 1; }
+            string ps = $"-NoProfile -ExecutionPolicy Bypass -File \"{Path.GetFullPath(script)}\"";
+            Process Fixture(string extra) => Process.Start(new ProcessStartInfo("powershell.exe", $"{ps} {extra}") { UseShellExecute = false, CreateNoWindow = true })!;
+            using var targetProc = Fixture("-Title \"UCA S18 target\" -X 120 -Y 120 -Seconds 900");
+            using var userProc = Fixture("-Title \"UCA S18 user\" -X 300 -Y 260 -Seconds 900");
+            try
+            {
+                WindowInfo? Wait(string title)
+                {
+                    for (var until = DateTime.UtcNow.AddSeconds(20); DateTime.UtcNow < until; Thread.Sleep(200))
+                        if (windows.List().FirstOrDefault(x => x.Title == title) is { } w) return w;
+                    return null;
+                }
+                if (Wait("UCA S18 target") is not { } t || Wait("UCA S18 user") is not { } u) { Console.WriteLine("fixture windows did not show"); return 1; }
+                var input = new InputService(new PhysicalInputMonitor());
+                try { windows.Activate((nint)u.Handle, input); } catch (UcaException) { }
+                Console.WriteLine($"type anything in the \"UCA S18 user\" window, without stopping, until this says done ({trials} trials per method)...");
+                Console.Write(GiveBackBench.Run(input, (nint)u.Handle, (nint)t.Handle, trials));
+                Console.WriteLine("done");
+                return 0;
+            }
+            finally
+            {
+                foreach (var p in new[] { targetProc, userProc })
+                    try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            }
+        }
         if (cmd == "launches")
         {
             // Spike S9: apps launched from this background process, with a fixture "user" window in front. Windows show

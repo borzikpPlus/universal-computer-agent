@@ -148,6 +148,9 @@ public sealed class InputService(PhysicalInputMonitor monitor)
 
     public static bool IsDown(ushort vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
 
+    /// <summary>A marked mouse move by 0 px: nothing moves, but UCA's input is the last one (spike S18's fast path).</summary>
+    public void ZeroMove() => Send([Mouse(MOUSEEVENTF_MOVE)]);
+
     /// <summary>Releases a key or the left button that a burst left down (crash recovery).</summary>
     public void Release(ushort vk)
     {
