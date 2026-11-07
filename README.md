@@ -64,5 +64,6 @@ bash tests/e2e/bridge-headless.sh                # мост без окон: hea
 node tests/web-fixtures/run-headless.mjs         # content.js на фикстурах в headless Chrome/Edge
 node tests/mcp-protocol.mjs                      # MCP как его видит любой клиент: версии 2024-11-05…2026-07-28, схемы, observe
 uca.exe dev system                               # что читает observe {target:"system"} (панель задач)
+uca.exe dev signals telegram 60                  # спайк S5: какие изменения окна приходят сигналами (WinEvents, UIA) по состояниям окна; только чтение
 uca.exe stop                                     # перед пересборкой: демон держит файлы
 ```

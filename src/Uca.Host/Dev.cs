@@ -50,6 +50,18 @@ static class Dev
         }
         var all = windows.List();
         if (cmd == "elements") return Elements(all, args.ElementAtOrDefault(1) ?? "code", int.TryParse(args.ElementAtOrDefault(2), out var sec) ? sec : 10);
+        if (cmd == "signals")
+        {
+            // Spike S5, read-only: which changes of a window (any app) arrive as signals, per window state.
+            var which = args.ElementAtOrDefault(1) ?? "notepad";
+            var target = which.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && long.TryParse(which[2..], System.Globalization.NumberStyles.HexNumber, null, out var hw)
+                ? all.FirstOrDefault(x => x.Handle == hw) : all.FirstOrDefault(x => x.App == which);
+            if (target is null) { Console.WriteLine($"no window {which} (an app name as `dev list` shows it, or 0xHWND)"); return 1; }
+            int secs = int.TryParse(args.ElementAtOrDefault(2), out var s2) ? s2 : 60;
+            Console.WriteLine($"{Format.Window(target)}\nlogging {secs} s; change the window meanwhile (in front, covered, minimized)...");
+            Console.Write(SignalsProbe.Run(uia, (nint)target.Handle, target.Pid, secs));
+            return 0;
+        }
         if (cmd == "list")
         {
             Console.WriteLine("# ids below are local to this probe; the daemon numbers windows separately (use: dev mcp observe {})");
