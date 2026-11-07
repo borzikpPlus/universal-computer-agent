@@ -707,6 +707,8 @@ public sealed partial class Agent
                     ["userIdleMs"] = idleMs, ["fgLockMs"] = WindowService.ForegroundLockTimeout(),
                 });
                 if (win is null) return ("shell", " (started; no window yet)");
+                // An app this call worked on: its window's flashes and focus changes are this call's (flash_ours, the probe).
+                NoteWindow(win);
                 // The new window becomes the session's working window: later keys/text without a target go there.
                 SetSessionWindow(s, (nint)win.Handle);
                 var note = WindowService.Foreground() != (nint)win.Handle ? " (opened behind the user's window; window op activate to show it)" : "";
