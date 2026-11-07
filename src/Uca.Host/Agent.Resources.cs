@@ -61,6 +61,7 @@ public sealed partial class Agent
 
     readonly HookWatch _hookWatch = new();
     (int X, int Y) _watchCursor;
+    long _watchSys = long.MinValue;
     System.Threading.Timer? _hookTimer;
 
     /// <summary>
@@ -86,10 +87,15 @@ public sealed partial class Agent
             var cursor = WindowService.CursorPos();
             bool moved = cursor != _watchCursor;
             _watchCursor = cursor;
-            if (_hookWatch.Sample(Environment.TickCount64, WindowService.LastInputTick(), mouse + keys, blind, moved) is { } change)
+            long sys = WindowService.LastInputTick();
+            bool keyDown = sys != _watchSys && InputService.AnyKeyDown(); // the key scan only when the system took input
+            _watchSys = sys;
+            var before = _hookWatch.Which;
+            if (_hookWatch.Sample(sys, mouse, keys, blind, moved, keyDown) is { } change)
             {
-                Journal.Write(new() { ["kind"] = "hooks", ["state"] = change, ["mouse"] = mouse, ["kbd"] = keys });
-                Host.Log.Write($"hooks {change}: input the system saw did not reach UCA's hooks" + (change == "recovered" ? " (they see it again)" : ""));
+                var which = _hookWatch.Which ?? before;
+                Journal.Write(new() { ["kind"] = "hooks", ["state"] = change, ["which"] = which, ["mouse"] = mouse, ["kbd"] = keys });
+                Host.Log.Write($"hooks {change}: input the system saw did not reach UCA's {which} hook" + (change == "recovered" ? " (it sees it again)" : ""));
             }
             // The user switched away from a window UCA had just given back (P0.T3b; `uca report --interference`).
             if (Ui.Focus.TakeFights() is var fights and > 0) Journal.Write(new() { ["kind"] = "focus_fight", ["n"] = fights });

@@ -7,9 +7,15 @@ namespace Uca.Windows;
 /// <summary>Tracks real (non-injected) user input seen by the low-level hooks.</summary>
 public sealed class PhysicalInputMonitor
 {
-    long _last = -1_000_000, _lastClick = -1_000_000, _lastTakeover = -1_000_000, _lastKey = -1_000_000;
+    long _last = -1_000_000, _lastClick = -1_000_000, _lastTakeover = -1_000_000, _lastKey = -1_000_000, _lastSeen = -1_000_000;
 
     public long LastInputTick => Volatile.Read(ref _last);
+    /// <summary>
+    /// The hooks' last event of any kind and origin, also the ones they filter (sensor jitter) or hold: input the system
+    /// counted up to a moment after it reached the hooks (<see cref="Presence.UserLastInput"/>).
+    /// </summary>
+    public long LastSeenTick => Volatile.Read(ref _lastSeen);
+    internal void MarkSeen() => Volatile.Write(ref _lastSeen, Environment.TickCount64);
     public long LastClickTick => Volatile.Read(ref _lastClick);
     /// <summary>The user's last key press: polls leave the app in front alone while they type (PollPlan).</summary>
     public long LastKeyTick => Volatile.Read(ref _lastKey);
@@ -83,7 +89,19 @@ public sealed class InputService(PhysicalInputMonitor monitor)
     /// UCA's own input is newer than the user's last: the foreground right is UCA's, so a plain SetForegroundWindow
     /// works (otherwise it is refused and flashes the taskbar).
     /// </summary>
-    public bool OwnsLastInput => Volatile.Read(ref _lastSend) is var t && t != 0 && t > monitor.LastInputTick;
+    public bool OwnsLastInput => Volatile.Read(ref _lastSend) is var t && t != 0 && t > UserLastInputTick();
+
+    /// <summary>The user's last input, with what the hooks never see (touchpad scrolling): <see cref="Presence.UserLastInput"/>.</summary>
+    public long UserLastInputTick() =>
+        Presence.UserLastInput(monitor.LastInputTick, WindowService.LastInputTick(), monitor.LastSeenTick, LastOwnInputTick);
+
+    /// <summary>A key (not a mouse button) is down now, as GetAsyncKeyState sees it (the user's integrity level only).</summary>
+    public static bool AnyKeyDown()
+    {
+        for (int vk = 0x08; vk <= 0xFE; vk++)
+            if (IsDown((ushort)vk)) return true;
+        return false;
+    }
 
     static INPUT Key(ushort vk, bool up, bool extended = false) => new()
     {

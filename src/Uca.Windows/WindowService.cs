@@ -384,8 +384,13 @@ public sealed class WindowService
         return GetLastInputInfo(ref info) ? (uint)Environment.TickCount - info.dwTime : 0;
     }
 
-    /// <summary>The system's last input (any process, any origin) on the TickCount64 timeline.</summary>
-    public static long LastInputTick() => Environment.TickCount64 - IdleMs();
+    /// <summary>The system's last input (any process, any origin) on the TickCount64 timeline; long.MinValue if unknown.</summary>
+    public static long LastInputTick()
+    {
+        var info = new LASTINPUTINFO { cbSize = 8 };
+        // A failed call must not read as "input just now": the user would look active and every burst would wait.
+        return GetLastInputInfo(ref info) ? Environment.TickCount64 - ((uint)Environment.TickCount - info.dwTime) : long.MinValue;
+    }
 
     public static nint Foreground() => GetAncestor(GetForegroundWindow(), GA_ROOT);
 

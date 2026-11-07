@@ -601,7 +601,7 @@ public sealed partial class Agent
     }
 
     /// <summary>The user's last input, with what the hooks cannot see (touchpad scrolling): <see cref="Presence.UserLastInput"/>.</summary>
-    long UserLastInputTick() => Presence.UserLastInput(Monitor.LastInputTick, WindowService.LastInputTick(), InputService.LastOwnInputTick);
+    long UserLastInputTick() => Input.UserLastInputTick();
 
     /// <summary>What the hooks and the desktop say about the user right now (see <see cref="PresenceFacts"/>).</summary>
     PresenceFacts PresenceNow()

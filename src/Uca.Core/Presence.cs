@@ -61,17 +61,20 @@ public static class Presence
     public const int OwnInputSlackMs = 250;
 
     /// <summary>
-    /// The user's last input: what the hooks saw, or newer input the system took (GetLastInputInfo) that UCA did not
-    /// inject. The hooks miss some of it: precision-touchpad scrolling reaches the app through DirectManipulation, never
-    /// through the low-level mouse hook (live 2026-11-07: 11 s of two-finger scrolling, not one hook event), so the user
-    /// looked idle while scrolling. UCA's own input reaches the system a moment after SendInput returns (the hook chain
-    /// runs first), hence the slack. Reading it wrong errs toward waiting, never toward acting on top of the user.
+    /// The user's last input: what the hooks judged as theirs, or newer input the system took (GetLastInputInfo) while
+    /// the hooks saw nothing at all and UCA injected nothing. The hooks miss some of the user's input: precision-touchpad
+    /// scrolling reaches the app through DirectManipulation, never through the low-level mouse hook (live 2026-11-07:
+    /// 11 s of two-finger scrolling, not one hook event), so the user looked idle while scrolling. Everything the hooks
+    /// did see (UCA's own input, proxies' injections, sensor jitter they filter) keeps its own judgement: the system's
+    /// time counts only past <see cref="OwnInputSlackMs"/> after the hooks' last event and UCA's last injection (input
+    /// reaches the system a moment after the hook chain).
     /// </summary>
     /// <param name="hooksLast">The hooks' last user activity (<see cref="InputActivity.User"/>).</param>
-    /// <param name="systemLast">GetLastInputInfo on the same timeline: any input, any origin.</param>
+    /// <param name="systemLast">GetLastInputInfo on the same timeline (any input, any origin); long.MinValue if unknown.</param>
+    /// <param name="seenLast">The hooks' last event of any kind and origin.</param>
     /// <param name="ownLast">When UCA last injected anything.</param>
-    public static long UserLastInput(long hooksLast, long systemLast, long ownLast) =>
-        systemLast > hooksLast && systemLast > ownLast + OwnInputSlackMs ? systemLast : hooksLast;
+    public static long UserLastInput(long hooksLast, long systemLast, long seenLast, long ownLast) =>
+        systemLast > hooksLast && systemLast > Math.Max(seenLast, ownLast) + OwnInputSlackMs ? systemLast : hooksLast;
 
     public static InputActivity Attribute(InputOrigin origin, bool inPatternCall) => origin switch
     {

@@ -529,12 +529,7 @@ public sealed class UiThread : IDisposable
     /// is then journaled as unattributed instead of counting as the user.
     /// </summary>
     public void PatternCallBegin() => Interlocked.Increment(ref _patternCalls);
-    public void PatternCallEnd()
-    {
-        Interlocked.Decrement(ref _patternCalls);
-        // Proxies in the target inject input of their own during the call: the system's last-input time up to now is UCA's.
-        InputService.NoteOwn();
-    }
+    public void PatternCallEnd() => Interlocked.Decrement(ref _patternCalls);
     /// <summary>Unattributed injected events since the last call (and resets the count).</summary>
     public int TakeUnattributed() => Interlocked.Exchange(ref _unattributed, 0);
 
@@ -595,6 +590,7 @@ public sealed class UiThread : IDisposable
         _mouseCalls++;
         if (code >= 0)
         {
+            _monitor.MarkSeen(); // any event, filtered or held ones too (Presence.UserLastInput)
             var s = (MSLLHOOKSTRUCT*)lParam;
             int msg = (int)wParam;
             bool injected = (s->flags & LLMHF_INJECTED) != 0;
@@ -644,6 +640,7 @@ public sealed class UiThread : IDisposable
         _kbdCalls++;
         if (code >= 0)
         {
+            _monitor.MarkSeen();
             var s = (KBDLLHOOKSTRUCT*)lParam;
             int m = (int)wParam;
             var origin = OriginOf((s->flags & LLKHF_INJECTED) != 0, s->dwExtraInfo);

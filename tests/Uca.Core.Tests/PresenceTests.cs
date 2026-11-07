@@ -108,13 +108,15 @@ public class PresenceTests
     public void InputHelpers(string cls, string app, string? expected) => Assert.Equal(expected, Presence.InputHelperName(cls, app));
 
     [Theory]
-    [InlineData(5_000, 4_000, 0, 5_000)]       // the hooks saw the latest: theirs
-    [InlineData(5_000, 9_000, 0, 9_000)]       // the system took newer input UCA did not send (touchpad scrolling): the user's
-    [InlineData(5_000, 9_000, 8_900, 5_000)]   // newer, but within UCA's own injection slack: UCA's
-    [InlineData(5_000, 9_000, 8_700, 9_000)]   // past the slack: the user's again
-    [InlineData(-1_000_000, 9_000, 0, 9_000)]  // no hook event since the daemon started: the system knows better
-    public void TheUsersLastInputAlsoCountsWhatTheHooksMiss(long hooks, long system, long own, long expected) =>
-        Assert.Equal(expected, Presence.UserLastInput(hooks, system, own));
+    [InlineData(5_000, 4_000, 5_000, 0, 5_000)]       // the hooks saw the latest: theirs
+    [InlineData(5_000, 9_000, 5_000, 0, 9_000)]       // the system took newer input no hook saw, UCA sent nothing (touchpad scrolling): the user's
+    [InlineData(5_000, 9_000, 5_000, 8_900, 5_000)]   // newer, but within UCA's own injection slack: UCA's
+    [InlineData(5_000, 9_000, 5_000, 8_700, 9_000)]   // past the slack: the user's again
+    [InlineData(5_000, 9_000, 8_950, 0, 5_000)]       // the hooks saw an event then and judged it (filtered jitter, a proxy's injection): theirs stands
+    [InlineData(-1_000_000, 9_000, -1_000_000, 0, 9_000)] // no hook event since the daemon started: the system knows better
+    [InlineData(5_000, long.MinValue, 5_000, 0, 5_000)]   // GetLastInputInfo failed: never "input just now"
+    public void TheUsersLastInputAlsoCountsWhatTheHooksMiss(long hooks, long system, long seen, long own, long expected) =>
+        Assert.Equal(expected, Presence.UserLastInput(hooks, system, seen, own));
 }
 
 public class HeldInputsTests
