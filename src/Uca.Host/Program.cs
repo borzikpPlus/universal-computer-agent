@@ -75,7 +75,7 @@ static class Program
 
     static int Usage()
     {
-        Console.Error.WriteLine("uca [daemon|mcp|stdio|stop|install [--rollback]|uninstall|doctor|log|report [days] [--turns] [--interference]|journal scrub|bench|dev]");
+        Console.Error.WriteLine("uca [daemon|mcp|stdio|stop|install [--rollback] [--client claude-desktop]|uninstall|doctor|log|report [days] [--turns] [--interference]|journal scrub|bench|dev]");
         return 2;
     }
 

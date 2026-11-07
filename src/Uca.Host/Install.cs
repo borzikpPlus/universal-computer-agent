@@ -86,6 +86,8 @@ static class Install
         var (ok, output) = Claude($"mcp add -s user uca -- \"{exe}\" mcp");
         Console.WriteLine(ok ? "Claude Code: MCP server 'uca' added (user scope); restart Claude Code sessions to load it"
                              : "Claude Code registration failed: " + output.Trim());
+        foreach (var client in ClientsAsked(args))
+            Console.WriteLine(RegisterClient(client, exe, ref ok));
         Console.WriteLine(WriteSkill());
 
         Console.WriteLine($"""
@@ -111,10 +113,69 @@ static class Install
         Program.Stop();
         foreach (var key in HostKeys) Registry.CurrentUser.DeleteSubKeyTree(key, throwOnMissingSubKey: false);
         Claude("mcp remove uca -s user", quiet: true);
+        foreach (var (client, path) in ClientConfigs)
+            try
+            {
+                if (File.Exists(path()) && McpClientConfig.WithoutServer(File.ReadAllText(path()), "uca") is { } rest)
+                {
+                    WriteKeepingCopy(path(), rest);
+                    Console.WriteLine($"{client}: MCP server 'uca' removed from {path()}");
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
+            {
+                Console.WriteLine($"{client}: {path()} left as it is ({ex.Message})");
+            }
         RemoveSkill();
         Console.WriteLine($"registrations removed; files kept in {Paths.Data}");
         Pause(own);
         return 0;
+    }
+
+    /// <summary>
+    /// P5.T1: MCP clients besides Claude Code that `install --client &lt;name&gt;` registers UCA with (stdio), by the config
+    /// file each one reads. Uninstall takes the entry out of every one that has it.
+    /// </summary>
+    static readonly Dictionary<string, Func<string>> ClientConfigs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["claude-desktop"] = () => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Claude", "claude_desktop_config.json"),
+    };
+
+    /// <summary>The names after each --client (repeatable).</summary>
+    static List<string> ClientsAsked(string[] args) =>
+        [.. args.Select((a, i) => (a, i)).Where(x => x.a.Equals("--client", StringComparison.OrdinalIgnoreCase) && x.i + 1 < args.Length)
+               .Select(x => args[x.i + 1])];
+
+    /// <returns>The line to print; <paramref name="ok"/> turns false on failure.</returns>
+    static string RegisterClient(string client, string exe, ref bool ok)
+    {
+        if (!ClientConfigs.TryGetValue(client, out var path))
+        {
+            ok = false;
+            return $"unknown --client {client}; supported: {string.Join(", ", ClientConfigs.Keys)}";
+        }
+        var file = path();
+        try
+        {
+            var json = McpClientConfig.WithServer(File.Exists(file) ? File.ReadAllText(file) : null, "uca", exe, ["mcp"]);
+            WriteKeepingCopy(file, json);
+            return $"{client}: MCP server 'uca' written to {file}; restart {client} to load it";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
+        {
+            ok = false;
+            return $"{client}: {file} left as it is, nothing written ({ex.Message})";
+        }
+    }
+
+    /// <summary>The user's own file: the previous content stays next to it (.bak), and the new one replaces it in one move.</summary>
+    static void WriteKeepingCopy(string file, string content)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        if (File.Exists(file)) File.Copy(file, file + ".bak", overwrite: true);
+        var tmp = file + ".uca-tmp";
+        File.WriteAllText(tmp, content);
+        File.Move(tmp, file, overwrite: true);
     }
 
     /// <summary>Where Claude Code looks for user skills: ~/.claude/skills, or under CLAUDE_CONFIG_DIR when that is set.</summary>
