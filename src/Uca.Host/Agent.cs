@@ -149,7 +149,7 @@ public sealed partial class Agent : IDisposable
         Ui.Start();
         if (Ui.SetupError is { } err) Host.Log.Write("ui thread: " + err);
         if (Ui.QosState is { } qos) Host.Log.Write(qos);
-        if (Ui.HookThread != "ui") Host.Log.Write($"input hooks on their own thread (UCA_HOOKTHREAD=1)");
+        Host.Log.Write(Ui.HookThread == "ui" ? "input hooks on the UI thread (UCA_HOOKTHREAD=0)" : "input hooks on their own thread");
         Policy = new PolicyStore(Ui, Journal);
         Policy.Start();
         // Prewarm the Start-menu list off every burst and gate: enumerating shell:AppsFolder can take seconds.

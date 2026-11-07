@@ -151,7 +151,7 @@ public sealed class UiThread : IDisposable
         _kbdProc = KeyboardHook;
         if (HookThreadSwitch)
         {
-            // P2.T3 (UCA_HOOKTHREAD=1, off by default): the low-level hooks on a thread of their own with a bare message
+            // P2.T3 (on by default since the 2026-11-07 run; UCA_HOOKTHREAD=0 turns it off): the low-level hooks on a thread of their own with a bare message
             // loop, so the tray, the dialogs and the shell messages of this thread never delay the user's input.
             _inputThread = new Thread(RunInputHooks) { IsBackground = true, Name = "uca-input" };
             _inputThread.Start();
@@ -196,8 +196,12 @@ public sealed class UiThread : IDisposable
     volatile uint _eventsThreadId;
     readonly ManualResetEventSlim _eventsReady = new();
 
-    /// <summary>UCA_HOOKTHREAD=1: the input hooks on their own thread (P2.T3). Off by default until a consented run measures it.</summary>
-    static readonly bool HookThreadSwitch = Environment.GetEnvironmentVariable("UCA_HOOKTHREAD") == "1";
+    /// <summary>
+    /// The input hooks on their own thread (P2.T3), unless UCA_HOOKTHREAD=0. Measured on 2026-11-07 against the day before
+    /// on the UI thread: pump p99 3.4 → 0.73 ms, worst pump 40 → 5 ms, callback worst 10.5 → 0.55 ms (on the UI thread a
+    /// callback waiting in CallNextHookEx also ran the messages sent to that thread).
+    /// </summary>
+    static readonly bool HookThreadSwitch = Environment.GetEnvironmentVariable("UCA_HOOKTHREAD") != "0";
     Thread? _inputThread;
     volatile uint _inputThreadId;
     readonly ManualResetEventSlim _inputReady = new();
