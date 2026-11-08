@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>UCA S5 ticker</title>
+<!-- Spike S5: the page changes by itself every 2 s (text and a list item), a change for a signal logger to catch. -->
+<p id="tick">tick 0</p>
+<ul id="list"><li>item 0</li></ul>
+<script>
+  let n = 0;
+  setInterval(() => {
+    n++;
+    document.getElementById('tick').textContent = 'tick ' + n;
+    document.getElementById('list').innerHTML = '<li>item ' + n + '</li>';
+  }, 2000);
+</script>
