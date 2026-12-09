@@ -2,7 +2,19 @@
 
 MCP-сервер, через который Claude Code управляет реальным Windows-компьютером: любыми окнами (UI Automation → ввод → OCR/скриншот) и открытыми вкладками браузеров (расширение). Архитектура — [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), измерения — [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-## Установка
+## Быстрый старт
+
+Нужны Windows 10 2004+ или 11, [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) и [Claude Code](https://claude.com/claude-code). Проверено на Windows 11 x64.
+
+```powershell
+git clone https://github.com/borzikpPlus/universal-computer-agent.git
+cd universal-computer-agent
+claude
+```
+
+Дальше скажите Claude: **«установи UCA по docs/SETUP.md»**. Пошаговая инструкция для агента — [docs/SETUP.md](docs/SETUP.md): сборка, установка, проверки, расширение браузера и особенности Windows (фоновая работа, подтверждения, окна администратора, заблокированный экран, Chromium за другими окнами). Потом начните новую сессию Claude Code: появятся инструменты `mcp__uca__*`.
+
+## Установка вручную
 
 ```powershell
 dotnet build src\Uca.Host -c Release
@@ -67,3 +79,7 @@ uca.exe dev system                               # что читает observe {
 uca.exe dev signals telegram 60                  # спайк S5: какие изменения окна приходят сигналами (WinEvents, UIA) по состояниям окна; только чтение
 uca.exe stop                                     # перед пересборкой: демон держит файлы
 ```
+
+## Лицензия
+
+MIT — см. [LICENSE](LICENSE).
